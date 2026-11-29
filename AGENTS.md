@@ -44,7 +44,7 @@ The founder is the only person who approves work, accepts risk and merges. Work 
 - **Flags and data.** Never set a `VYNVORI_*` flag to true. Never add credentials, real customer data or private artwork to the repository.
 - **Sandbox facts.** Threads have no Docker daemon, no live database and no cloud access, so database-backed tests skip locally. A check that did not run is reported `NOT_RUN`, never as passed. Database tests count only when the CI `db-integration` job runs them. Firefox and WebKit results count only from CI. Local Postgres results are feedback only.
 - **Pull request auto-fix.** Fix real CI failures and answer review comments on your own pull request. Never skip, disable, filter or weaken a test, an audit gate or the CSP to get green, and never edit a security policy, fingerprint or waiver to pass a check. If that is the only way to green, stop and tell the founder.
-- **Known flakes.** The WebKit RSC prefetch check in the browser job and the M1b identity harness step (commerce-mapping race, registry hard-gate row "Known M1b race") are known. Re-run once and cite the registry row. Never weaken the check.
+- **Known flakes.** The WebKit RSC prefetch check in the browser job is the one listed flake (registry hard-gates row "Known flake: WebKit RSC prefetch check"). Re-run once and cite the registry row. Never weaken the check. The M1b identity harness race was fixed in #54 and retired from the flake list on 2026-11-28 (founder): a red M1b harness step is a real failure, so do not re-run it as a flake.
 - **Report.** End every thread with the step ID, pull request link and head SHA, CI status per job, what ran and what did not, and open questions for the founder.
 
 ## Repository baseline

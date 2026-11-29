@@ -227,6 +227,9 @@ flowchart LR
 | C7b | Visual accessibility: reduced motion, 200 % text, reflow, target size, full-state sweep | — | C6, C7a | `browser` |
 | C8 | Founder checklists and evidence ledger | — | C6, C7b | docs-only; link check |
 | P1 | Scanner options paper (`docs/implementation/M3-Scanner-Options-Paper.md`) | — | — | docs-only; every external fact carries a source link or is marked "unknown" |
+| M3-F1 (follow-up, 2026-11-28) | Header `.brand` link name and editor `tabpanel` wrapping (the C7a findings 1 and 2) | — | C7a, C7b | `browser`, `unit` |
+| M3-F2a (follow-up, 2026-11-28) | A timed-out scan is quarantined with reason `scan_timeout` | — | C5 | `db-integration`, `unit` |
+| M3-F2b (follow-up, 2026-11-28) | Stage-1 structural scan adapter behind `M3_SCAN_ADAPTER` (interim, never antivirus) | — | F2a | `db-integration`, `unit` |
 
 ### C1a — Engine-parameterised harness and flags-OFF interactive scenarios (default model)
 
@@ -314,6 +317,16 @@ Founder ruling QA (relayed by root): **flags-OFF scenarios only; no identity can
 
 *Tasks.* `docs/implementation/M3-Closure-Checklists.md` (§9 outline expanded with the final env names, routes, labels and commands) and `M3-Closure-Evidence-<date>.md` listing, per step, PR, merge commit, CI run, the exact job/test lines that executed and what was **NOT_RUN**. No acceptance-matrix edit (protected; root writes).
 *Exit.* Every B item has exact commands, expected output and an evidence artifact name; links resolve.
+
+### M3-F1, M3-F2a, M3-F2b — closure follow-ups (added 2026-11-28; plan home recorded 2026-11-29)
+
+These three steps came out of the C8 founder questions (decisions of 2026-11-28, registry decisions log). They are **not** part of the original serial order C1a to C8; they run after it. Each merged as one PR from `main` with no migration (the composition journal stays at `0002`; `0003` is still unallocated). Detail of what shipped is in the PR and, for F2a and F2b, in [ADR-0022](ADR-0022-M3-Closure-Asset-Access-Scanning-and-Limits.md) (sections "M3-F2a" and "M3-F2b"); no new ADR was allocated.
+
+| Step | PR | What it does | Outside its step |
+|---|---|---|---|
+| M3-F1 | [#63](https://github.com/smallhingelabs/vynvori/pull/63), `20752eb`, head `23f38ae` | Fixes the site-header `.brand` link `label-content-name-mismatch` (C7a finding 1) and makes the editor `tabpanel` wrap the Layers list and fields, not the canvas only (C7a finding 2). Web only. | B4 (the manual screen-reader pass) is still the founder's. |
+| M3-F2a | [#64](https://github.com/smallhingelabs/vynvori/pull/64), `ac473e3`, head `2f0279c` | A scan that times out is an unknown outcome: the asset is quarantined with reason `scan_timeout` and a human reconciles before any re-check (C5 decision 4, AGENTS rule 7). Adds the `reasonCode` on a quarantined `ScanResultEvent` in `packages/contracts` (root grant). | A real scanner port must not convert its own timeout into another error; the quarantined asset has no release path in W1 (see the registry hard gates). |
+| M3-F2b | [#65](https://github.com/smallhingelabs/vynvori/pull/65), `06e47bc`, head `0cd6257` | Stage-1 structural adapter, opt-in only through `M3_SCAN_ADAPTER=structural-inspect` in non-production (root grant: `.env.example` gets the key name only). The editor copy for a clean asset reads "format check passed", never "safety check passed" or "antivirus". | Not a malware scanner. ACC-07 "scans" stays not passed. Stage 2 (a real scanner) is a separate step after launch (registry decisions log 2026-11-28). |
 
 ## 7. Resource requests and sequencing with root
 
