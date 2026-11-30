@@ -36,7 +36,7 @@ try {
       const metrics = await page.evaluate(() => {
         const rect = el => { const r=el.getBoundingClientRect(); return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height}; };
         const box = selector => { const el=document.querySelector(selector); return el ? rect(el) : null; };
-        return {viewport:innerWidth,scroll:document.documentElement.scrollWidth,main:box("main"),header:box(".site-header"),strip:box(".preview-strip"),footer:box(".site-footer"),wordmark:box(".wordmark"),rail:box(".home-rail"),campaign:box(".campaign > img"),entries:[...document.querySelectorAll(".journey-entry .button")].map(rect),ledeWidths:[...document.querySelectorAll(".lede")].map(el=>el.getBoundingClientRect().width)};
+        return {viewport:innerWidth,scroll:document.documentElement.scrollWidth,main:box("main"),header:box(".site-header"),strip:box(".preview-strip"),footer:box(".site-footer"),heroTee:box(".hs-stage .tee"),rail:box(".home-rail"),entries:[...document.querySelectorAll(".hs-ctas a")].map(rect),ledeWidths:[...document.querySelectorAll(".lede")].map(el=>el.getBoundingClientRect().width)};
       });
       if (!baseline) {
         assert(metrics.scroll<=width+1, `Overflow on ${route} at ${width}`);
@@ -45,9 +45,9 @@ try {
         }
         assert(metrics.ledeWidths.every(w=>w<=661),"Readable text became viewport-wide");
         if (route==="/") {
-          assert(Math.abs(metrics.wordmark.width/metrics.wordmark.height-2286.82/320)<0.01,"Wordmark proportions changed");
-          if (width>=1440) { assert(Math.abs(metrics.campaign.right-width)<1,"Hero media does not reach the right edge"); assert(metrics.campaign.height>=height*0.45,"Hero media remains too short"); }
-          if (width===2560) { assert.equal(metrics.entries.length,2);assert(metrics.entries.every(entry=>entry.bottom<=height),"Primary entry CTA is cut by the founder target viewport");assert(Math.abs(metrics.entries[0].width-metrics.entries[1].width)<1,"AI/BYO entries are unbalanced"); }
+          assert(Math.abs(metrics.heroTee.width/metrics.heroTee.height-754/810)<0.01,"Hero shirt proportions changed");
+          if (width>=1440) assert(metrics.heroTee.height>=height*0.4,"Hero shirt is too small");
+          if (width>=1440) { assert.equal(metrics.entries.length,2);assert(metrics.entries.every(entry=>entry.bottom<=height),"Start designing or the AI Studio entry is cut by the first viewport"); }
         }
       }
       result.checks.push({route,width,height,status:baseline ? "BASELINE_RECORDED" : "PASSED",metrics});

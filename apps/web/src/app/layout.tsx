@@ -4,10 +4,11 @@ import { getServerConfig } from "@vynvori/shared/server";
 import { SiteHeader } from "@/components/site-header";
 import { SiteFooter } from "@/components/site-footer";
 import "./globals.css";
+import "./missing-piece.css";
 const archivo = localFont({ src: "../fonts/archivo.ttf", display: "swap", variable: "--font-archivo", weight: "100 900" });
 export const metadata: Metadata = {
-  title: { default: "VYNVORI — Imagination, given form", template: "%s / VYNVORI" },
-  description: "The VYNVORI atelier. Explore original graphics and an oversized canvas for personal expression. Private foundation preview.",
+  title: { default: "VYNVORI — The piece nobody else has", template: "%s / VYNVORI" },
+  description: "Your own art on a black oversized tee, proofed by you and checked by a person in Dhaka before it ships. Private preview.",
   robots: { index: false, follow: false }, icons: { icon: "/assets/vynvori-symbol-black.svg" },
 };
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
