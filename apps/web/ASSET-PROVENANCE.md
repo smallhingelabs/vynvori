@@ -15,5 +15,7 @@ Copies only; approved source files are unchanged. Internal review is authorized 
 | src/fonts/archivo.ttf | design/reference/assets/fonts/archivo.ttf | Locally hosted variable Archivo; SIL OFL 1.1 |
 | src/fonts/archivo-OFL.txt | design/reference/assets/fonts/archivo-OFL.txt | Preserved font license notice |
 | src/fonts/archivo-METADATA.pb | design/reference/assets/fonts/archivo-METADATA.pb | Preserved source metadata |
+| src/fonts/martian-mono-latin.woff2 | Google Fonts, Martian Mono v6, Latin subset of the variable font (wght 100–800, wdth 75–112.5), fetched from fonts.gstatic.com on 2026-11-30; sha256 f9c1655c2c9d1ed5bb8b301a57d1169a1123ffef1a588dc50a7a487810f7d732 | Self-hosted label font, approved by the founder on 2026-11-30; SIL OFL 1.1. Not a design/reference copy, so it is not in the integrity pairs |
+| src/fonts/martian-mono-OFL.txt | SIL OFL 1.1 text with the copyright line from the font's own name table | Licence notice for the font above |
 
-Font author: The Archivo Project Authors / Omnibus-Type. See the bundled OFL notice and reference docs/ASSET-PROVENANCE.md. `scripts/integrity.mjs` checks the copied bytes and protected source hashes. No remote fonts, art providers or stock assets are used.
+Font authors: The Archivo Project Authors / Omnibus-Type; The Martian Mono Project Authors / Evil Martians. See the bundled OFL notice and reference docs/ASSET-PROVENANCE.md. `scripts/integrity.mjs` checks the copied bytes and protected source hashes. No remote fonts, art providers or stock assets are used.

@@ -5,7 +5,7 @@
 :root {
   --accent:#ff4a1c; --accent-ink:#11110f; --accent-text:#b02e0c; --stamp:#b02e0c; --hatch:rgba(17,17,15,.11);
   --garment-bg:#e5e4de; --crop:#c8c6bd; --on-tee:#f1efe9;
-  --f-mono:ui-monospace,"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace;
+  --f-mono:var(--font-martian-mono),ui-monospace,"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace;
   --fs-d1:clamp(38px,6.1vw,98px); --fs-d2:clamp(28px,3.9vw,60px); --fs-d3:clamp(21px,2vw,28px);
   --ease-out:cubic-bezier(0.22,1,0.36,1); --max:1440px; --hdr:64px;
 }
@@ -43,10 +43,11 @@ html[data-theme="studio"],.studio-band { --accent-text:#ff4a1c; --stamp:#ff4a1c;
 .navigation a[aria-current="page"] { text-decoration:underline; text-decoration-color:var(--accent); text-decoration-thickness:2px; }
 .tabbar { display:none; }
 .site-footer { grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) minmax(0,1.4fr); gap:36px; padding:60px var(--gutter); align-items:start; }
-.ftr-label { display:grid; gap:8px; justify-items:start; }
+.ftr-label { display:grid; gap:8px; justify-items:start; min-width:0; }
+.site-footer,.site-footer * { overflow-wrap:anywhere; } .site-footer>* { min-width:0; }
 .ftr-label p { margin:0; } .ftr-symbol { height:44px; width:auto; }
 .ftr-word { font-size:12px; letter-spacing:.32em; font-weight:500; font-variation-settings:"wdth" 112; }
-.site-footer nav { display:grid; grid-template-columns:1fr 1fr; gap:0 24px; justify-content:stretch; }
+.site-footer nav { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:0 24px; justify-content:stretch; }
 .site-footer nav a { font-family:var(--f-mono); font-size:11px; letter-spacing:.05em; text-transform:uppercase; }
 .footer-note { grid-column:auto; display:grid; gap:10px; } .footer-note p { margin:0; }
 
@@ -155,7 +156,7 @@ html[data-theme="studio"],.studio-band { --accent-text:#ff4a1c; --stamp:#ff4a1c;
   .hs { grid-template-columns:1fr; min-height:0; gap:6px; } .hs-stage { order:-1; } .hs-stage .tee { width:min(92%,calc(52svh*754/810)); }
   .house-grid { grid-template-columns:1fr 1fr; } .house-lg { grid-column:1/-1; grid-row:auto; } .house-fig { padding:5% 12%; }
   .blank,.studio-band,.promise { grid-template-columns:1fr; }
-  .site-footer { grid-template-columns:1fr 1fr; } .footer-note { grid-column:1/-1; }
+  .site-footer { grid-template-columns:minmax(0,1fr) minmax(0,1fr); } .footer-note { grid-column:1/-1; }
 }
 @media(max-width:720px) {
   .tabbar { display:grid; grid-template-columns:1.3fr 1fr 1fr 1fr; position:fixed; left:0; right:0; bottom:0; z-index:35; background:var(--panel); border-top:1px solid var(--rule); padding-bottom:env(safe-area-inset-bottom,0px); }
@@ -167,7 +168,7 @@ html[data-theme="studio"],.studio-band { --accent-text:#ff4a1c; --stamp:#ff4a1c;
   .strip li { grid-template-columns:minmax(0,1fr) minmax(0,1.2fr); column-gap:18px; } .strip li>.meta { grid-column:1/-1; } .strip-fig { grid-row:span 2; height:150px; margin:0; } .strip h3 { align-self:end; }
   .house-grid { grid-template-columns:1fr; } .sec-h-row { grid-template-columns:1fr; } .story { grid-template-columns:1fr; }
   .band-dirs { gap:8px; } .dir-sheet { padding:14% 8% 8px; }
-  .site-footer { grid-template-columns:1fr; }
+  .site-footer { grid-template-columns:minmax(0,1fr); }
 }
 @media(prefers-reduced-motion:reduce) { .stamp,.stamp.is-armed { opacity:.94; transform:rotate(-4deg); } }
 /* The orbit study carries its own near-black backing; contrast takes it to pure black so "lighten" lets the fabric show through. */
