@@ -92,7 +92,7 @@ try {
   };
   const hardNavigate = page.goto.bind(page);
   page.goto = async (url, options) => { await settlePrefetches(); return hardNavigate(url, options); };
-  const routes = [["/", "WEAR WHAT"], ["/studio", "A COLLECTION"], ["/customize", "YOUR ART"], ["/products/black-oversized-tshirt", "THE BLACK"], ["/gallery", "PERSONAL FIRST"]];
+  const routes = [["/", "nobody else has"], ["/studio", "A COLLECTION"], ["/customize", "YOUR ART"], ["/products/black-oversized-tshirt", "THE BLACK"], ["/gallery", "PERSONAL FIRST"]];
   const viewports = [[320,480],[320,640],[390,568],[390,844],[768,1024],[1440,900],[1920,1080],[2560,1440],[3440,1440]];
   for (const [width,height] of viewports) {
     await page.setViewportSize({ width,height });
@@ -113,12 +113,12 @@ try {
         if (width>=1440) {
           const framing = await page.evaluate(() => {
             const frame = selector => { const r=document.querySelector(selector).getBoundingClientRect(); return {left:r.left,width:r.width}; };
-            const mark=document.querySelector(".wordmark")?.getBoundingClientRect();
-            const media=document.querySelector(".campaign > img")?.getBoundingClientRect();
-            return {frames:["main",".site-header",".preview-strip",".site-footer"].map(frame),wordmarkRatio:mark ? mark.width/mark.height : null,campaignRight:media?.right};
+            const tee=document.querySelector(".hs-stage .tee")?.getBoundingClientRect();
+            const cta=document.querySelector(".hs-ctas .button-primary")?.getBoundingClientRect();
+            return {frames:["main",".site-header",".preview-strip",".site-footer"].map(frame),heroTee:tee ? {ratio:tee.width/tee.height,bottom:tee.bottom,height:tee.height} : null,ctaBottom:cta?.bottom};
           });
           assert(framing.frames.every(frame=>Math.abs(frame.left)<1&&Math.abs(frame.width-width)<1),"Desktop site is boxed inside a centered frame");
-          if (route==="/") { assert(Math.abs(framing.wordmarkRatio-2286.82/320)<0.01); assert(Math.abs(framing.campaignRight-width)<1); }
+          if (route==="/") { assert(framing.heroTee && Math.abs(framing.heroTee.ratio-754/810)<0.01,"Hero shirt lost its proportions"); assert(framing.heroTee.height>=height*0.4,"Hero shirt is too small"); assert(framing.heroTee.bottom<=height&&framing.ctaBottom<=height,"Hero shirt or Start designing is cut by the first viewport"); }
         }
         await page.addScriptTag({ content: axe });
         const audit = await page.evaluate(async () => window.axe.run(document, { runOnly: { type: "tag", values: ["wcag2a","wcag2aa","wcag21a","wcag21aa","wcag22aa"] } }));

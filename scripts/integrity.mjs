@@ -16,7 +16,7 @@ console.log(`PASS ${manifest.files.length} protected canonical, reference and or
 const assets = [
   ["public/assets/vynvori-wordmark-black.svg", "logo/svg/vynvori-wordmark-black.svg"],
   ["public/assets/vynvori-symbol-black.svg", "logo/svg/vynvori-symbol-black.svg"],
-  ...["campaign.png", "blank-garment.png", "arch-study.svg", "studio-sentinel-study.svg"].map(file => [`public/assets/${file}`, `design/reference/assets/${file}`]),
+  ...["campaign.png", "blank-garment.png", "arch-study.svg", "orbit-study.svg", "chromatic-study.svg", "studio-sentinel-study.svg"].map(file => [`public/assets/${file}`, `design/reference/assets/${file}`]),
   ...["archivo.ttf", "archivo-OFL.txt", "archivo-METADATA.pb"].map(file => [`src/fonts/${file}`, `design/reference/assets/fonts/${file}`]),
 ];
 for (const [destination, source] of assets) {
