@@ -1,13 +1,38 @@
 import type { Metadata } from "next";
-import Image from "next/image";
+import Link from "next/link";
 import { notFound } from "next/navigation";
-import { LinkButton } from "@/components/link-button";
+import { ProductGallery } from "@/components/product-gallery";
 import { Button } from "@/components/ui/button";
-export const metadata: Metadata = { title: "Black oversized T-shirt study" };
+export const metadata: Metadata = { title: "Black oversized tee" };
 export function generateStaticParams() { return [{ handle: "black-oversized-tshirt" }]; }
+
+// Missing values stay visible as slots (AGENTS.md: no invented prices, sizes, measurements or delivery terms).
+function Slot({ children }: { children: string }) {
+  return <span className="slot">[ {children} ]<span className="sr-only"> not set yet</span></span>;
+}
+
 export default async function Product({ params }: { params: Promise<{ handle: string }> }) {
   const { handle } = await params;
   if (handle !== "black-oversized-tshirt") notFound();
-  return <section className="atelier"><p className="eyebrow">THE GARMENT / REFERENCE STUDY</p><div className="product-entry"><figure className="garment-study"><Image src="/assets/blank-garment.png" width={1536} height={1024} sizes="(max-width: 700px) 100vw, 55vw" alt="Approved illustrative reference of a black oversized T-shirt, front and back" priority /><figcaption>ILLUSTRATIVE GARMENT / SUPPLIER DETAILS UNVERIFIED</figcaption></figure>
-    <div><h1>THE BLACK<br />CANVAS.</h1><p className="lede">Oversized styling direction.<br />A canvas for personal expression.</p><dl className="product-facts"><div><dt>Price</dt><dd>To be confirmed</dd></div><div><dt>Sizes & availability</dt><dd>Awaiting verified catalog</dd></div><div><dt>Delivery</dt><dd>Rates and regions unconfirmed</dd></div></dl><Button disabled aria-describedby="purchase-status">Purchasing unavailable</Button><p className="meta muted" id="purchase-status">No checkout is connected. No stock or delivery promise is made.</p><LinkButton href="/customize" outline>Explore Bring Your Own Art</LinkButton><details className="rule"><summary>Fit & construction</summary><p>Garment measurements, fabric composition and manufacturing specifications await supplier verification.</p></details><details className="rule"><summary>Production & delivery</summary><p>Future paid custom orders require validated print assets and human pre-print approval. Shipping and return terms remain unconfirmed.</p></details></div></div></section>;
+  return <section className="pdp" aria-labelledby="pdp-h">
+    <ProductGallery />
+    <div className="pdp-info">
+      <p className="meta">The blank <span className="slot-tag">Illustrative garment</span></p>
+      <h1 className="display d2" id="pdp-h">The black<br />{" "}canvas.</h1>
+      <p className="pdp-line"><Slot>price</Slot><span className="meta muted">Black oversized tee · front or back print</span></p>
+      <p className="lede">One shirt, made to carry your art. Checked by a person in Dhaka before it ships.</p>
+      <div className="pdp-sizes"><p className="meta">Size</p><p><Slot>size set, awaiting verified catalog</Slot></p></div>
+      <div className="pdp-actions">
+        <Button disabled aria-describedby="purchase-status" className="btn-lg">Purchasing unavailable</Button>
+        <Link className="button button-outline btn-lg" href="/customize">Put your own art on it</Link>
+      </div>
+      <p className="meta muted" id="purchase-status">Private preview. No checkout is connected. No stock or delivery promise is made.</p>
+      <div className="pdp-details">
+        <details><summary>Size and fit</summary><p>Oversized with a dropped shoulder. Chest and length per size are not confirmed yet: <Slot>size chart</Slot></p></details>
+        <details><summary>Fabric and print</summary><p>DTF transfer, front or back. Fabric weight and composition await supplier verification: <Slot>fabric</Slot></p></details>
+        <details><summary>Delivery and duties</summary><p>United States and Australia first. Rates, regions and delivery times are not confirmed: <Slot>rates</Slot></p></details>
+        <details><summary>If something is wrong</summary><p>You approve a proof before anything is made, and a person checks every print against it. Custom pieces can&apos;t come back for a change of mind; if the mistake is ours, the reprint is too. <Slot>policy text</Slot></p></details>
+      </div>
+    </div>
+  </section>;
 }
