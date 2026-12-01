@@ -362,8 +362,18 @@ export function Editor({ compositionId: initialId, artworkUpload, uploadLimits }
 
   return (
     <section ref={rootRef} className="atelier ed" aria-label="Garment composition editor">
-      <p className="eyebrow">THE INDEPENDENT EDITOR / YOUR ORIGINAL ART</p>
-      <h1>{initialId ? "YOUR COMPOSITION." : "YOUR ART. YOUR CANVAS."}</h1>
+      <div className="ed-head">
+        <div>
+          <p className="meta">The independent editor · your original art</p>
+          <h1 className="display d2">{initialId ? "YOUR COMPOSITION." : "YOUR ART. YOUR CANVAS."}</h1>
+        </div>
+        {/* Where this screen sits in the journey; step 03 is the proof review (ED-03). Not a control, so not announced as progress. */}
+        <ol className="ed-steps meta" aria-label="Steps">
+          <li className="is-on"><span>01</span> Place your art</li>
+          <li><span>02</span> Freeze a version</li>
+          <li><span>03</span> Check the proof</li>
+        </ol>
+      </div>
       <p className="notice" role="note">PREVIEW ONLY. This editor uses a synthetic coordinate frame ({zone.widthMm} × {zone.heightMm} mm), not a manufacturer print area. Nothing here is approved for printing, priced, or ordered. No AI credits required. No account is needed to edit.</p>
       <p className="ed-status" role="status" aria-live="polite">{message || (server.owner === "guest" ? `Guest draft — kept ${describeExpiry(server.expiresAt)} unless you sign in.` : "")}</p>
       <div className="ed-sr-only" id="ed-announce" role="status" aria-live="polite" aria-atomic="true">{announcement}</div>
