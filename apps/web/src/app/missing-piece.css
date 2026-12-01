@@ -287,3 +287,24 @@ html[data-theme="studio"],.studio-band { --accent-text:#ff4a1c; --stamp:#ff4a1c;
 .st-byo p { margin:0; }
 @media(max-width:1020px) { .st-head,.st-how { grid-template-columns:minmax(0,1fr); } .st-hero { justify-self:start; max-width:360px; } }
 @media(max-width:720px) { .st-modes { grid-template-columns:minmax(0,1fr); } .st-mode { min-height:0; } .st-dirs .crop { display:none; } .st-dirs .meta { font-size:10px; letter-spacing:.02em; } }
+
+/* bag (cart preview) */
+.bag-page { max-width:var(--max); margin:0 auto; padding:clamp(24px,4vw,56px) var(--gutter) clamp(48px,6vw,96px); display:grid; gap:clamp(28px,4vw,56px); }
+.bag-head { display:grid; gap:clamp(14px,2vw,22px); justify-items:start; padding-bottom:clamp(20px,3vw,36px); border-bottom:1px solid var(--rule); }
+.bag-head .lede { font-size:clamp(16px,1.25vw,19px); max-width:52ch; margin:0; }
+.bag-head p,.bag-head h1 { margin:0; }
+.bag-grid { display:grid; grid-template-columns:minmax(0,1.5fr) minmax(0,1fr); gap:clamp(28px,5vw,80px); align-items:start; }
+.bag-lines { display:grid; gap:14px; min-width:0; } .bag-lines h2,.bag-sum h2 { margin:0; }
+.bag-empty { display:grid; grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr); gap:clamp(18px,3vw,40px); align-items:center; padding:clamp(18px,2.5vw,32px); border:1px dashed var(--control); }
+.bag-empty-fig { background:var(--garment-bg); padding:6% 8%; } .bag-empty-fig .tee { width:100%; }
+.bag-empty-copy { display:grid; gap:14px; justify-items:start; min-width:0; } .bag-empty-copy p { margin:0; max-width:44ch; }
+.bag-ctas { display:flex; flex-wrap:wrap; gap:10px; }
+.bag-sum { display:grid; gap:16px; padding:clamp(18px,2.5vw,28px); background:var(--panel); border:1px solid var(--rule); min-width:0; }
+.bag-rows { margin:0; border-top:1px solid var(--rule); }
+.bag-rows > div { display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px 16px; padding:12px 0; border-bottom:1px solid var(--rule); }
+.bag-rows dt { color:var(--muted); } .bag-rows dd { margin:0; min-width:0; }
+.bag-total dt { color:var(--foreground); font-weight:600; }
+.bag-sum .button { width:100%; justify-content:center; }
+.bag-note { margin:0; color:var(--muted); }
+@media(max-width:1020px) { .bag-grid { grid-template-columns:minmax(0,1fr); } }
+@media(max-width:600px) { .bag-empty { grid-template-columns:minmax(0,1fr); } .bag-empty-fig { max-width:260px; } }
