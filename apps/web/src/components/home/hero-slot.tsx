@@ -94,7 +94,7 @@ export function HeroSlot() {
   }, [snaps]);
 
   return <div className="hs-stage" ref={stage}>
-    <Tee art={art} artKey={index} className="tee-hero" overlay={peeled ? null : <span className="peel-host" ref={host}>
+    <Tee art={art} artKey={index} className="tee-hero" preload overlay={peeled ? null : <span className="peel-host" ref={host}>
       <svg className="peel" ref={svg} aria-hidden="true"><defs>
         <linearGradient id="hs-gloss" x1="0" y1="0" x2="1" y2="1"><stop offset="0" className="pg0" /><stop offset=".22" className="pg1" /><stop offset=".34" className="pg0" /><stop offset=".58" className="pg2" /><stop offset=".7" className="pg0" /><stop offset="1" className="pg1" /></linearGradient>
         <linearGradient id="hs-back" x1="1" y1="1" x2="0" y2="0"><stop offset="0" className="pb0" /><stop offset=".12" className="pb1" /><stop offset=".5" className="pb2" /><stop offset="1" className="pb3" /></linearGradient>

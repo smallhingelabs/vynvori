@@ -3,7 +3,8 @@ import Image from "next/image";
 import { HOUSE_ART } from "@/components/home/tee";
 import { LinkButton } from "@/components/link-button";
 import { Button } from "@/components/ui/button";
-export const metadata: Metadata = { title: "AI Design Studio" };
+import { publicPageMetadata } from "@/lib/seo/metadata";
+export const metadata: Metadata = publicPageMetadata("/studio");
 
 const Crops = () => <><i className="crop c1" aria-hidden="true" /><i className="crop c2" aria-hidden="true" /><i className="crop c3" aria-hidden="true" /><i className="crop c4" aria-hidden="true" /></>;
 

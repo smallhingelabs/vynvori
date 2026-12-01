@@ -1,7 +1,8 @@
 import { AuthPanel } from "@/components/auth-panel";
 import { LinkButton } from "@/components/link-button";
+import { privatePageMetadata } from "@/lib/seo/metadata";
 import { getServerConfig } from "@vynvori/shared/server";
-export const metadata = { title: "Account" };
+export const metadata = privatePageMetadata("Account");
 export const dynamic = "force-dynamic";
 export default function Account() {
   if (!getServerConfig().features["identity.central_sso"]) return <AccountPreview />;

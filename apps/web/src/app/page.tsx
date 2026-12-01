@@ -4,6 +4,10 @@ import { HeroSlot } from "@/components/home/hero-slot";
 import { CheckedStamp } from "@/components/home/stamp";
 import { BrandSymbol } from "@/components/home/symbol";
 import { HOUSE_ART, Tee } from "@/components/home/tee";
+import { JsonLdScripts, organizationJsonLd, websiteJsonLd } from "@/lib/seo/json-ld";
+import { publicPageMetadata } from "@/lib/seo/metadata";
+
+export const metadata = publicPageMetadata("/");
 
 // Missing values stay visible as slots (AGENTS.md: no invented prices, measurements, fabric weights or policies).
 function Slot({ children }: { children: string }) {
@@ -14,6 +18,8 @@ const Crops = () => <><i className="crop c1" aria-hidden="true" /><i className="
 export default function Home() {
   const [rupture, orbit, chromatic] = HOUSE_ART;
   return <>
+    {/* Organization and WebSite data appear only once a public origin is set; until then this renders nothing. */}
+    <JsonLdScripts blocks={[organizationJsonLd(), websiteJsonLd()]} />
     <section className="hs" aria-labelledby="hs-h">
       <div className="hs-copy">
         <p className="meta hs-eyebrow">Black oversized tee<i aria-hidden="true" />Your art<i aria-hidden="true" />Made in Dhaka</p>

@@ -2,7 +2,8 @@ import Link from "next/link";
 import { Tee } from "@/components/home/tee";
 import { LinkButton } from "@/components/link-button";
 import { Button } from "@/components/ui/button";
-export const metadata = { title: "Cart unavailable" };
+import { privatePageMetadata } from "@/lib/seo/metadata";
+export const metadata = privatePageMetadata("Cart");
 
 function Slot({ children }: { children: string }) {
   return <span className="slot">[ {children} ]<span className="sr-only"> not set yet</span></span>;
