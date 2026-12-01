@@ -267,3 +267,23 @@ html[data-theme="studio"],.studio-band { --accent-text:#ff4a1c; --stamp:#ff4a1c;
 .ed-panel .notice { max-width:none; }
 @media(max-width:900px) { .ed-panel { border-left:0; border-top:1px solid var(--rule); } }
 @media(max-width:720px) { .ed-head { grid-template-columns:minmax(0,1fr); } }
+
+/* studio entry (dark surface comes from html:has(.studio-surface)) */
+.st-page { max-width:var(--max); margin:0 auto; padding:clamp(24px,4vw,56px) var(--gutter) clamp(48px,6vw,96px); display:grid; gap:clamp(40px,6vw,96px); --accent-text:#ff4a1c; --hatch:rgba(241,239,233,.13); }
+.st-head { display:grid; grid-template-columns:minmax(0,1.25fr) minmax(0,.75fr); gap:clamp(28px,5vw,84px); align-items:end; }
+.st-head-copy { display:grid; gap:clamp(16px,2vw,26px); justify-items:start; min-width:0; }
+.st-head .lede,.st-how .lede { font-size:clamp(16px,1.25vw,19px); max-width:46ch; margin:0; }
+.st-head .notice { margin:0; max-width:56ch; }
+.st-hero { margin:0; max-width:460px; width:100%; justify-self:end; }
+.st-hero figcaption { color:var(--muted); }
+.st-modes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:clamp(14px,2vw,24px); }
+.st-mode { display:grid; gap:14px; justify-items:start; align-content:end; min-height:clamp(220px,22vw,300px); padding:clamp(20px,2.5vw,32px); border:1px solid var(--control); min-width:0; }
+.st-mode .meta { margin:0; color:var(--accent-text); } .st-mode h2 { margin:0; } .st-mode p:not(.meta) { margin:0; max-width:36ch; color:var(--muted); }
+.st-how { display:grid; grid-template-columns:minmax(0,.8fr) minmax(0,1.4fr); gap:clamp(24px,4vw,60px); align-items:center; padding-top:clamp(32px,4vw,56px); border-top:1px solid var(--rule); }
+.st-how-copy { display:grid; gap:16px; justify-items:start; } .st-how-copy h2,.st-how-copy p { margin:0; }
+.st-dirs { list-style:none; margin:0; padding:0; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:clamp(8px,1.4vw,18px); }
+.st-dirs .meta { color:var(--muted); }
+.st-byo { display:flex; flex-wrap:wrap; gap:12px 20px; align-items:center; padding-top:clamp(24px,3vw,40px); border-top:1px solid var(--rule); }
+.st-byo p { margin:0; }
+@media(max-width:1020px) { .st-head,.st-how { grid-template-columns:minmax(0,1fr); } .st-hero { justify-self:start; max-width:360px; } }
+@media(max-width:720px) { .st-modes { grid-template-columns:minmax(0,1fr); } .st-mode { min-height:0; } .st-dirs .crop { display:none; } .st-dirs .meta { font-size:10px; letter-spacing:.02em; } }
