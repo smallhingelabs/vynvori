@@ -13,7 +13,7 @@ export function buildLlmsTxt(state: SeoState): string {
     "",
     indexingOpen(state)
       ? "Status: open to the public."
-      : "Status: private preview. Purchasing, uploads that are saved, and AI generation are not switched on. No prices, sizes, delivery times or policies are published yet.",
+      : "Status: private preview. Purchasing, saved uploads and AI generation are switched off. No prices, sizes, delivery times or policies are published yet.",
     "",
     "Facts:",
     "- One garment at launch: a black oversized tee with a dropped shoulder, printed by DTF transfer on the front or back.",

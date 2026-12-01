@@ -1,8 +1,10 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { Tee } from "@/components/home/tee";
 
 // 404 in the Missing Piece look: the shirt is there, the print slot is empty, and the diamond hovers where the page should be.
 // Next.js serves this with status 404 and a noindex robots tag. The heading text is what scripts/browser-web.mjs checks.
+export const metadata: Metadata = { title: "Page not found" };
 export default function NotFound() {
   return <section className="nf-page" aria-labelledby="nf-h">
     <div className="nf-copy">

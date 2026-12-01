@@ -17,12 +17,12 @@ const font = (file: string) => readFile(path.join(process.cwd(), "src/fonts/og",
 
 export async function renderShareCard(): Promise<ImageResponse> {
   const [display, mono] = await Promise.all([font("archivo-og-display.ttf"), font("martian-mono-og.ttf")]);
-  const meta = { fontFamily: "Mono", fontSize: 19, letterSpacing: 1.4, textTransform: "uppercase" as const, color: MUTED };
+  const meta = { fontFamily: "Mono", fontSize: 17, letterSpacing: 1, textTransform: "uppercase" as const, color: MUTED };
   return new ImageResponse(
     <div style={{ width: "100%", height: "100%", display: "flex", background: MINERAL, color: INK }}>
       <div style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", width: 740, padding: "64px 0 60px 72px" }}>
         <div style={{ display: "flex", ...meta }}>Black oversized tee · Your art · Made in Dhaka</div>
-        <div style={{ display: "flex", flexDirection: "column", fontFamily: "Display", fontSize: 96, lineHeight: 0.98, letterSpacing: -2, textTransform: "uppercase" }}>
+        <div style={{ display: "flex", flexDirection: "column", fontFamily: "Display", fontSize: 90, lineHeight: 0.98, letterSpacing: -2, textTransform: "uppercase" }}>
           <span>The piece</span><span>nobody</span><span>else has.</span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 22 }}>
@@ -34,8 +34,8 @@ export async function renderShareCard(): Promise<ImageResponse> {
       <div style={{ display: "flex", flex: 1, alignItems: "center", justifyContent: "center", background: INK, position: "relative" }}>
         <svg width="300" height="380" viewBox="0 0 300 380">
           <rect x="2" y="2" width="296" height="376" fill="none" stroke={ACCENT} strokeWidth="3" strokeDasharray="14 10" />
-          <path d="M150 96 L196 142 L150 188 L104 142 Z" fill={ACCENT} />
-          <path d="M150 210 L150 250 M136 236 L150 250 L164 236" stroke={PAPER} strokeWidth="3" fill="none" opacity="0.55" />
+          <path d="M150 70 L198 118 L150 166 L102 118 Z" fill={ACCENT} />
+          <path d="M150 196 L150 300" stroke={PAPER} strokeWidth="2" strokeDasharray="4 8" opacity="0.4" />
         </svg>
         <div style={{ position: "absolute", left: 40, bottom: 40, display: "flex", ...meta, fontSize: 15, color: PAPER, opacity: 0.7 }}>Print zone · your art here</div>
       </div>

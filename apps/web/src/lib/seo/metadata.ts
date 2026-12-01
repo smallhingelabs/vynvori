@@ -5,9 +5,14 @@ import { absoluteUrl, indexingOpen, SEO_STATE, type SeoState, SITE_NAME, validOr
 
 export const DEFAULT_TITLE = `${SITE_NAME} — The piece nobody else has`;
 export const TITLE_TEMPLATE = `%s / ${SITE_NAME}`;
-export const SHARE_IMAGE_ALT = "VYNVORI. The piece nobody else has. An empty print slot on a black tee, with the diamond from the logo dropping into it.";
+export const SHARE_IMAGE_ALT = "VYNVORI. The piece nobody else has. A dashed print slot on black, with the vermilion diamond from the logo dropping into it.";
 
 const NOINDEX = { index: false, follow: false } as const;
+// Served by src/app/opengraph-image.tsx and twitter-image.tsx; relative URLs resolve against metadataBase.
+const SHARE_IMAGE = {
+  og: { url: "/opengraph-image", width: 1200, height: 630, alt: SHARE_IMAGE_ALT, type: "image/png" },
+  twitter: { url: "/twitter-image", width: 1200, height: 630, alt: SHARE_IMAGE_ALT, type: "image/png" },
+} as const;
 
 /** Site-wide defaults for the root layout. */
 export function rootMetadata(state: SeoState = SEO_STATE): Metadata {
@@ -34,8 +39,9 @@ export function publicPageMetadata(path: PublicPath, state: SeoState = SEO_STATE
     ...(canonical ? { alternates: { canonical } } : {}),
     // A public route waiting on its own gate stays reachable for links but is not indexed.
     robots: routeIndexable(state, route) ? { index: true, follow: true } : { index: false, follow: indexingOpen(state) },
-    openGraph: { type: "website", siteName: SITE_NAME, title: shareTitle, description: route.description, ...(canonical ? { url: canonical } : {}) },
-    twitter: { card: "summary_large_image", title: shareTitle, description: route.description },
+    // A page that sets openGraph replaces the parent's, file-based image included, so the share card is named again here.
+    openGraph: { type: "website", siteName: SITE_NAME, title: shareTitle, description: route.description, images: [SHARE_IMAGE.og], ...(canonical ? { url: canonical } : {}) },
+    twitter: { card: "summary_large_image", title: shareTitle, description: route.description, images: [SHARE_IMAGE.twitter] },
   };
 }
 
