@@ -157,6 +157,34 @@ try {
     await page.goto(base+"/gallery"); assert(await page.getByRole("button",{name:"Publishing unavailable"}).isDisabled());
     await page.goto(base+"/products/black-oversized-tshirt"); assert(await page.getByRole("button",{name:"Purchasing unavailable"}).isDisabled());
   });
+  await check("Proof review shows the frozen version, an un-inked stamp and only disabled approve/order actions", async () => {
+    // Test-side stand-in for the composition BFF (no database here). Product code is unchanged; the route is removed after.
+    const compositionId = "3f1c2a4e-8b7d-4c1e-9a2f-5d6e7f809a1b", versionId = "7a6b5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c5d", hash = "ab".repeat(32);
+    const review = { screenId:"ED-03", identity:{ compositionId, compositionVersionId:versionId, sceneHashSha256:hash, variantId:"synthetic-variant", printProfileVersion:"synthetic-preview-frame" },
+      displayedProof:null, validation:null, cartQuote:null, newUnfrozenEditsExist:true, allowedActions:["go_back"] };
+    const api = `**/api/v1/compositions/${compositionId}/versions/${versionId}`;
+    await page.route(api, route => route.fulfill({ status:200, contentType:"application/json", body:JSON.stringify({ review, preflightIssues:[{ code:"out_of_bounds", severity:"error", layerId:"layer-1" }] }) }));
+    try {
+      for (const [width,height] of [[1440,900],[390,844],[320,640]]) {
+        await page.setViewportSize({ width,height });
+        await page.goto(`${base}/customize/${compositionId}/review?versionId=${versionId}`,{waitUntil:"networkidle"});
+        await page.getByRole("heading",{level:1,name:"Check your proof."}).waitFor();
+        await page.getByRole("img",{name:"Stamp space: not approved yet"}).waitFor();
+        assert.equal(await page.getByRole("img",{name:"Stamp: Approved by you"}).count(),0);
+        assert(await page.getByRole("button",{name:"Approve this proof (unavailable)"}).isDisabled());
+        assert(await page.getByRole("button",{name:"Order — not available yet"}).isDisabled());
+        assert.match(await page.locator("main").innerText(),/Not approved for print/);
+        assert.match(await page.locator("main").innerText(),new RegExp(hash));
+        const o = await page.evaluate(() => ({ scroll:document.documentElement.scrollWidth, width:innerWidth }));
+        assert(o.scroll <= o.width+1, `${width}px: horizontal overflow ${JSON.stringify(o)}`);
+        await page.emulateMedia({ reducedMotion:"reduce" });
+        if ((await page.evaluate(() => typeof window.axe)) === "undefined") await page.addScriptTag({ content:axe });
+        const audit = await page.evaluate(async tags => window.axe.run(document, { runOnly:{ type:"tag", values:tags } }), ["wcag2a","wcag2aa","wcag21a","wcag21aa","wcag22aa"]);
+        assert.deepEqual(audit.violations.map(v => ({ id:v.id, nodes:v.nodes.map(n => n.target) })),[],`axe ${width}x${height}`);
+        await page.emulateMedia({ reducedMotion:"no-preference" });
+      }
+    } finally { await page.unroute(api); }
+  });
   await check("Reduced motion and 200% text remain usable at 320px", async () => {
     await page.emulateMedia({ reducedMotion:"reduce" });
     for (const [route] of routes) {
