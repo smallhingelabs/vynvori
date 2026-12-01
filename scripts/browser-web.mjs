@@ -92,7 +92,7 @@ try {
   };
   const hardNavigate = page.goto.bind(page);
   page.goto = async (url, options) => { await settlePrefetches(); return hardNavigate(url, options); };
-  const routes = [["/", "nobody else has"], ["/studio", "A COLLECTION"], ["/customize", "YOUR ART"], ["/products/black-oversized-tshirt", "THE BLACK"], ["/gallery", "PERSONAL FIRST"], ["/cart", "COMING LATER"]];
+  const routes = [["/", "nobody else has"], ["/studio", "A COLLECTION"], ["/customize", "YOUR ART"], ["/products/black-oversized-tshirt", "THE BLACK"], ["/gallery", "PERSONAL FIRST"], ["/cart", "COMING LATER"], ["/account", "COMING LATER"]];
   const viewports = [[320,480],[320,640],[390,568],[390,844],[768,1024],[1440,900],[1920,1080],[2560,1440],[3440,1440]];
   for (const [width,height] of viewports) {
     await page.setViewportSize({ width,height });
