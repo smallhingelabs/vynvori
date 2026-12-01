@@ -244,7 +244,7 @@ html[data-theme="studio"],.studio-band { --accent-text:#ff4a1c; --stamp:#ff4a1c;
 .ed-head { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:18px clamp(24px,4vw,64px); align-items:end; padding-bottom:clamp(18px,2vw,28px); border-bottom:1px solid var(--rule); margin-bottom:18px; }
 .ed-head > div { display:grid; gap:12px; min-width:0; }
 .ed .ed-head h1.d2 { font-size:var(--fs-d2); margin:0; }
-.ed-steps { list-style:none; margin:0; padding:0; display:grid; min-width:min(100%,260px); border-top:1px solid var(--rule); }
+.ed-steps { list-style:none; margin:0; padding:0; display:grid; border-top:1px solid var(--rule); }
 .ed-steps li { display:flex; gap:12px; align-items:baseline; padding:9px 0; border-bottom:1px solid var(--rule); color:var(--muted); }
 .ed-steps li.is-on { color:var(--foreground); } .ed-steps li.is-on span { color:var(--accent-text); }
 .ed > .notice { max-width:none; }
@@ -253,10 +253,11 @@ html[data-theme="studio"],.studio-band { --accent-text:#ff4a1c; --stamp:#ff4a1c;
 .ed-tab { font-family:var(--f-mono); font-size:12px; letter-spacing:.08em; border:0; }
 .ed-tab + .ed-tab { border-left:1px solid var(--control); }
 .ed-grid { gap:0; border:1px solid var(--rule); margin-top:-1px; }
-.ed-stage { padding:clamp(14px,2vw,28px); background:var(--garment-bg); display:grid; gap:10px; justify-items:center; }
-.ed-canvas { width:min(100%,calc(72svh * 216 / 276)); max-height:none; border-color:var(--rule); }
+.ed-stage { padding:clamp(14px,2vw,28px); background:var(--garment-bg); }
+/* Same box sizing as before (width 100%, capped height); the SVG letterboxes itself, so the box is transparent instead of black bars. */
+.ed-canvas { max-height:72svh; background:transparent; border:0; }
 .ed-caption { max-width:68ch; }
-.ed-caption { font-family:var(--f-mono); font-size:11px; line-height:1.6; letter-spacing:.03em; justify-self:stretch; }
+.ed-caption { font-family:var(--f-mono); font-size:11px; line-height:1.6; letter-spacing:.03em; }
 .ed-panel { padding:clamp(18px,2vw,28px); background:var(--panel); border-left:1px solid var(--rule); gap:22px; }
 .ed-h { font-family:var(--f-mono); font-size:11px; font-weight:500; letter-spacing:.08em; margin:0 0 4px; }
 .ed-props { background:var(--surface); }
