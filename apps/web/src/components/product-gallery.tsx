@@ -11,7 +11,7 @@ const VIEWS = [
 type View = (typeof VIEWS)[number]["id"];
 
 function Main({ view }: { view: View }) {
-  if (view === "front" || view === "back") return <Tee side={view} zone="line" label={`The blank black oversized T-shirt, ${view}, with the print zone marked`} />;
+  if (view === "front" || view === "back") return <Tee side={view} zone="line" preload={view === "front"} label={`The blank black oversized T-shirt, ${view}, with the print zone marked`} />;
   if (view === "worn") return <Image src="/assets/campaign.png" width={1536} height={1024} sizes="(max-width: 1020px) 100vw, 55vw" className="pdp-photo" alt="Illustrative campaign concept: three people in black oversized tees with an ivory ring-and-arches print" />;
   return <p className="pdp-pending"><span className="slot">[ real close-up photo ]<span className="sr-only"> not set yet</span></span><span className="meta muted">A photo of the real fabric and print goes here once the supplier is confirmed.</span></p>;
 }

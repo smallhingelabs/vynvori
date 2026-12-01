@@ -1,2 +1,18 @@
-import { Unavailable } from "@/components/unavailable";
-export default function NotFound() { return <Unavailable title="THIS PAGE IS NOT HERE." description="The page could not be found. Return to the atelier to explore the available preview." />; }
+import Link from "next/link";
+import { Tee } from "@/components/home/tee";
+
+// 404 in the Missing Piece look: the shirt is there, the print slot is empty, and the diamond hovers where the page should be.
+// Next.js serves this with status 404 and a noindex robots tag. The heading text is what scripts/browser-web.mjs checks.
+export default function NotFound() {
+  return <section className="nf-page" aria-labelledby="nf-h">
+    <div className="nf-copy">
+      <p className="meta">404 · Missing piece</p>
+      <h1 className="display d2" id="nf-h">THIS PAGE IS NOT HERE.</h1>
+      <p className="lede">The link may be old, or the page never existed. The piece you came for might not exist yet either. You could make it.</p>
+      <div className="cta-row"><Link className="button button-primary btn-lg" href="/customize">Start designing</Link><Link className="text-link" href="/">Back to the home page</Link></div>
+    </div>
+    <div className="nf-fig">
+      <Tee zone="line" label="Black oversized T-shirt, front, with an empty print zone" overlay={<svg className="nf-piece" viewBox="0 0 260 260" aria-hidden="true"><path d="M130 0 L260 130 L130 260 L0 130 Z" /></svg>} />
+    </div>
+  </section>;
+}
