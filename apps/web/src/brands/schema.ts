@@ -46,7 +46,7 @@ const passwordHero = z.strictObject({
   lede: text,
   primary: link,
   secondary: link,
-  print: z.strictObject({ image, partNo: text, name: text, figure: text, explain: text }),
+  print: z.strictObject({ image, partNo: text, name: text, figure: text, explain: text, href: localPath.optional() }),
   strip: z.strictObject({ title: text, hint: text, tab: text, label: text, sealedCaption: text }),
 });
 const howItWorks = z.strictObject({ type: z.literal("how-it-works") });
@@ -87,16 +87,24 @@ const studioBand = z.strictObject({
   cta: link,
 });
 const story = z.strictObject({ type: z.literal("story"), kicker: text, heading: text, body: text });
+/** The latest drop as patch notes, beside the parts it added. Needs a catalogue. */
+const patchNotes = z.strictObject({ type: z.literal("patch-notes"), kicker: text, heading: text, link });
+/** The shelves of the catalogue as a ruled index, with the "how niche" picker. Needs a catalogue. */
+const shelves = z.strictObject({ type: z.literal("shelves"), kicker: text, heading: text, link, nichePrompt: text });
 /** The make-your-own band: a heading, one paragraph, one link and the label on the blank sticker. Its paid-state line is code. */
 const makeBand = z.strictObject({ type: z.literal("make-band"), heading: text, lede: text, cta: link, blankLabel: text });
 
-export const sectionSchema = z.discriminatedUnion("type", [hero, passwordHero, howItWorks, houseGrid, specTable, promise, studioBand, story, makeBand]);
+export const sectionSchema = z.discriminatedUnion("type", [hero, passwordHero, howItWorks, houseGrid, specTable, promise, studioBand, story, makeBand, patchNotes, shelves]);
 export type Section = z.infer<typeof sectionSchema>;
 export type SectionType = Section["type"];
-export const SECTION_TYPES = ["hero", "password-hero", "how-it-works", "house-grid", "spec-table", "promise", "studio-band", "story", "make-band"] as const satisfies readonly SectionType[];
+export const SECTION_TYPES = ["hero", "password-hero", "how-it-works", "house-grid", "spec-table", "promise", "studio-band", "story", "make-band", "patch-notes", "shelves"] as const satisfies readonly SectionType[];
 export type HeroSection = Extract<Section, { type: "hero" }>;
 export type PasswordHeroSection = Extract<Section, { type: "password-hero" }>;
 export type MakeBandSection = Extract<Section, { type: "make-band" }>;
+export type PatchNotesSection = Extract<Section, { type: "patch-notes" }>;
+export type ShelvesSection = Extract<Section, { type: "shelves" }>;
+/** Section types that draw from the brand's catalogue and so need one. */
+export const CATALOGUE_SECTION_TYPES: readonly SectionType[] = ["patch-notes", "shelves"];
 /** The section types that may open a home page. */
 export const OPENER_TYPES: readonly SectionType[] = ["hero", "password-hero"];
 export type HouseGridSection = Extract<Section, { type: "house-grid" }>;
@@ -119,6 +127,47 @@ export type PageContent = z.infer<typeof pageSchema>;
 export const ALLOWED_SECTIONS: Readonly<Record<PageKey, readonly SectionType[]>> = {
   home: SECTION_TYPES, customize: [], studio: [], product: [], gallery: [],
 };
+
+// ---- The house catalogue (optional) ----
+// A brand may list its own house designs as numbered parts on shelves, released in versioned drops. This is display
+// content for the preview: it holds no price, size, stock or date. When commerce opens, Medusa stays the system of record
+// for what can be bought, and each part maps to a Medusa product.
+const version = z.string().regex(/^\d+\.\d+$/, "a version such as 0.4");
+const partId = z.string().regex(/^\d{3}$/, "a three-digit part number such as 004");
+const shelfKey = z.string().regex(/^[a-z][a-z0-9-]{1,20}$/);
+const skin = z.strictObject({
+  id: partId,
+  name: text,
+  shelf: shelfKey,
+  /** 1 = everyone gets it … 4 = only your guild. */
+  niche: z.number().int().min(1).max(4),
+  addedIn: version,
+  retiredIn: version.optional(),
+  blurb: text,
+  art: image,
+  /** The one-tap explainer for people who do not get the joke. */
+  explain: z.strictObject({ head: text, pos: text, def: text, say: text }),
+});
+const dropLine = z.union([
+  z.strictObject({ kind: z.enum(["added", "retired"]), part: partId }),
+  z.strictObject({ kind: z.literal("note"), text }),
+]);
+export const catalogueSchema = z.strictObject({
+  /** The prefix of a part number, as in SKN-004. */
+  partPrefix: z.string().regex(/^[A-Z]{2,5}$/),
+  /** Shown beside shelf names and drops while they are stand-ins. */
+  shelfTag: text,
+  dropTag: text,
+  shelves: z.array(z.strictObject({ key: shelfKey, name: text })).min(1).max(12),
+  /** Labels for niche levels 1 to 4. */
+  niche: z.tuple([text, text, text, text]),
+  skins: z.array(skin).min(1).max(200),
+  /** Newest first. The first drop is the current catalogue version. */
+  drops: z.array(z.strictObject({ version, lines: z.array(dropLine).min(1).max(20) })).min(1).max(100),
+});
+export type Catalogue = z.infer<typeof catalogueSchema>;
+export type Skin = Catalogue["skins"][number];
+export type Drop = Catalogue["drops"][number];
 
 // ---- The brand ----
 const seoState = z.strictObject({
@@ -150,6 +199,8 @@ export const brandSchema = z.strictObject({
   footer: z.strictObject({ place: text, descriptor: text }),
   shareCard: z.strictObject({ eyebrow: text, headline: lines(4), checkedLabel: text, slotLabel: text, alt: text }),
   llms: z.strictObject({ summary: text, facts: z.array(z.union([text, specFact])).min(1).max(12) }),
+  /** The brand's house catalogue, or null when it has none. */
+  catalogue: catalogueSchema.nullable(),
   pages: z.strictObject({ home: pageSchema, customize: pageSchema, studio: pageSchema, product: pageSchema, gallery: pageSchema }),
 });
 export type Brand = z.infer<typeof brandSchema>;
@@ -169,6 +220,30 @@ export function defineBrand(input: unknown): Brand {
     if (types.filter(type => OPENER_TYPES.includes(type)).length > 1) problems.push(`pages.${key}: only one opening section is allowed`);
     for (const type of new Set(types)) if (types.filter(other => other === type).length > 1) problems.push(`pages.${key}: section "${type}" appears more than once`);
   }
+  const catalogue = brand.catalogue;
+  if (catalogue) {
+    const shelfKeys = catalogue.shelves.map(shelf => shelf.key), ids = catalogue.skins.map(part => part.id), versions = catalogue.drops.map(drop => drop.version);
+    const repeated = (values: string[]) => values.filter((value, index) => values.indexOf(value) !== index);
+    for (const key of repeated(shelfKeys)) problems.push(`catalogue.shelves: "${key}" appears more than once`);
+    for (const id of repeated(ids)) problems.push(`catalogue.skins: part ${id} appears more than once`);
+    for (const value of repeated(versions)) problems.push(`catalogue.drops: version ${value} appears more than once`);
+    for (const part of catalogue.skins) {
+      if (!shelfKeys.includes(part.shelf)) problems.push(`catalogue.skins.${part.id}: unknown shelf "${part.shelf}"`);
+      // Every part must be accounted for by the drop log: added once, in its own version, and retired there if it says so.
+      for (const [field, kind] of [["addedIn", "added"], ["retiredIn", "retired"]] as const) {
+        const at = part[field]; if (at === undefined) continue;
+        const drop = catalogue.drops.find(entry => entry.version === at);
+        if (!drop?.lines.some(line => line.kind === kind && line.part === part.id)) problems.push(`catalogue.skins.${part.id}: ${field} ${at} has no matching "${kind}" line in the drop log`);
+      }
+    }
+    for (const drop of catalogue.drops) for (const line of drop.lines) {
+      if (line.kind === "note") continue;
+      const part = catalogue.skins.find(entry => entry.id === line.part);
+      if (!part) problems.push(`catalogue.drops.${drop.version}: unknown part ${line.part}`);
+      else if ((line.kind === "added" ? part.addedIn : part.retiredIn) !== drop.version) problems.push(`catalogue.drops.${drop.version}: part ${line.part} is not ${line.kind} in this version`);
+    }
+  }
+  for (const key of PAGE_KEYS) for (const section of brand.pages[key].sections) if (CATALOGUE_SECTION_TYPES.includes(section.type) && !catalogue) problems.push(`pages.${key}: section "${section.type}" needs a catalogue`);
   const opener = brand.pages.home.sections[0]?.type;
   if (!opener || !OPENER_TYPES.includes(opener)) problems.push("pages.home: the first section must be the hero");
   for (const type of ["how-it-works", "promise"] as const) if (!brand.pages.home.sections.some(section => section.type === type)) problems.push(`pages.home: the "${type}" section carries a required disclosure and cannot be left out`);

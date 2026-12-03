@@ -1,13 +1,13 @@
 import Image from "next/image";
 import Link from "next/link";
 import { Fragment } from "react";
-import type { HeroSection, HouseGridSection, Look, Section, SpecTableSection, StorySection, StudioBandSection } from "@/brands";
+import type { Catalogue, HeroSection, HouseGridSection, Look, Section, SpecTableSection, StorySection, StudioBandSection } from "@/brands";
 import { HeroSlot } from "@/components/home/hero-slot";
 import { CheckedStamp } from "@/components/home/stamp";
 import { BrandSymbol } from "@/components/home/symbol";
 import { HOUSE_ART, Tee } from "@/components/home/tee";
 import { HERO_PREVIEW_NOTE, STUDIO_BAND_STATE } from "@/lib/spec-copy";
-import { MakeBand, PartsProcedure, PartsPromise, PasswordHero } from "./password";
+import { MakeBand, PartsProcedure, PartsPromise, PasswordHero, PatchNotes, Shelves } from "./password";
 import { ART_BY_KEY, BrokenLines, Crops, Slot } from "./shared";
 
 // The designed blocks a brand's home page can list, in the order it lists them. Each block owns its markup and layout;
@@ -87,12 +87,12 @@ function Story({ section }: { section: StorySection }) {
  * Renders a page's ordered section list. The switch is exhaustive: adding a section type to the schema fails the type check here.
  * The two disclosure sections ("how-it-works" and "promise") are drawn in the brand's look; neither takes content in either look.
  */
-export function Sections({ sections, look }: { sections: readonly Section[]; look: Look }) {
+export function Sections({ sections, look, catalogue }: { sections: readonly Section[]; look: Look; catalogue: Catalogue | null }) {
   const parts = look === "password-catalogue";
   return <>{sections.map(section => {
     switch (section.type) {
       case "hero": return <Hero key={section.type} section={section} />;
-      case "password-hero": return <PasswordHero key={section.type} section={section} />;
+      case "password-hero": return <PasswordHero key={section.type} section={section} catalogue={catalogue} />;
       case "how-it-works": return parts ? <PartsProcedure key={section.type} /> : <HowItWorks key={section.type} />;
       case "house-grid": return <HouseGrid key={section.type} section={section} />;
       case "spec-table": return <SpecTable key={section.type} section={section} />;
@@ -100,6 +100,9 @@ export function Sections({ sections, look }: { sections: readonly Section[]; loo
       case "studio-band": return <StudioBand key={section.type} section={section} />;
       case "story": return <Story key={section.type} section={section} />;
       case "make-band": return <MakeBand key={section.type} section={section} />;
+      // defineBrand refuses these two sections on a brand without a catalogue, so null here is only for the type checker.
+      case "patch-notes": return catalogue ? <PatchNotes key={section.type} section={section} catalogue={catalogue} /> : null;
+      case "shelves": return catalogue ? <Shelves key={section.type} section={section} catalogue={catalogue} /> : null;
     }
   })}</>;
 }
