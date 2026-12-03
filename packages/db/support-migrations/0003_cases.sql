@@ -137,6 +137,8 @@ CREATE TABLE vynvori_support.case_intake_keys(
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (owner_profile_id, intake_key)
 );
+-- System fact occurrences that were deduplicated onto an open case are recorded here too (key 'sys:' + sha256(kind|ref)), looked up by key alone.
+CREATE INDEX case_intake_keys_key ON vynvori_support.case_intake_keys(intake_key);
 
 CREATE TABLE vynvori_support.case_events(
   event_id uuid PRIMARY KEY,
@@ -153,7 +155,7 @@ CREATE TABLE vynvori_support.case_events(
   audit_id uuid NULL REFERENCES vynvori_support.staff_audit(audit_id) ON DELETE RESTRICT,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   CONSTRAINT case_events_seq_once UNIQUE (case_id, seq),
-  CONSTRAINT case_events_key_once UNIQUE (case_id, command_key),
+  CONSTRAINT case_events_key_once UNIQUE (case_id, actor_kind, command_key), -- one key space per actor kind: a customer can never squat a staff key
   CONSTRAINT case_events_audit_once UNIQUE (audit_id),
   CONSTRAINT case_events_event_case UNIQUE (event_id, case_id),
   CONSTRAINT case_events_shape CHECK (
@@ -170,7 +172,7 @@ CREATE TABLE vynvori_support.case_evidence(
   case_id uuid NOT NULL,
   kind text NOT NULL CONSTRAINT case_evidence_kind CHECK (kind IN ('customer_message','customer_attachment_ref','staff_note','staff_evidence_ref')),
   visibility text NOT NULL CONSTRAINT case_evidence_visibility CHECK (visibility IN ('customer','internal')),
-  body text NULL CONSTRAINT case_evidence_body_nonblank CHECK (pg_catalog.btrim(body) <> ''),
+  body text NULL CONSTRAINT case_evidence_body_nonblank CHECK (body !~ '^[\s ​-‍  ⁠﻿]*$'),
   reference text NULL CONSTRAINT case_evidence_reference_shape CHECK (reference ~ '^[A-Za-z0-9._:/-]{1,128}$'),
   sha256 text NULL CONSTRAINT case_evidence_sha_shape CHECK (sha256 ~ '^[0-9a-f]{64}$'),
   added_by_kind text NOT NULL CONSTRAINT case_evidence_added_by_kind CHECK (added_by_kind IN ('customer','staff')),
@@ -226,7 +228,8 @@ BEGIN
     WHEN 'case_evidence:INSERT' THEN ARRAY['vynvori_support.support_case_add_evidence_customer(uuid,uuid,text,text,text,text,text,integer,integer)',
                                            'vynvori_support.support_case_add_evidence_staff(uuid,uuid,text,text,text,text,text,text,integer,text)']
     WHEN 'case_assignments:INSERT' THEN ARRAY['vynvori_support.support_case_assign(uuid,uuid,text,uuid,integer,text,text)']
-    WHEN 'case_intake_keys:INSERT' THEN ARRAY['vynvori_support.support_case_open_customer(uuid,text,text,text,text,text,text)']
+    WHEN 'case_intake_keys:INSERT' THEN ARRAY['vynvori_support.support_case_open_customer(uuid,text,text,text,text,text,text)',
+                                              'vynvori_support.support_case_open_system(uuid,text,text,text,text,text,text,text,text)']
     ELSE NULL
   END;
   IF writers IS NULL THEN
@@ -413,7 +416,7 @@ DECLARE
   v_row vynvori_support.support_cases%ROWTYPE;
 BEGIN
   IF p_owner IS NULL OR p_storefront IS NULL OR p_kind IS NULL OR p_subject_ref IS NULL OR p_intake_key IS NULL
-     OR p_storefront !~ '^[a-z][a-z0-9-]{1,30}$' OR p_subject_ref !~ '^[A-Za-z0-9._:/-]{1,128}$' OR p_intake_key !~ '^[A-Za-z0-9._:-]{1,128}$'
+     OR p_storefront !~ '^[a-z][a-z0-9-]{1,30}$' OR p_subject_ref !~ '^[A-Za-z0-9._:/-]{1,128}$' OR p_intake_key !~ '^[A-Za-z0-9._:-]{1,128}$' OR p_intake_key LIKE 'sys:%'
      OR (p_project_id IS NOT NULL AND p_project_id !~ '^[A-Za-z0-9._:/-]{1,128}$') OR (p_package_id IS NOT NULL AND p_package_id !~ '^[A-Za-z0-9._:/-]{1,128}$')
      OR NOT vynvori_support.support_case_kind_source_ok(p_kind, 'customer_report') THEN
     RAISE EXCEPTION 'malformed case intake' USING ERRCODE = 'invalid_parameter_value';
@@ -480,6 +483,7 @@ DECLARE
   v_created boolean := false;
   v_row vynvori_support.support_cases%ROWTYPE;
   v_event_hash text;
+  v_key text;
 BEGIN
   IF p_owner IS NULL OR p_storefront IS NULL OR p_kind IS NULL OR p_source_kind IS NULL OR p_source_ref IS NULL OR p_subject_ref IS NULL OR p_actor IS NULL
      OR p_storefront !~ '^[a-z][a-z0-9-]{1,30}$' OR p_source_ref !~ '^[A-Za-z0-9._:/-]{1,128}$' OR p_subject_ref !~ '^[A-Za-z0-9._:/-]{1,128}$'
@@ -490,12 +494,20 @@ BEGIN
   END IF;
   v_hash := vynvori_support.support_case_command_hash('system|' || p_storefront || '|' || p_kind || '|' || p_source_kind || '|' || p_source_ref || '|' || p_owner::text || '|' || p_subject_ref
                                                       || '|' || COALESCE(p_project_id, '~') || '|' || COALESCE(p_package_id, '~'));
+  v_key := 'sys:' || vynvori_support.support_case_command_hash(p_source_kind || '|' || p_source_ref);
   LOOP
     v_attempt := v_attempt + 1;
     SELECT c.* INTO v_row FROM vynvori_support.support_cases c WHERE c.source_kind = p_source_kind AND c.source_ref = p_source_ref;
     IF FOUND THEN
       SELECT e.command_hash INTO v_event_hash FROM vynvori_support.case_events e WHERE e.case_id = v_row.case_id AND e.seq = 1;
       IF v_event_hash <> v_hash THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'IDEMPOTENCY_CONFLICT'); END IF;
+      RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'caseId', v_row.case_id, 'state', v_row.state, 'revision', v_row.revision, 'replayed', true, 'deduplicated', false);
+    END IF;
+    -- an occurrence that an earlier call deduplicated onto an open case is remembered, so a replay after that case closed never opens a second one
+    SELECT k.intake_hash, k.case_id INTO v_event_hash, v_open FROM vynvori_support.case_intake_keys k WHERE k.intake_key = v_key LIMIT 1;
+    IF FOUND THEN
+      IF v_event_hash <> v_hash THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'IDEMPOTENCY_CONFLICT'); END IF;
+      SELECT * INTO v_row FROM vynvori_support.support_cases c WHERE c.case_id = v_open;
       RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'caseId', v_row.case_id, 'state', v_row.state, 'revision', v_row.revision, 'replayed', true, 'deduplicated', false);
     END IF;
     SELECT c.case_id INTO v_previous FROM vynvori_support.support_cases c
@@ -512,7 +524,11 @@ BEGIN
     END IF;
     SELECT c.case_id INTO v_open FROM vynvori_support.support_cases c
       WHERE c.owner_profile_id = p_owner AND c.subject_ref = p_subject_ref AND c.kind = p_kind AND NOT (c.state = ANY (vynvori_support.support_case_terminal_states()));
-    IF FOUND THEN v_case := v_open; EXIT; END IF;
+    IF FOUND THEN
+      v_case := v_open;
+      INSERT INTO vynvori_support.case_intake_keys(owner_profile_id, intake_key, intake_hash, case_id) VALUES (p_owner, v_key, v_hash, v_case) ON CONFLICT DO NOTHING;
+      EXIT;
+    END IF;
     IF v_attempt >= 2 THEN RAISE EXCEPTION 'could not settle the case intake' USING ERRCODE = 'serialization_failure'; END IF;
   END LOOP;
   SELECT * INTO v_row FROM vynvori_support.support_cases c WHERE c.case_id = v_case;
@@ -535,7 +551,7 @@ DECLARE
 BEGIN
   IF p_owner IS NULL OR p_case_id IS NULL OR p_kind IS NULL OR p_command_key IS NULL OR p_command_key !~ '^[A-Za-z0-9._:-]{1,128}$'
      OR p_kind NOT IN ('customer_message', 'customer_attachment_ref')
-     OR (p_kind = 'customer_message' AND (p_body IS NULL OR p_reference IS NOT NULL OR p_sha256 IS NOT NULL OR pg_catalog.btrim(p_body) = ''))
+     OR (p_kind = 'customer_message' AND (p_body IS NULL OR p_reference IS NOT NULL OR p_sha256 IS NOT NULL OR p_body ~ '^[\s ​-‍  ⁠﻿]*$'))
      OR (p_kind = 'customer_attachment_ref' AND (p_body IS NOT NULL OR p_reference IS NULL OR p_reference !~ '^[A-Za-z0-9._:/-]{1,128}$' OR (p_sha256 IS NOT NULL AND p_sha256 !~ '^[0-9a-f]{64}$')))
      OR (p_max_chars IS NOT NULL AND p_max_chars < 1) OR (p_attachment_max IS NOT NULL AND p_attachment_max < 1) THEN
     RAISE EXCEPTION 'malformed customer evidence' USING ERRCODE = 'invalid_parameter_value';
@@ -544,7 +560,7 @@ BEGIN
     WHERE c.case_id = p_case_id AND c.owner_profile_id = p_owner AND vynvori_support.support_case_kind_is_customer_visible(c.kind) FOR UPDATE;
   IF NOT FOUND THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'NOT_FOUND'); END IF;
   v_hash := vynvori_support.support_case_command_hash('customer_evidence|' || p_kind || '|' || COALESCE(p_body, '~') || '|' || COALESCE(p_reference, '~') || '|' || COALESCE(p_sha256, '~'));
-  SELECT * INTO v_event FROM vynvori_support.case_events e WHERE e.case_id = p_case_id AND e.command_key = p_command_key;
+  SELECT * INTO v_event FROM vynvori_support.case_events e WHERE e.case_id = p_case_id AND e.actor_kind = 'customer' AND e.command_key = p_command_key;
   IF FOUND THEN
     IF v_event.command_hash <> v_hash THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'IDEMPOTENCY_CONFLICT'); END IF;
     RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'caseId', p_case_id, 'state', v_event.to_state, 'revision', v_event.seq, 'replayed', true);
@@ -591,9 +607,9 @@ BEGIN
   SELECT * INTO v_case FROM vynvori_support.support_cases c WHERE c.case_id = p_case_id AND c.storefront_id = p_storefront FOR UPDATE;
   IF NOT FOUND THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'NOT_FOUND'); END IF;
   v_hash := vynvori_support.support_case_command_hash('transition|' || p_to_state || '|' || p_expected_revision::text || '|' || p_reason_code);
-  SELECT * INTO v_event FROM vynvori_support.case_events e WHERE e.case_id = p_case_id AND e.command_key = p_command_key;
+  SELECT * INTO v_event FROM vynvori_support.case_events e WHERE e.case_id = p_case_id AND e.actor_kind = 'staff' AND e.command_key = p_command_key;
   IF FOUND THEN
-    IF v_event.command_hash <> v_hash THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'IDEMPOTENCY_CONFLICT'); END IF;
+    IF v_event.command_hash <> v_hash OR v_event.actor_ref <> v_gate.g_grant_id::text THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'IDEMPOTENCY_CONFLICT'); END IF;
     RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'caseId', p_case_id, 'state', v_event.to_state, 'revision', v_event.seq, 'replayed', true);
   END IF;
   IF v_case.state = ANY (vynvori_support.support_case_terminal_states()) THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'CASE_CLOSED'); END IF;
@@ -628,9 +644,9 @@ BEGIN
   SELECT * INTO v_case FROM vynvori_support.support_cases c WHERE c.case_id = p_case_id AND c.storefront_id = p_storefront FOR UPDATE;
   IF NOT FOUND THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'NOT_FOUND'); END IF;
   v_hash := vynvori_support.support_case_command_hash('assign|' || p_assignee::text || '|' || p_expected_revision::text);
-  SELECT * INTO v_event FROM vynvori_support.case_events e WHERE e.case_id = p_case_id AND e.command_key = p_command_key;
+  SELECT * INTO v_event FROM vynvori_support.case_events e WHERE e.case_id = p_case_id AND e.actor_kind = 'staff' AND e.command_key = p_command_key;
   IF FOUND THEN
-    IF v_event.command_hash <> v_hash THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'IDEMPOTENCY_CONFLICT'); END IF;
+    IF v_event.command_hash <> v_hash OR v_event.actor_ref <> v_gate.g_grant_id::text THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'IDEMPOTENCY_CONFLICT'); END IF;
     RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'caseId', p_case_id, 'state', v_event.to_state, 'revision', v_event.seq, 'replayed', true);
   END IF;
   IF v_case.state = ANY (vynvori_support.support_case_terminal_states()) THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'CASE_CLOSED'); END IF;
@@ -663,7 +679,7 @@ BEGIN
   IF p_actor IS NULL OR p_case_id IS NULL OR p_storefront IS NULL OR p_kind IS NULL OR p_command_key IS NULL
      OR p_storefront !~ '^[a-z][a-z0-9-]{1,30}$' OR p_command_key !~ '^[A-Za-z0-9._:-]{1,128}$' OR (p_correlation IS NOT NULL AND p_correlation !~ '^[A-Za-z0-9._:-]{1,128}$')
      OR p_kind NOT IN ('staff_note', 'staff_evidence_ref')
-     OR (p_kind = 'staff_note' AND (p_body IS NULL OR p_reference IS NOT NULL OR p_sha256 IS NOT NULL OR pg_catalog.btrim(p_body) = ''))
+     OR (p_kind = 'staff_note' AND (p_body IS NULL OR p_reference IS NOT NULL OR p_sha256 IS NOT NULL OR p_body ~ '^[\s ​-‍  ⁠﻿]*$'))
      OR (p_kind = 'staff_evidence_ref' AND (p_body IS NOT NULL OR p_reference IS NULL OR p_reference !~ '^[A-Za-z0-9._:/-]{1,128}$' OR (p_sha256 IS NOT NULL AND p_sha256 !~ '^[0-9a-f]{64}$')))
      OR (p_max_chars IS NOT NULL AND p_max_chars < 1) THEN
     RAISE EXCEPTION 'malformed case command' USING ERRCODE = 'invalid_parameter_value';
@@ -673,9 +689,9 @@ BEGIN
   SELECT * INTO v_case FROM vynvori_support.support_cases c WHERE c.case_id = p_case_id AND c.storefront_id = p_storefront FOR UPDATE;
   IF NOT FOUND THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'NOT_FOUND'); END IF;
   v_hash := vynvori_support.support_case_command_hash('staff_evidence|' || p_kind || '|' || COALESCE(p_body, '~') || '|' || COALESCE(p_reference, '~') || '|' || COALESCE(p_sha256, '~'));
-  SELECT * INTO v_event FROM vynvori_support.case_events e WHERE e.case_id = p_case_id AND e.command_key = p_command_key;
+  SELECT * INTO v_event FROM vynvori_support.case_events e WHERE e.case_id = p_case_id AND e.actor_kind = 'staff' AND e.command_key = p_command_key;
   IF FOUND THEN
-    IF v_event.command_hash <> v_hash THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'IDEMPOTENCY_CONFLICT'); END IF;
+    IF v_event.command_hash <> v_hash OR v_event.actor_ref <> v_gate.g_grant_id::text THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'IDEMPOTENCY_CONFLICT'); END IF;
     RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'caseId', p_case_id, 'state', v_event.to_state, 'revision', v_event.seq, 'replayed', true);
   END IF;
   IF v_case.state = ANY (vynvori_support.support_case_terminal_states()) THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'CASE_CLOSED'); END IF;
@@ -738,12 +754,18 @@ DECLARE
   v_next jsonb := NULL;
   v_count integer;
 BEGIN
-  IF p_actor IS NULL OR p_storefront IS NULL OR p_limit IS NULL OR p_limit < 1 OR p_storefront !~ '^[a-z][a-z0-9-]{1,30}$'
+  IF p_actor IS NULL OR p_storefront IS NULL OR p_limit IS NULL OR p_limit < 1 OR p_limit > 2147483646 OR p_storefront !~ '^[a-z][a-z0-9-]{1,30}$'
      OR (p_state IS NOT NULL AND NOT (p_state = ANY (vynvori_support.support_case_states()))) OR ((p_after_created IS NULL) <> (p_after_id IS NULL))
      OR (p_correlation IS NOT NULL AND p_correlation !~ '^[A-Za-z0-9._:-]{1,128}$') THEN
     RAISE EXCEPTION 'malformed case query' USING ERRCODE = 'invalid_parameter_value';
   END IF;
-  IF p_after_created IS NOT NULL THEN v_after := p_after_created::timestamptz; END IF;
+  IF p_after_created IS NOT NULL THEN
+    BEGIN
+      v_after := p_after_created::timestamptz;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE EXCEPTION 'malformed case cursor' USING ERRCODE = 'invalid_parameter_value';
+    END;
+  END IF;
   SELECT * INTO v_gate FROM vynvori_support.support_case_staff_gate(p_actor, 'case:read', 'case_queue', 'queue:' || p_storefront, NULL, p_storefront, p_correlation);
   IF NOT v_gate.g_allowed THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'DENIED'); END IF;
   SELECT pg_catalog.jsonb_agg(row_json ORDER BY created_at DESC, case_id DESC), pg_catalog.count(*) INTO v_items, v_count FROM (
@@ -773,7 +795,7 @@ BEGIN
   SELECT * INTO v_case FROM vynvori_support.support_cases c WHERE c.case_id = p_case_id AND c.owner_profile_id = p_owner AND vynvori_support.support_case_kind_is_customer_visible(c.kind);
   IF NOT FOUND THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'NOT_FOUND'); END IF;
   RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'case', pg_catalog.jsonb_build_object('caseId', v_case.case_id, 'kind', v_case.kind, 'state', v_case.state,
-    'storefrontId', v_case.storefront_id, 'createdAt', vynvori_support.support_ts(v_case.created_at), 'updatedAt', vynvori_support.support_ts(v_case.updated_at)));
+    'storefrontId', v_case.storefront_id, 'createdAt', vynvori_support.support_ts(v_case.created_at)));
 END
 $fn$;
 
@@ -785,13 +807,19 @@ DECLARE
   v_next jsonb := NULL;
   v_count integer;
 BEGIN
-  IF p_owner IS NULL OR p_limit IS NULL OR p_limit < 1 OR ((p_after_created IS NULL) <> (p_after_id IS NULL)) THEN
+  IF p_owner IS NULL OR p_limit IS NULL OR p_limit < 1 OR p_limit > 2147483646 OR ((p_after_created IS NULL) <> (p_after_id IS NULL)) THEN
     RAISE EXCEPTION 'malformed case query' USING ERRCODE = 'invalid_parameter_value';
   END IF;
-  IF p_after_created IS NOT NULL THEN v_after := p_after_created::timestamptz; END IF;
+  IF p_after_created IS NOT NULL THEN
+    BEGIN
+      v_after := p_after_created::timestamptz;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE EXCEPTION 'malformed case cursor' USING ERRCODE = 'invalid_parameter_value';
+    END;
+  END IF;
   SELECT pg_catalog.jsonb_agg(row_json ORDER BY created_at DESC, case_id DESC), pg_catalog.count(*) INTO v_items, v_count FROM (
     SELECT c.created_at, c.case_id, pg_catalog.jsonb_build_object('caseId', c.case_id, 'kind', c.kind, 'state', c.state, 'storefrontId', c.storefront_id,
-             'createdAt', vynvori_support.support_ts(c.created_at), 'updatedAt', vynvori_support.support_ts(c.updated_at)) AS row_json
+             'createdAt', vynvori_support.support_ts(c.created_at)) AS row_json
       FROM vynvori_support.support_cases c
      WHERE c.owner_profile_id = p_owner AND vynvori_support.support_case_kind_is_customer_visible(c.kind) AND (v_after IS NULL OR (c.created_at, c.case_id) < (v_after, p_after_id))
      ORDER BY c.created_at DESC, c.case_id DESC LIMIT p_limit + 1) page;

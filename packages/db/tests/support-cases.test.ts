@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Client, Pool } from "pg";
+import type { Pool } from "pg";
 import { SupportCaseViewV1Schema } from "@vynvori/contracts";
 import {
   SUPPORT_CASE_TRANSITIONS, SUPPORT_PUBLIC_KIND, SUPPORT_PUBLIC_STATE, SUPPORT_TERMINAL_STATES, SupportCaseKindV1Schema, SupportCaseStateV1Schema, SupportSourceKindV1Schema,
@@ -15,7 +15,7 @@ import {
   CASE_ATTACHMENT_MAX_ENV_KEY, CASE_MESSAGE_MAX_ENV_KEY, CUSTOMER_CASE_MESSAGES, SUPPORT_CASE_CODES, parseCaseEvidenceLimits, addCustomerEvidence, addStaffEvidence, assignCase, getCaseForStaff, getCustomerCase, listCasesForStaff, listCustomerCases,
   openCustomerCase, openSystemCase, projectCustomerCase, transitionCase, type SupportEvidenceLimits,
 } from "../src/support-cases";
-import { CASE_COMMANDS, CASE_TABLES, OTHER_STORE, STORE, TEST_LIMITS, dropCaseRoles, insertProfile, issueGrant, newCaseRoles, poolAsRole, prepareCaseRuntime, q, seedStaff } from "./support-cases-fixture";
+import { CASE_COMMANDS, CASE_TABLES, OTHER_STORE, STORE, TEST_LIMITS, dropCaseRoles, insertProfile, issueGrant, newCaseRoles, poolAsRole, prepareCaseRuntime, seedStaff } from "./support-cases-fixture";
 import { databaseFor, dropSupport, freshSupport, supportTarget } from "./support-fixture";
 
 /**
@@ -69,10 +69,10 @@ test("pure: quarantine_review has no customer-visible kind and the projection ne
   const sql = strip(migrationSql());
   const visible = [...sql.slice(sql.indexOf("support_case_kind_is_customer_visible")).matchAll(/ARRAY\[([^\]]*)\]/g)][0]![1]!.match(/'([^']+)'/g)!.map(item => item.slice(1, -1));
   assert.deepEqual(visible, KINDS.filter(kind => SUPPORT_PUBLIC_KIND[kind] !== null).sort());
-  const row = { caseId: randomUUID(), kind: "quarantine_review" as SupportCaseKindV1, state: "open" as SupportCaseStateV1, storefrontId: STORE, createdAt: "2026-12-03T10:00:00.000000Z", updatedAt: "2026-12-03T10:00:00.000000Z" };
+  const row = { caseId: randomUUID(), kind: "quarantine_review" as SupportCaseKindV1, state: "open" as SupportCaseStateV1, storefrontId: STORE, createdAt: "2026-12-03T10:00:00.000000Z" };
   assert.equal(projectCustomerCase(row), null);
   const projected = projectCustomerCase({ ...row, kind: "provider_unknown" })!;
-  assert.deepEqual(Object.keys(projected).sort(), ["createdAt", "storefrontId", "updatedAt", "view"]);
+  assert.deepEqual(Object.keys(projected).sort(), ["createdAt", "storefrontId", "view"]);
   assert.deepEqual(Object.keys(projected.view).sort(), ["caseId", "kind", "publicMessage", "state"]);
   assert.equal(projected.view.kind, "financial_reconciliation");
   assert.throws(() => projectCustomerCase({ ...row, kind: "quality_issue", owner: "x" } as never), "an unexpected field is refused, never forwarded");
@@ -181,7 +181,7 @@ test("pure: database answers map to typed results; the raw driver error is dropp
   const staff = fakePool(async () => ({ rows: [{ r: { ok: false, code: "DENIED" } }] }));
   assert.deepEqual(await getCaseForStaff(staff.pool, { actorProfileId: randomUUID(), caseId: randomUUID(), storefrontId: STORE, includeEvidence: false }), { ok: false, code: "DENIED" });
   assert.ok(SUPPORT_CASE_CODES.includes("DENIED") && !SUPPORT_CASE_CODES.some(code => /DENIED_|NO_GRANT|REVOKED|EXPIRED|SELF/.test(code)), "a denial has one code: the reason lives only in the audit row");
-  const stored = fakePool(async () => ({ rows: [{ r: { ok: true, code: "OK", case: { caseId, kind: "quarantine_review", state: "open", storefrontId: STORE, createdAt: "2026-12-03T10:00:00.000000Z", updatedAt: "2026-12-03T10:00:00.000000Z" } } }] }));
+  const stored = fakePool(async () => ({ rows: [{ r: { ok: true, code: "OK", case: { caseId, kind: "quarantine_review", state: "open", storefrontId: STORE, createdAt: "2026-12-03T10:00:00.000000Z" } } }] }));
   assert.deepEqual(await getCustomerCase(stored.pool, randomUUID(), caseId), { ok: false, code: "NOT_FOUND" }, "defence in depth: a staff-only kind is absent even if the database returned it");
 });
 
@@ -593,6 +593,54 @@ test("customer and staff case commands under dedicated non-superuser roles (Post
       await admin.query("CREATE TRIGGER evil BEFORE INSERT ON pg_temp.support_cases FOR EACH ROW EXECUTE FUNCTION vynvori_support.support_case_write_guard()");
       await assert.rejects(admin.query(`INSERT INTO pg_temp.support_cases(case_id, owner_profile_id, storefront_id, kind, state, revision, subject_ref, source_kind) VALUES (gen_random_uuid(), '${customer}', '${STORE}', 'quality_issue', 'open', 1, 's', 'customer_report')`), /unexpected context/);
       await admin.query("DROP TABLE pg_temp.support_cases");
+      assert.deepEqual(await invariants(), []);
+    });
+
+    await t.test("review regressions: a replayed system fact never reopens a closed case; key spaces are per actor kind; a staff replay is bound to its actor; blank, oversized and malformed values are refused", async () => {
+      // 1. an occurrence deduplicated onto an open case is remembered: replaying it after the case closed returns that case, never a new one
+      const sys = { ownerProfileId: customer, storefrontId: STORE, kind: "provider_unknown" as const, sourceKind: "unknown_hold" as const, subjectRef: "op-review-1", actor: "ledger-observer" };
+      const ref1 = "r1-" + randomUUID().slice(0, 6), ref2 = "r2-" + randomUUID().slice(0, 6);
+      const first = await openSystemCase(db, { ...sys, sourceRef: ref1 }); assert.ok(first.ok); if (!first.ok) return;
+      const second = await openSystemCase(db, { ...sys, sourceRef: ref2 }); assert.ok(second.ok && second.caseId === first.caseId && second.deduplicated);
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support.case_intake_keys WHERE case_id=$1 AND intake_key LIKE 'sys:%'", [first.caseId])).rows[0].n, 1, "the deduplicated occurrence is recorded");
+      assert.ok((await move(first.caseId, "resolved_no_action", 1, staff.decider)).ok);
+      const before = await counts();
+      const replay = await openSystemCase(db, { ...sys, sourceRef: ref2 });
+      assert.ok(replay.ok && replay.replayed && replay.caseId === first.caseId && replay.state === "resolved_no_action", "the replay returns the closed case: " + JSON.stringify(replay));
+      assert.deepEqual(await openSystemCase(db, { ...sys, sourceRef: ref2, subjectRef: "op-review-other" }), { ok: false, code: "IDEMPOTENCY_CONFLICT" }, "and a changed fact under the same ref conflicts");
+      assert.equal((await counts()).support_cases, before.support_cases, "no case appeared");
+      const fresh = await openSystemCase(db, { ...sys, sourceRef: "r4-" + randomUUID().slice(0, 6) });
+      assert.ok(fresh.ok && fresh.caseId !== first.caseId && !fresh.replayed, "a genuinely new occurrence after the close opens a new case linked to the old one");
+      // 2. key spaces per actor kind
+      const c = await open(customer, "op-review-2"); const shared = "same-key-" + randomUUID().slice(0, 6);
+      assert.ok((await addCustomerEvidence(db, { kind: "customer_message", ownerProfileId: customer, caseId: c.caseId, body: "hello", commandKey: shared }, TEST_LIMITS)).ok);
+      const staffMove = await move(c.caseId, "triaged", 2, staff.support, { commandKey: shared });
+      assert.ok(staffMove.ok && !staffMove.replayed, "a customer cannot squat a staff command key");
+      const sysCase = await openSystemCase(db, { ...sys, subjectRef: "op-review-3", sourceRef: "r3-" + randomUUID().slice(0, 6) }); assert.ok(sysCase.ok);
+      if (sysCase.ok) assert.ok((await move(sysCase.caseId, "triaged", 1, staff.support, { commandKey: "open" })).ok, "the system 'open' key does not block staff");
+      // 3. a replay is bound to the staff member who sent the command
+      const d = await open(customer, "op-review-4"), boundKey = key("bound");
+      assert.ok((await move(d.caseId, "triaged", 1, staff.support, { commandKey: boundKey })).ok);
+      const otherSupport = await insertProfile(admin); await issueGrant(admin, { profileId: otherSupport, role: "support", permissions: ["case:assign", "case:read", "case:read_evidence"] });
+      assert.deepEqual(await move(d.caseId, "triaged", 1, otherSupport, { commandKey: boundKey }), { ok: false, code: "IDEMPOTENCY_CONFLICT" }, "another actor cannot replay my key");
+      const same = await move(d.caseId, "triaged", 1, staff.support, { commandKey: boundKey }); assert.ok(same.ok && same.replayed);
+      // 4. page size: the integer maximum is refused before SQL; the SQL refuses it too
+      assert.deepEqual(await listCustomerCases(db, customer, { limit: 2_147_483_647 }), { ok: false, code: "INVALID_REQUEST" });
+      await assert.rejects(db.query("SELECT vynvori_support.support_case_customer_list($1, NULL, NULL, 2147483647)", [customer]), (error: unknown) => (error as { code?: string }).code === "22023");
+      // 5. blank bodies of every kind of whitespace
+      for (const blank of ["\n\t ", "\u00a0", "\u200b", "\ufeff \u2028", "   "]) {
+        assert.deepEqual(await addCustomerEvidence(db, { kind: "customer_message", ownerProfileId: customer, caseId: c.caseId, body: blank, commandKey: key("b") }, TEST_LIMITS), { ok: false, code: "INVALID_REQUEST" }, JSON.stringify(blank));
+        await assert.rejects(db.query("SELECT vynvori_support.support_case_add_evidence_customer($1,$2,'customer_message',$3,NULL,NULL,'k',40,2)", [customer, c.caseId, blank]), (error: unknown) => (error as { code?: string }).code === "22023");
+      }
+      assert.deepEqual(await addCustomerEvidence(db, { kind: "customer_message", ownerProfileId: customer, caseId: c.caseId, body: "bad\u0000byte", commandKey: key("b") }, TEST_LIMITS), { ok: false, code: "INVALID_REQUEST" }, "NUL never reaches the database");
+      // 6. a malformed cursor is INVALID_REQUEST in the library and 22023 in SQL, never an outage
+      assert.deepEqual(await listCustomerCases(db, customer, { limit: 5, after: { createdAt: "2026-13-45T99:99:99.000000Z", caseId: randomUUID() } }), { ok: false, code: "INVALID_REQUEST" });
+      await assert.rejects(db.query("SELECT vynvori_support.support_case_customer_list($1,'2026-13-45T99:99:99.000000Z',$2,5)", [customer, randomUUID()]), (error: unknown) => (error as { code?: string }).code === "22023");
+      await assert.rejects(db.query("SELECT vynvori_support.support_case_staff_list($1,$2,NULL,NULL,'2026-13-45T99:99:99.000000Z',$3,5,NULL)", [staff.reader, STORE, randomUUID()]), (error: unknown) => (error as { code?: string }).code === "22023");
+      // 7. the customer projection carries no updatedAt
+      const view = await getCustomerCase(db, customer, c.caseId); assert.ok(view.ok && !("updatedAt" in view.case) && !JSON.stringify(view).includes("updatedAt"));
+      // a customer intake key may not use the database's own prefix
+      assert.deepEqual(await openCustomerCase(db, { ownerProfileId: customer, storefrontId: STORE, subjectRef: "op-review-5", intakeKey: "sys:" + "a".repeat(64) }), { ok: false, code: "INVALID_REQUEST" });
       assert.deepEqual(await invariants(), []);
     });
 

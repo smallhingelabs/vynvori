@@ -24,10 +24,18 @@ import {
 const ProfileIdSchema = z.guid().refine(value => value === value.toLowerCase(), "uuid must be lowercase");
 const RefSchema = z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/);
 const KeySchema = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
+/** Customer intake keys may not start with `sys:` (that prefix is the database's own ledger of deduplicated system facts). */
+const IntakeKeySchema = KeySchema.refine(value => !value.startsWith("sys:"), "reserved prefix");
+/** A message that is blank under the database rule (spaces, tabs, line breaks, no-break and zero-width spaces) or holds a NUL byte is refused before any SQL. */
+const BodySchema = z.string().min(1).refine(value => !/^[\s\u00a0\u200b-\u200d\u2028\u2029\u2060\ufeff]*$/.test(value) && !value.includes("\u0000"), "blank or NUL");
 const ReasonSchema = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/);
 const ShaSchema = z.string().regex(/^[0-9a-f]{64}$/);
 const ActorSchema = z.string().regex(/^[a-z][A-Za-z0-9._:-]{0,127}$/);
 const PositiveIntSchema = z.number().int().min(1).max(2_147_483_647);
+/** One below the integer maximum, because the database adds one to look ahead for the next page. A page size has no default and no invented ceiling here; SA10 sets the cap. */
+const PageLimitSchema = z.number().int().min(1).max(2_147_483_646);
+/** A database "data exception" (class 22: bad value, out of range, NUL) is the caller's malformed input; anything else is an outage. */
+const isMalformed = (error: unknown) => /^22/.test(String((error as { code?: unknown }).code ?? ""));
 
 /** Codes a caller may see. A staff denial is always `DENIED` (the precise reason is only in the audit row). */
 export const SUPPORT_CASE_CODES = Object.freeze([
@@ -61,14 +69,14 @@ async function callCommand(db: Pool, sql: string, values: readonly unknown[]): P
     if (!row.ok) return row.currentRevision === undefined ? fail(row.code) : Object.freeze({ ok: false as const, code: row.code, currentRevision: row.currentRevision });
     return Object.freeze({ ok: true as const, caseId: row.caseId, state: row.state, revision: row.revision, replayed: row.replayed, deduplicated: row.deduplicated ?? false });
   } catch (error) {
-    return fail((error as { code?: string }).code === "22023" ? "INVALID_REQUEST" : "UNAVAILABLE");
+    return fail(isMalformed(error) ? "INVALID_REQUEST" : "UNAVAILABLE");
   }
 }
 
 // ---- customer intake and evidence ---------------------------------------------------------------------------------------------------
 
 const OpenCustomerSchema = z.object({
-  ownerProfileId: ProfileIdSchema, storefrontId: SupportStorefrontIdV1Schema, subjectRef: RefSchema, projectId: RefSchema.nullable().default(null), packageId: RefSchema.nullable().default(null), intakeKey: KeySchema,
+  ownerProfileId: ProfileIdSchema, storefrontId: SupportStorefrontIdV1Schema, subjectRef: RefSchema, projectId: RefSchema.nullable().default(null), packageId: RefSchema.nullable().default(null), intakeKey: IntakeKeySchema,
 }).strict();
 export type OpenCustomerCaseInput = z.input<typeof OpenCustomerSchema>;
 
@@ -120,7 +128,7 @@ export function parseCaseEvidenceLimits(env: Readonly<Record<string, string | un
 const LimitsSchema = z.object({ messageMaxChars: PositiveIntSchema.optional(), attachmentMax: PositiveIntSchema.optional() }).strict();
 
 const CustomerEvidenceSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("customer_message"), ownerProfileId: ProfileIdSchema, caseId: z.guid(), body: z.string().min(1), commandKey: KeySchema }).strict(),
+  z.object({ kind: z.literal("customer_message"), ownerProfileId: ProfileIdSchema, caseId: z.guid(), body: BodySchema, commandKey: KeySchema }).strict(),
   z.object({ kind: z.literal("customer_attachment_ref"), ownerProfileId: ProfileIdSchema, caseId: z.guid(), reference: RefSchema, sha256: ShaSchema.nullable().default(null), commandKey: KeySchema }).strict(),
 ]);
 export type CustomerEvidenceInput = z.input<typeof CustomerEvidenceSchema>;
@@ -159,12 +167,12 @@ export interface CustomerCaseSummary {
   readonly view: SupportCaseViewV1;
   /** Brand of the storefront where the case was opened. Read by the owner from any brand's deploy (shared wallet); never an access rule. */
   readonly storefrontId: string;
+  /** No `updatedAt`: staff-internal activity (notes, triage, assignment) must not be observable by the customer through a timestamp. */
   readonly createdAt: string;
-  readonly updatedAt: string;
 }
 
 const CustomerRowSchema = z.object({
-  caseId: z.guid(), kind: SupportCaseKindV1Schema, state: SupportCaseStateV1Schema, storefrontId: SupportStorefrontIdV1Schema, createdAt: z.string(), updatedAt: z.string(),
+  caseId: z.guid(), kind: SupportCaseKindV1Schema, state: SupportCaseStateV1Schema, storefrontId: SupportStorefrontIdV1Schema, createdAt: z.string(),
 }).strict();
 
 /** Allow-list projection. Returns null for a staff-only kind (defence in depth: the database already filters them). */
@@ -173,7 +181,7 @@ export function projectCustomerCase(row: z.infer<typeof CustomerRowSchema>): Cus
   const kind = SUPPORT_PUBLIC_KIND[parsed.kind as SupportCaseKindV1];
   if (kind === null) return null;
   const view = SupportCaseViewV1Schema.parse({ caseId: parsed.caseId, kind, state: SUPPORT_PUBLIC_STATE[parsed.state], publicMessage: CUSTOMER_CASE_MESSAGES[parsed.state] });
-  return Object.freeze({ view, storefrontId: parsed.storefrontId, createdAt: parsed.createdAt, updatedAt: parsed.updatedAt });
+  return Object.freeze({ view, storefrontId: parsed.storefrontId, createdAt: parsed.createdAt });
 }
 
 export type CustomerCaseResult = { readonly ok: true; readonly case: CustomerCaseSummary } | { readonly ok: false; readonly code: "NOT_FOUND" | "INVALID_REQUEST" | "UNAVAILABLE" };
@@ -189,12 +197,12 @@ export async function getCustomerCase(db: Pool, ownerProfileId: string, caseId: 
     if (!parsed.data.ok) return { ok: false, code: "NOT_FOUND" };
     const summary = projectCustomerCase(parsed.data.case);
     return summary ? { ok: true, case: summary } : { ok: false, code: "NOT_FOUND" };
-  } catch (error) { return { ok: false, code: (error as { code?: string }).code === "22023" ? "INVALID_REQUEST" : "UNAVAILABLE" }; }
+  } catch (error) { return { ok: false, code: isMalformed(error) ? "INVALID_REQUEST" : "UNAVAILABLE" }; }
 }
 
 export interface PageCursor { readonly createdAt: string; readonly caseId: string }
-const CursorSchema = z.object({ createdAt: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/), caseId: z.guid() }).strict();
-const PageOptionsSchema = z.object({ limit: PositiveIntSchema, after: CursorSchema.optional() }).strict();
+const CursorSchema = z.object({ createdAt: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/).refine(value => !Number.isNaN(Date.parse(value)), "not a real instant"), caseId: z.guid() }).strict();
+const PageOptionsSchema = z.object({ limit: PageLimitSchema, after: CursorSchema.optional() }).strict();
 export type PageOptions = { readonly limit: number; readonly after?: PageCursor | undefined };
 
 export type CustomerCaseListResult =
@@ -213,7 +221,7 @@ export async function listCustomerCases(db: Pool, ownerProfileId: string, page: 
     if (!parsed.success) return { ok: false, code: "UNAVAILABLE" };
     const items = parsed.data.items.map(projectCustomerCase).filter((item): item is CustomerCaseSummary => item !== null);
     return { ok: true, items, next: parsed.data.next };
-  } catch (error) { return { ok: false, code: (error as { code?: string }).code === "22023" ? "INVALID_REQUEST" : "UNAVAILABLE" }; }
+  } catch (error) { return { ok: false, code: isMalformed(error) ? "INVALID_REQUEST" : "UNAVAILABLE" }; }
 }
 
 // ---- staff commands ----------------------------------------------------------------------------------------------------------------------
@@ -247,7 +255,7 @@ export async function assignCase(db: Pool, input: AssignCaseInput): Promise<Case
 }
 
 const StaffEvidenceSchema = z.discriminatedUnion("kind", [
-  z.object({ ...StaffBase, kind: z.literal("staff_note"), body: z.string().min(1), commandKey: KeySchema }).strict(),
+  z.object({ ...StaffBase, kind: z.literal("staff_note"), body: BodySchema, commandKey: KeySchema }).strict(),
   z.object({ ...StaffBase, kind: z.literal("staff_evidence_ref"), reference: RefSchema, sha256: ShaSchema.nullable().default(null), commandKey: KeySchema }).strict(),
 ]);
 export type StaffEvidenceInput = z.input<typeof StaffEvidenceSchema>;
@@ -293,7 +301,7 @@ export async function getCaseForStaff(db: Pool, input: z.input<typeof StaffGetSc
     if (!row.success) return { ok: false, code: "UNAVAILABLE" };
     if (!row.data.ok) return { ok: false, code: row.data.code };
     return { ok: true, detail: { case: row.data.case, events: row.data.events, evidence: row.data.evidence } };
-  } catch (error) { return { ok: false, code: (error as { code?: string }).code === "22023" ? "INVALID_REQUEST" : "UNAVAILABLE" }; }
+  } catch (error) { return { ok: false, code: isMalformed(error) ? "INVALID_REQUEST" : "UNAVAILABLE" }; }
 }
 
 const InboxItemSchema = z.object({ caseId: z.guid(), kind: SupportCaseKindV1Schema, state: SupportCaseStateV1Schema, revision: PositiveIntSchema, assigneeProfileId: z.guid().nullable(), createdAt: z.string(), updatedAt: z.string() }).strict();
@@ -317,5 +325,5 @@ export async function listCasesForStaff(db: Pool, input: z.input<typeof InboxSch
     if (!row.success) return { ok: false, code: "UNAVAILABLE" };
     if (!row.data.ok) return { ok: false, code: "DENIED" };
     return { ok: true, items: row.data.items, next: row.data.next };
-  } catch (error) { return { ok: false, code: (error as { code?: string }).code === "22023" ? "INVALID_REQUEST" : "UNAVAILABLE" }; }
+  } catch (error) { return { ok: false, code: isMalformed(error) ? "INVALID_REQUEST" : "UNAVAILABLE" }; }
 }
