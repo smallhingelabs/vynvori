@@ -1,4 +1,4 @@
-# M7 ledger roles and grants: proposal (S9, revised by S10 and S11)
+# M7 ledger roles and grants: proposal (S9, revised by S10, S11 and S12)
 
 > **PROPOSAL, NOT APPLIED.** Nothing in this document has been run against staging, production or any Neon database. No migration
 > grants anything. A future apply needs, in this order: the founder's separate remote-database approval, a native backup (the M2
@@ -7,6 +7,12 @@
 >
 > "Tested" below means exercised by the S9 suite. A local PostgreSQL 16 run is feedback only; the evidence is CI's `db-integration`
 > run on PostgreSQL 17.6, recorded in [M7-Evidence.md](M7-Evidence.md).
+
+**S12 revision (M7 S12, migration 0010, ADR-0021 S12 addendum): no grant, role or owner changes.** Migration 0010 adds one invoker-rights
+trigger function and one trigger on `promo_claim_events` (the first event must cite an applied `promo_claim` command, every later event an
+applied `promo_outcome` command, both of the same user). The guard reads `ledger_commands` as the invoker, which the runtime role already
+holds (the 0004 check function reads it too), so no privilege is added, removed or re-owned. Only the journal pin in step 1 and the "tied to
+migrations" limit below advanced from 0009 to 0010; the S9 test applies the proposal verbatim and derives every grant as before.
 
 **S11 revision (M7 S11, migration 0009, ADR-0021 S11 addendum).** Ten `NOLOGIN` roles instead of nine. The S10 command definer is split in
 two so that a database guard can tell the customer path from the system path: `ledger_customer_definer` owns `ledger_command_authorize`
@@ -120,9 +126,9 @@ SELECT check_name, detail FROM (
   UNION ALL SELECT 'schema vynvori_ledger is missing', '' WHERE to_regnamespace('vynvori_ledger') IS NULL
   UNION ALL SELECT 'executor does not own schema', n.nspname || ' owned by ' || pg_get_userbyid(n.nspowner)
     FROM pg_namespace n WHERE n.nspname IN ('vynvori_ledger', 'vynvori_ledger_migrations') AND pg_get_userbyid(n.nspowner) <> current_user
-  UNION ALL SELECT 'journal is not exactly migrations 0001 to 0009 (file and sha256)', coalesce(string_agg(a.file, ',' ORDER BY a.file), 'empty')
+  UNION ALL SELECT 'journal is not exactly migrations 0001 to 0010 (file and sha256)', coalesce(string_agg(a.file, ',' ORDER BY a.file), 'empty')
     FROM vynvori_ledger_migrations.applied a
-    HAVING coalesce(string_agg(a.file || ':' || a.sha256, ',' ORDER BY a.file), '') <> '0001_ledger_schema.sql:a8273f3fac59de2d0c2f1a661a852d22b9a360c9d9c83e672bd7f0d25d74ef4e,0002_wallet_ledger.sql:28a6d0e3727bf8c8cd20d98586d2f2564cb57df31412cd655c150e720ea2ea82,0003_quotes.sql:f32217a8a099728e5956a2166cf6ecc163cb2ea12af4511879fd0e282ba46159,0004_promo_claims.sql:0ceee68eb748af0ed0ddb86558bb652900c15f64fe6a8185a6de358e31dba397,0005_reservations.sql:07948d4f934cdee709da3b7cded3d36919185075991594f6f3e112f2eb8e1ddf,0006_vendor_cost_evidence.sql:2eb40569cc4a5cf3d226dca3a8bf63c393999b4ffd087e9411900cba59c8267a,0007_refinement_slots.sql:f0ca7b72f280b507e68accab25eaa3b712fe0bfca389ace965b01d1d9df06cfb,0008_definer_commands.sql:c92f5f439267aafad451daf4221233289c41d0b9292eb2f17b9b0c72ee21d4c5,0009_close_delivery_evidence.sql:ea59fccf89dfe1abf4e54aa37b098ea776375ed0ff656f098133ab91f057c1dd'
+    HAVING coalesce(string_agg(a.file || ':' || a.sha256, ',' ORDER BY a.file), '') <> '0001_ledger_schema.sql:a8273f3fac59de2d0c2f1a661a852d22b9a360c9d9c83e672bd7f0d25d74ef4e,0002_wallet_ledger.sql:28a6d0e3727bf8c8cd20d98586d2f2564cb57df31412cd655c150e720ea2ea82,0003_quotes.sql:f32217a8a099728e5956a2166cf6ecc163cb2ea12af4511879fd0e282ba46159,0004_promo_claims.sql:0ceee68eb748af0ed0ddb86558bb652900c15f64fe6a8185a6de358e31dba397,0005_reservations.sql:07948d4f934cdee709da3b7cded3d36919185075991594f6f3e112f2eb8e1ddf,0006_vendor_cost_evidence.sql:2eb40569cc4a5cf3d226dca3a8bf63c393999b4ffd087e9411900cba59c8267a,0007_refinement_slots.sql:f0ca7b72f280b507e68accab25eaa3b712fe0bfca389ace965b01d1d9df06cfb,0008_definer_commands.sql:c92f5f439267aafad451daf4221233289c41d0b9292eb2f17b9b0c72ee21d4c5,0009_close_delivery_evidence.sql:ea59fccf89dfe1abf4e54aa37b098ea776375ed0ff656f098133ab91f057c1dd,0010_promo_event_command_kinds.sql:1dd0658e1894db4504835ef8cbc8b24696ae7a793831a01f7bf4158532674df0'
   UNION ALL SELECT 'executor does not own relation', c.relname || ' owned by ' || pg_get_userbyid(c.relowner)
     FROM pg_class c WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND pg_get_userbyid(c.relowner) <> current_user
   UNION ALL SELECT 'executor does not own function', p.proname || ' owned by ' || pg_get_userbyid(p.proowner)
@@ -636,7 +642,7 @@ There is no code bypass and none is added. After step 5:
 4. **Logins are outside this proposal.** Step 6 checks their attributes and memberships when they hold a ledger role. It cannot check how
    their passwords are stored or rotated, or `pg_hba`/network rules. Direct privileges of a login are checked on the ledger and identity
    schemas only.
-5. **The proposal is tied to migrations 0001 to 0009.** Step 1 refuses any other journal, and the test fails if `plan.json` changes
+5. **The proposal is tied to migrations 0001 to 0010.** Step 1 refuses any other journal, and the test fails if `plan.json` changes
    without this document. A migration that adds a table, a column the runtime writes, a trigger that reads another table, or a definer
    function must update this proposal and its test in the same PR (the S8 maintenance rule, extended).
 6. **Database-wide `TEMPORARY` revoke** affects every role in the database (§4 step 2).

@@ -858,7 +858,9 @@ test("S9-B3: migration rollback after the re-own: up -> re-own -> down (DROP wor
     for (const name of ["roles", "runtime", "privileges", "reown"] as const) await env.block(name);
     assert.deepEqual(await endRows(), []);
 
-    await t.test("S9-B3 (down while re-owned): 0009.down, 0008.down and 0007.down succeed because the executor owns the schema (DROP FUNCTION needs schema or function ownership); 0006.down, which REPLACES a re-owned definer, fails with 'must be owner of function' and changes nothing", async () => {
+    await t.test("S9-B3 (down while re-owned): 0010.down, 0009.down, 0008.down and 0007.down succeed because the executor owns the schema (DROP FUNCTION needs schema or function ownership); 0006.down, which REPLACES a re-owned definer, fails with 'must be owner of function' and changes nothing", async () => {
+      await env!.asExec(down(10));
+      assert.equal((await admin.query("SELECT to_regprocedure('vynvori_ledger.promo_claim_events_command_kind_bind()') IS NULL AS gone")).rows[0].gone, true, "the 0010 guard function was dropped by the executor (it is invoker-rights and was never re-owned)");
       await env!.asExec(down(9));
       assert.equal((await admin.query("SELECT to_regclass('vynvori_ledger.ledger_evidence_records') IS NULL AS gone")).rows[0].gone, true, "the evidence table (empty here) and its two definer functions were dropped by the executor although the customer and system definers owned them");
       await env!.asExec(down(8));
@@ -872,8 +874,8 @@ test("S9-B3: migration rollback after the re-own: up -> re-own -> down (DROP wor
       assert.deepEqual(await journal(), migrations.slice(0, 6).map(m => m.file));
     });
 
-    await t.test("S9-B3 (up again): 0007, 0008 and 0009 up as the executor leave their new tables ungranted and their definers owned by the executor, and step 6 says so; steps 3, 4 and 5 again (idempotent; an already re-owned function is a no-op) make the end state exact", async () => {
-      await up(7); await up(8); await up(9);
+    await t.test("S9-B3 (up again): 0007, 0008, 0009 and 0010 up as the executor leave their new tables ungranted and their definers owned by the executor, and step 6 says so; steps 3, 4 and 5 again (idempotent; an already re-owned function is a no-op) make the end state exact", async () => {
+      await up(7); await up(8); await up(9); await up(10);
       const found = (await endRows()).map(r => `${r.check_name}: ${r.detail}`);
       assert.ok(found.some(x => x.startsWith("missing privilege")) && found.some(x => /owner|definer/i.test(x)), JSON.stringify(found));
       for (const name of ["runtime", "privileges", "reown"] as const) await env!.block(name);
@@ -897,9 +899,9 @@ test("S9-B3: migration rollback after the re-own: up -> re-own -> down (DROP wor
       } finally { await admin.query("ROLLBACK"); }
     });
 
-    await t.test("S9-B3 (full): drop_roles, every down 0009 to 0001, every up, then the proposal from step 1: zero rows at steps 1 and 6; undo returns the pre-proposal snapshot", async () => {
+    await t.test("S9-B3 (full): drop_roles, every down 0010 to 0001, every up, then the proposal from step 1: zero rows at steps 1 and 6; undo returns the pre-proposal snapshot", async () => {
       await env!.block("drop_roles");
-      for (let n = 9; n >= 1; n--) await env!.asExec(down(n));
+      for (let n = 10; n >= 1; n--) await env!.asExec(down(n));
       assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_namespace WHERE nspname LIKE 'vynvori_ledger%'")).rows[0].n, 0, "the ledger schemas are gone");
       await applyMigrationsAsExecutor(env!.asExec);
       assert.deepEqual((await admin.query(PRIVILEGE_SNAPSHOT)).rows, before, "up again: the same privileges and owners as the first up");

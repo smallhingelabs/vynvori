@@ -85,16 +85,16 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
     if (state === "claim_unknown") await move("claim_unknown", evidence(operationId, "outcome_unknown"));
     return { userId, claimId: claim.claimId, operationId };
   };
-  /** A raw, applied command row so a raw event insert can satisfy the command FK and the applied-command check. */
-  const rawCommand = async (userId: string) => {
+  /** A raw, applied command row so a raw event insert can satisfy the command FK, the applied-command check and (0010) the command-kind binding. */
+  const rawCommand = async (userId: string, kind = "promo_outcome") => {
     const commandId = randomUUID();
-    await client.query("INSERT INTO vynvori_ledger.ledger_commands(command_id,scope,idempotency_key,request_sha256,user_id,command_kind,outcome) VALUES($1,$2,$3,$4,$5,'raw_promo_probe','applied')",
-      [commandId, `${userId}:raw_promo_probe`, "raw-probe-" + randomUUID(), "a".repeat(64), userId]);
+    await client.query("INSERT INTO vynvori_ledger.ledger_commands(command_id,scope,idempotency_key,request_sha256,user_id,command_kind,outcome) VALUES($1,$2,$3,$4,$5,$6,'applied')",
+      [commandId, `${userId}:${kind}`, "raw-probe-" + randomUUID(), "a".repeat(64), userId, kind]);
     return commandId;
   };
   const rawEvent = async (c: { userId: string; claimId: string; operationId: string }, e: { seq: number; from: string; to: string; kind: string; commandId?: string }) =>
     client.query("INSERT INTO vynvori_ledger.promo_claim_events(event_id,claim_id,user_id,operation_id,seq,from_state,to_state,evidence_kind,evidence_ref,command_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'raw-evidence',$9)",
-      [randomUUID(), c.claimId, c.userId, c.operationId, e.seq, e.from, e.to, e.kind, e.commandId ?? await rawCommand(c.userId)]);
+      [randomUUID(), c.claimId, c.userId, c.operationId, e.seq, e.from, e.to, e.kind, e.commandId ?? await rawCommand(c.userId, e.seq === 1 ? "promo_claim" : "promo_outcome")]);
   const claimRow = async (claimId: string) => (await client.query("SELECT state, event_seq FROM vynvori_ledger.promo_claims WHERE claim_id = $1", [claimId])).rows[0] as { state: string; event_seq: number };
   const count = async (table: string) => (await client.query(`SELECT count(*)::int AS n FROM vynvori_ledger.${table}`)).rows[0].n as number;
   const ledgerSnapshot = async () => ({
@@ -345,8 +345,8 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
       const stranger = await syntheticProfileWithWallet(client);
       await assert.rejects(rawEvent(c, { seq: 2, from: "claim_reserved", to: "consumed", kind: "persisted_delivered", commandId: await rawCommand(stranger) }), anyOf("23000", "23503"), "a command of another user");
       const rejectedCommand = randomUUID();
-      await client.query("INSERT INTO vynvori_ledger.ledger_commands(command_id,scope,idempotency_key,request_sha256,user_id,command_kind,outcome,rejection_code) VALUES($1,$2,$3,$4,$5,'raw_promo_probe','rejected','PROMO_ALREADY_USED')",
-        [rejectedCommand, `${c.userId}:raw_promo_probe`, "raw-rejected-" + randomUUID(), "b".repeat(64), c.userId]);
+      await client.query("INSERT INTO vynvori_ledger.ledger_commands(command_id,scope,idempotency_key,request_sha256,user_id,command_kind,outcome,rejection_code) VALUES($1,$2,$3,$4,$5,'promo_outcome','rejected','PROMO_ALREADY_USED')",
+        [rejectedCommand, `${c.userId}:promo_outcome`, "raw-rejected-" + randomUUID(), "b".repeat(64), c.userId]);
       await assert.rejects(rawEvent(c, { seq: 2, from: "claim_reserved", to: "consumed", kind: "persisted_delivered", commandId: rejectedCommand }), sqlCode("23000"), "a rejected command is not an applied one");
       const commandId = await rawCommand(c.userId);
       await rawEvent(c, { seq: 2, from: "claim_reserved", to: "consumed", kind: "persisted_delivered", commandId });
@@ -354,6 +354,57 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
       const unknown = await claimFor("claim_unknown");
       await assert.rejects(client.query("INSERT INTO vynvori_ledger.promo_claim_events(event_id,claim_id,user_id,operation_id,seq,from_state,to_state,evidence_kind,evidence_ref,command_id) VALUES($1,$2,$3,$4,3,'claim_unknown','consumed','reconciled_delivered','raw-evidence',$5)",
         [randomUUID(), unknown.claimId, unknown.userId, unknown.operationId, commandId]), anyOf("23000", "23503"), "a command of another user cannot be reused");
+    });
+
+    await t.test("0010 binds every event to its command KIND: seq 1 needs an applied promo_claim command, every later event (reconciled_* included) an applied promo_outcome command; any other kind is refused and changes nothing", async () => {
+      const bound = (e: unknown) => (e as { code?: string; message?: string }).code === "23000" && /must be written by a promo_claim command/.test((e as { message?: string }).message ?? "");
+      const first = await claimFor("eligible");
+      // Commands of the wrong kind: a later-event kind for seq 1, a made-up kind, and the kind of an unrelated ledger command.
+      for (const kind of ["promo_outcome", "raw_promo_probe", "quote_issue", "promo_claims"]) {
+        await assert.rejects(rawEvent(first, { seq: 1, from: "eligible", to: "claim_reserved", kind: "claim_requested", commandId: await rawCommand(first.userId, kind) }), bound, `seq 1 cited a ${kind} command`);
+      }
+      assert.deepEqual(await claimRow(first.claimId), { state: "eligible", event_seq: 0 }, "no refused event moved the claim");
+      await rawEvent(first, { seq: 1, from: "eligible", to: "claim_reserved", kind: "claim_requested", commandId: await rawCommand(first.userId, "promo_claim") });
+      assert.deepEqual(await claimRow(first.claimId), { state: "claim_reserved", event_seq: 1 }, "a promo_claim command backs the first event");
+
+      const reserved = await claimFor("claim_reserved");
+      for (const kind of ["promo_claim", "raw_promo_probe", "quote_issue", "promo_outcomes"]) {
+        for (const [to, evidenceKind] of [["consumed", "persisted_delivered"], ["verified_uncharged_failure", "verified_zero_charge_failure"], ["claim_unknown", "outcome_unknown"]] as const) {
+          await assert.rejects(rawEvent(reserved, { seq: 2, from: "claim_reserved", to, kind: evidenceKind, commandId: await rawCommand(reserved.userId, kind) }), bound, `claim_reserved -> ${to} cited a ${kind} command`);
+        }
+      }
+      assert.deepEqual(await claimRow(reserved.claimId), { state: "claim_reserved", event_seq: 1 });
+      await rawEvent(reserved, { seq: 2, from: "claim_reserved", to: "claim_unknown", kind: "persistence_failed_under_review", commandId: await rawCommand(reserved.userId, "promo_outcome") });
+
+      // The reconciliation kinds are bound to the kind as well (the actor behind them stays M6b/M8a's, see the ADR S12 addendum).
+      for (const [to, evidenceKind] of [["consumed", "reconciled_delivered"], ["verified_uncharged_failure", "reconciled_uncharged_failure"]] as const) {
+        const unknown = await claimFor("claim_unknown");
+        await assert.rejects(rawEvent(unknown, { seq: 3, from: "claim_unknown", to, kind: evidenceKind, commandId: await rawCommand(unknown.userId, "promo_claim") }), bound, `${evidenceKind} cited a promo_claim command`);
+        assert.deepEqual(await claimRow(unknown.claimId), { state: "claim_unknown", event_seq: 2 });
+        await rawEvent(unknown, { seq: 3, from: "claim_unknown", to, kind: evidenceKind, commandId: await rawCommand(unknown.userId, "promo_outcome") });
+        assert.equal((await claimRow(unknown.claimId)).state, to);
+      }
+
+      // Rejected and foreign commands of the right kind are still refused (0004 check, which runs first), and the failing statement leaves nothing behind.
+      const other = await claimFor("claim_reserved"), stranger = await syntheticProfileWithWallet(client);
+      await assert.rejects(rawEvent(other, { seq: 2, from: "claim_reserved", to: "consumed", kind: "persisted_delivered", commandId: await rawCommand(stranger, "promo_outcome") }), anyOf("23000", "23503"), "a promo_outcome command of another user");
+      assert.deepEqual(await claimRow(other.claimId), { state: "claim_reserved", event_seq: 1 });
+
+      // Everything written in this file honours the binding, for every claim and every state.
+      const kinds = (await client.query(`SELECT e.seq, c.command_kind, count(*)::int AS n FROM vynvori_ledger.promo_claim_events e JOIN vynvori_ledger.ledger_commands c ON c.command_id = e.command_id AND c.user_id = e.user_id GROUP BY e.seq, c.command_kind ORDER BY e.seq, c.command_kind`)).rows as { seq: number; command_kind: string; n: number }[];
+      assert.ok(kinds.length > 0);
+      for (const row of kinds) assert.equal(row.command_kind, row.seq === 1 ? "promo_claim" : "promo_outcome", `seq ${row.seq} is backed by ${row.command_kind}`);
+    });
+
+    await t.test("0010 does not change the library paths: claimPromo and markPromoOutcome still complete every legal edge, replay, and persist business rejections", async () => {
+      const userId = await syntheticProfileWithWallet(client), operationId = operation();
+      const { claim } = await claimPromo(pool, { userId, operationId, idempotencyKey: key("bind-claim") });
+      const moved = await markPromoOutcome(pool, { userId, claimId: claim.claimId, idempotencyKey: key("bind-outcome"), outcome: "claim_unknown", evidence: evidence(operationId, "outcome_unknown") });
+      assert.equal(moved.claim.state, "claim_unknown");
+      const resolved = await markPromoOutcome(pool, { userId, claimId: claim.claimId, idempotencyKey: key("bind-reconcile"), outcome: "consumed", evidence: delivered(operationId, "reconciled_delivered") });
+      assert.deepEqual([resolved.claim.state, resolved.claim.eventSeq, resolved.replayed], ["consumed", 3, false]);
+      const rows = (await client.query(`SELECT e.seq, c.command_kind FROM vynvori_ledger.promo_claim_events e JOIN vynvori_ledger.ledger_commands c ON c.command_id = e.command_id WHERE e.claim_id = $1 ORDER BY e.seq`, [claim.claimId])).rows;
+      assert.deepEqual(rows, [{ seq: 1, command_kind: "promo_claim" }, { seq: 2, command_kind: "promo_outcome" }, { seq: 3, command_kind: "promo_outcome" }]);
     });
 
     await t.test("claim state changes only through event inserts: direct UPDATE, a depth-2 TEMP-trigger UPDATE, DELETE and TRUNCATE are all rejected, even for a superuser", async () => {
