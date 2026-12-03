@@ -1,0 +1,58 @@
+/* M6a SM4: ST-00 to ST-03. Every selector starts with .st-entry, so nothing here can reach another screen or the rest of the site.
+   Role variables only (--surface, --panel, --foreground, --muted, --rule, --control, --focus, --selected, --on-selected, --accent-text):
+   each brand look points them at its own palette, so there is no brand-specific rule in this file. Imported by the routes that mount the
+   screens, never by a screen component (a component must render in Node for unit tests). */
+.st-entry { display:grid; gap:clamp(24px,3.5vw,44px); max-width:880px; width:100%; min-width:0; margin:0 auto; color:var(--foreground); }
+.st-entry * { min-width:0; overflow-wrap:anywhere; }
+.st-entry h1,.st-entry h2,.st-entry p,.st-entry ol,.st-entry ul,.st-entry dl,.st-entry dd,.st-entry fieldset { margin:0; }
+.st-entry-head { display:grid; gap:clamp(12px,1.6vw,20px); justify-items:start; }
+.st-entry-head .lede { max-width:52ch; }
+.st-entry .meta { color:var(--muted); }
+.st-entry .notice { max-width:62ch; }
+.st-entry-error { border-color:var(--accent-text,var(--foreground)); border-left-width:6px; }
+.st-entry-error .meta { color:var(--foreground); }
+
+/* ST-00 */
+.st-entry-start { max-width:var(--max,1180px); }
+.st-entry-modes { list-style:none; padding:0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:clamp(14px,2vw,24px); }
+.st-entry-mode { display:grid; gap:14px; justify-items:start; align-content:end; min-height:clamp(220px,22vw,300px); padding:clamp(20px,2.5vw,32px); border:1px solid var(--control); }
+.st-entry-mode .meta { color:var(--accent-text,var(--muted)); }
+.st-entry-mode p:not(.meta) { max-width:36ch; color:var(--muted); }
+.st-entry-how { display:grid; gap:14px; padding-top:clamp(20px,3vw,36px); border-top:1px solid var(--rule); }
+.st-entry-how ol { display:grid; gap:10px; padding-left:1.4em; max-width:58ch; }
+.st-entry-byo { display:flex; flex-wrap:wrap; gap:12px 20px; align-items:center; padding-top:clamp(20px,3vw,36px); border-top:1px solid var(--rule); }
+
+/* ST-01 to ST-03 */
+.st-entry-draft,.st-entry-preview,.st-entry-brief,.st-entry-claim { display:grid; gap:10px; padding:clamp(16px,2vw,24px); border:1px solid var(--rule); background:var(--panel); }
+.st-entry-facts { display:grid; gap:8px; }
+.st-entry-facts>div { display:grid; grid-template-columns:minmax(0,12ch) minmax(0,1fr); gap:4px 16px; padding-top:8px; border-top:1px solid var(--rule); }
+.st-entry-facts dt { color:var(--muted); }
+.st-entry-index ol { list-style:none; padding:0; display:flex; flex-wrap:wrap; gap:6px 18px; }
+.st-entry-index a { display:inline-flex; align-items:center; min-height:44px; text-decoration:underline; text-underline-offset:4px; }
+.st-entry-steps { list-style:none; padding:0; display:grid; gap:clamp(16px,2vw,24px); }
+.st-entry-steps>li { scroll-margin-top:24px; }
+.st-entry fieldset { display:grid; gap:14px; padding:clamp(16px,2vw,24px); border:1px solid var(--control); }
+.st-entry legend { padding:0 8px; }
+.st-entry-legend { font-weight:600; }
+.st-entry-fields { display:grid; gap:18px; }
+.st-entry-field { display:grid; gap:6px; }
+.st-entry-field>label { font-weight:600; }
+.st-entry input[type="text"],.st-entry textarea { width:100%; min-height:48px; padding:10px 12px; border:1px solid var(--control); border-radius:0; background:transparent; color:var(--foreground); font:inherit; }
+.st-entry textarea { resize:vertical; }
+.st-entry input:focus-visible,.st-entry textarea:focus-visible,.st-entry a:focus-visible,.st-entry button:focus-visible { outline:3px solid var(--focus); outline-offset:2px; }
+.st-entry-choices { display:flex; flex-wrap:wrap; gap:10px; }
+.st-entry-choice,.st-entry-check>label { display:inline-flex; align-items:center; gap:10px; min-height:48px; padding:8px 14px; border:1px solid var(--control); cursor:pointer; }
+.st-entry-check>label { display:flex; border:0; padding:0; }
+.st-entry-choice input,.st-entry-check input { width:22px; height:22px; flex:none; accent-color:var(--selected); }
+.st-entry-stepnav { display:flex; flex-wrap:wrap; gap:6px 24px; }
+.st-entry-actions { display:flex; flex-wrap:wrap; gap:12px; align-items:stretch; }
+.st-entry-actions .button { justify-content:center; text-align:center; }
+.st-entry .button:disabled { cursor:not-allowed; }
+
+@media(max-width:720px) {
+  .st-entry-modes { grid-template-columns:minmax(0,1fr); }
+  .st-entry-mode { min-height:0; }
+  .st-entry-facts>div { grid-template-columns:minmax(0,1fr); }
+  .st-entry-actions { flex-direction:column; }
+  .st-entry-actions .button { width:100%; }
+}
