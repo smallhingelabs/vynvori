@@ -154,7 +154,11 @@ export function promoQuoteView(scope: StudioScope, record: ProjectRecord, env: E
 
 /** Show the 3+2 bundle quote for the approved plan. Allowed from the offer choice, after the promo, and again to refresh a stale quote. */
 export function quoteBundle(ctx: EngineContext, record: ProjectRecord, command: Readonly<{ approvedPlanVersionId: string; directionIds: readonly string[] }>): Outcome {
-  if (!record.approved) return reject("PLAN_NOT_APPROVED", "Approve the plan before asking for a quote.");
+  if (!record.approved) {
+    return record.retiredPlanVersionIds.includes(command.approvedPlanVersionId)
+      ? reject("PLAN_STALE", "The brief changed, so that plan is no longer current.")
+      : reject("PLAN_NOT_APPROVED", "Approve the plan before asking for a quote.");
+  }
   if (!["offer_choice", "promo_review", "bundle_quote"].includes(record.stage)) return reject("WRONG_STAGE", "A bundle quote is asked for from the offer screen.");
   if (command.approvedPlanVersionId !== record.approved.planVersionId) return reject("PLAN_STALE", "The plan changed after you read it.");
   const approvedIds = record.approved.directions.map(direction => direction.directionId);

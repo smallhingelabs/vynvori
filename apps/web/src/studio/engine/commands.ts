@@ -124,7 +124,10 @@ export function createStudioEngine(options: StudioEngineOptions = {}): StudioEng
       } else {
         const changed = outcome.record !== record;
         const next: ProjectRecord = changed ? { ...outcome.record, revision: revision + 1 } : outcome.record;
-        const screen = projectScreen(ctx, next, outcome.view ? { view: outcome.view } : {});
+        // The screen shows the state AFTER this command, including the claim it just took or settled.
+        const claims = outcome.claim?.kind === "insert" ? [...ctx.claims, outcome.claim.claim]
+          : outcome.claim?.kind === "update" ? ctx.claims.map(item => (item.claimId === outcome.claim?.claim.claimId ? outcome.claim.claim : item)) : ctx.claims;
+        const screen = projectScreen({ ...ctx, claims }, next, outcome.view ? { view: outcome.view } : {});
         entry = { requestHash: hash, result: { ok: true, replayed: false, projectId: next.projectId, revision: next.revision, screen } };
         projectWrite = !changed && record ? { kind: "assert", projectId: record.projectId, expectedRevision: record.revision } : record ? { kind: "swap", record: next, expectedRevision: record.revision } : { kind: "create", record: next };
         claim = outcome.claim;
