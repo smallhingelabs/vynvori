@@ -249,13 +249,16 @@ test("ledger reservations: authorize, reserve, dispatch and release in disposabl
       const user = await syntheticProfileWithWallet(client);
       await fund(user, SYNTHETIC_BUNDLE_HOLD);
       const quoteVersionId = await issueTestQuote(pool, user, "bundle", qid("atomic")), k = key("atomic");
-      let inserts = 0;
-      const db = faulty(async (text, conn) => {
-        if (!/^INSERT INTO vynvori_ledger\.credit_reservations/.test(text.trim()) || ++inserts !== 3) return;
-        await conn.query("SELECT 1 / 0"); // a real server-reported failure in the middle of the bundle
-      });
-      await assert.rejects(authorizeQuote(db, { userId: user, quoteVersionId, idempotencyKey: k, consent: consent(), now: new Date(), pricePolicy: currentPricePolicy, eligibility: eligibilityPort() }), code("DATABASE_ERROR"));
-      assert.equal(inserts, 3);
+      // S10: the inserts now happen INSIDE ledger_command_authorize, so the fault is injected where it can still be a real server-reported
+      // failure in the middle of the bundle: a trigger (created by the superuser fixture, dropped right after) that raises on the 3rd reservation.
+      await client.query("CREATE FUNCTION public.s5_fail_third_reservation() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN IF NEW.operation_index = 2 THEN PERFORM 1 / 0; END IF; RETURN NEW; END $f$");
+      await client.query("CREATE TRIGGER s5_fail_third_reservation BEFORE INSERT ON vynvori_ledger.credit_reservations FOR EACH ROW EXECUTE FUNCTION public.s5_fail_third_reservation()");
+      try {
+        await assert.rejects(authorizeQuote(pool, { userId: user, quoteVersionId, idempotencyKey: k, consent: consent(), now: new Date(), pricePolicy: currentPricePolicy, eligibility: eligibilityPort() }), code("DATABASE_ERROR"));
+      } finally {
+        await client.query("DROP TRIGGER s5_fail_third_reservation ON vynvori_ledger.credit_reservations");
+        await client.query("DROP FUNCTION public.s5_fail_third_reservation()");
+      }
       for (const table of ["ledger_authorizations", "ledger_packages", "credit_reservations"]) assert.equal(await count(table, user), 0, table);
       assert.equal((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_entries WHERE user_id = $1 AND entry_kind <> 'grant'", [user])).rows[0].n, 0);
       assert.deepEqual(await buckets(user), { a: SYNTHETIC_BUNDLE_HOLD, r: 0, h: 0 });

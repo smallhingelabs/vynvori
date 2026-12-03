@@ -201,10 +201,17 @@ try {
   });
   await runEditorScenarios({ page, base, check, output, result, axe });
   await runVisualScenarios({ page, base, check, result, axe });
-  await check("Missing route and unknown product return real 404 states", async () => {
-    for (const route of ["/not-a-page","/products/not-a-product"]) {
-      const response = await fetch(base+route); assert.equal(response.status,404);
-      assert.match(await response.text(),/THIS PAGE IS NOT HERE/);
+  await check("Missing route, unknown product and unknown skin return real 404 states", async () => {
+    // A raw fetch, with no JavaScript: the branded page must be in the server HTML, not swapped in after hydration. The heading
+    // text alone proves nothing, because Next's bare error shell also carries it inside the RSC payload.
+    for (const route of ["/not-a-page","/products/not-a-product","/products/NOT-A-PRODUCT","/skins/not-a-skin"]) {
+      const response = await fetch(base+route); assert.equal(response.status,404,route);
+      const html = await response.text();
+      assert.match(html,/<h1[^>]*id="nf-h"[^>]*>THIS PAGE IS NOT HERE/,`${route}: branded 404 heading in the server HTML`);
+      assert.doesNotMatch(html,/id="__next_error__"/,`${route}: Next's bare error shell`);
+      assert.match(html,/<meta name="robots" content="noindex"\/>/,`${route}: noindex robots tag`);
+      assert.match(response.headers.get("x-robots-tag") ?? "",/noindex/,`${route}: X-Robots-Tag`);
+      assert.match(html,/<main id="main"/,`${route}: site chrome around the 404`);
     }
   });
   await check("No fatal runtime errors, missing assets or external requests", async () => {
