@@ -139,7 +139,7 @@ export const memeskins = defineBrand({
             title: "Password required",
             hint: "tap, or drag the tab, to reveal",
             tab: "peel",
-            label: "Password required. Peel the strip to show the whole print.",
+            label: "Password required. Tap, or drag the tab, to reveal. Peel the strip to show the whole print.",
             sealedCaption: "half a password. the rest is under the strip.",
           },
         },
