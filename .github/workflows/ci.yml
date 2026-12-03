@@ -11,6 +11,7 @@ name: CI
 #                   Postgres-backed suite with CI_REQUIRE_PG_TESTS=1, the M1b identity harness and the Medusa boot test
 #   container       Medusa and image-processing images built and exercised locally (no registry, no credentials)
 #   browser         production web build in Chromium, Firefox and WebKit, one check per engine
+#   brand-memeskins production web build with BRAND=memeskins plus an HTTP smoke test of its closed (noindex) state
 #
 # Docs-only changes run only `changes` and `integrity`; every other job reports "skipped", which a required check accepts.
 on:
@@ -376,3 +377,95 @@ jobs:
           path: ${{ runner.temp }}/browser-${{ matrix.engine }}
           if-no-files-found: error
           retention-days: 14
+
+  brand-memeskins:
+    # The `build` and `browser` jobs cover the default brand only. A satellite brand is a second deploy of the same app, so
+    # this job builds and starts it with BRAND=memeskins and checks over HTTP what must hold for every brand today: the
+    # routes render, the brand's own pages exist, its icons are its own, and indexing is closed everywhere (header, meta
+    # tag, robots.txt, empty sitemap, no canonical URL, no JSON-LD). No database, no browser engine, no second Postgres
+    # connection: it never touches the db-integration budget. The default-brand harness assertions are not repeated here.
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BRAND: memeskins
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - name: Production build with BRAND=memeskins
+        run: npm run build:web
+      - name: Start the production server and smoke test it
+        run: |
+          set -euo pipefail
+          port=3199
+          base="http://127.0.0.1:${port}"
+          log="$RUNNER_TEMP/memeskins-server.log"
+          node scripts/web.mjs start --port "$port" --hostname 127.0.0.1 > "$log" 2>&1 &
+          server=$!
+          cleanup() { kill "$server" 2>/dev/null || true; }
+          trap 'status=$?; cleanup; if [ "$status" -ne 0 ]; then echo "--- server log ---"; cat "$log"; fi; exit "$status"' EXIT
+
+          ready=
+          for attempt in $(seq 1 60); do
+            if [ "$(curl -fs "$base/api/health" || true)" = '{"status":"ok"}' ]; then ready=1; break; fi
+            kill -0 "$server" 2>/dev/null || { echo 'FAIL server exited before it was ready'; exit 1; }
+            sleep 1
+          done
+          [ -n "$ready" ] || { echo 'FAIL production startup timed out'; exit 1; }
+
+          failures=0
+          pass() { echo "PASS $1"; }
+          fail() { echo "FAIL $1"; failures=$((failures + 1)); }
+          expect() { # expect "<description>" <command...>: pass when the command succeeds
+            local what="$1"; shift
+            if "$@"; then pass "$what"; else fail "$what"; fi
+          }
+          code() { curl -s -o /dev/null -w '%{http_code}' "$base$1"; }
+          is_status() { [ "$(code "$1")" = "$2" ]; }
+          header_is() { [ "$(curl -sI "$base$1" | tr -d '\r' | grep -i "^$2:" | cut -d: -f2- | sed 's/^ *//')" = "$3" ]; }
+
+          # Routes of the brand. /catalogue, /drops and /skins/<id> exist only for a brand that has a catalogue.
+          for route in / /catalogue /drops /skins/001 /studio /cart /gallery /account /robots.txt /sitemap.xml /llms.txt /manifest.webmanifest; do
+            expect "GET $route is 200" is_status "$route" 200
+          done
+          for route in /not-a-page /skins/not-a-skin /products/not-a-product; do
+            expect "GET $route is 404" is_status "$route" 404
+          done
+
+          # Indexing is closed for every brand: header on every response, meta tag and no absolute URLs on every page.
+          for route in / /catalogue /drops /skins/001 /studio /cart /gallery /account /robots.txt; do
+            expect "$route sends X-Robots-Tag: noindex, nofollow" header_is "$route" x-robots-tag 'noindex, nofollow'
+            expect "$route sends the CSP (default-src 'self', frame-ancestors 'none')" bash -c 'curl -sI "$1$2" | tr -d "\r" | grep -i "^content-security-policy:" | grep -q "default-src '"'"'self'"'"'.*frame-ancestors '"'"'none'"'"'"' _ "$base" "$route"
+          done
+          for route in / /catalogue /drops /skins/001 /studio /cart /gallery /account; do
+            html="$(curl -s "$base$route")"
+            expect "$route is the memeskins brand" grep -q '<html[^>]* data-brand="memeskins"' <<< "$html"
+            expect "$route has a noindex robots meta tag" grep -q '<meta name="robots" content="noindex, nofollow"/>' <<< "$html"
+            expect "$route has no canonical URL" bash -c '! grep -q "rel=\"canonical\"" <<< "$1"' _ "$html"
+            expect "$route has no JSON-LD" bash -c '! grep -q "application/ld+json" <<< "$1"' _ "$html"
+          done
+          expect "the home page is not the default brand's copy" bash -c '! curl -s "$1/" | grep -qi "nobody else has"' _ "$base"
+          expect "/catalogue renders its heading" bash -c 'curl -s "$1/catalogue" | grep -q "<h1[^>]*>Catalogue"' _ "$base"
+
+          expect "robots.txt disallows everything" bash -c 'curl -s "$1/robots.txt" | grep -qx "Disallow: /"' _ "$base"
+          expect "robots.txt allows nothing and names no sitemap" bash -c '! curl -s "$1/robots.txt" | grep -qiE "^(allow|sitemap):"' _ "$base"
+          expect "sitemap.xml lists no URL" bash -c '! curl -s "$1/sitemap.xml" | grep -q "<url>"' _ "$base"
+
+          # The brand serves its own icon set at the standard URLs (rewrites in next.config.mjs).
+          for icon in favicon.ico icon.svg apple-icon.png; do
+            expect "/$icon is the memeskins icon" bash -c 'curl -s "$1/$2" | cmp -s - "apps/web/public/icons/memeskins/$2"' _ "$base" "$icon"
+          done
+
+          {
+            echo '### BRAND=memeskins smoke test'
+            echo
+            if [ "$failures" -eq 0 ]; then echo 'All checks passed. Indexing is closed; nothing here changes a flag.'; else echo "$failures check(s) failed. See the job log."; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$failures" -eq 0 ]

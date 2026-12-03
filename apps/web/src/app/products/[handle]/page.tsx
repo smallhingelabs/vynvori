@@ -9,6 +9,10 @@ import { routeFor } from "@/lib/seo/routes";
 const PATH = "/products/black-oversized-tshirt";
 // Not indexed until a verified Medusa price and availability exist (docs/technical/25); see src/lib/seo/routes.ts.
 export const metadata: Metadata = publicPageMetadata(PATH);
+// Only the handle listed here exists. With dynamicParams off, an unknown handle takes the normal not-found path and is answered
+// server-side with HTTP 404 and the branded page. Left on, Next streams its bare error shell and only the browser, after
+// hydration, swaps in the branded 404 (a raw fetch, a crawler or a link checker never sees it).
+export const dynamicParams = false;
 export function generateStaticParams() { return [{ handle: "black-oversized-tshirt" }]; }
 
 // Missing values stay visible as slots (AGENTS.md: no invented prices, sizes, measurements or delivery terms).

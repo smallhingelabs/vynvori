@@ -314,26 +314,86 @@ export function scanConformance(label: string, factory: () => Promise<StoreHarne
     assert.equal(ctx.calls.length, 2);
   });
 
-  // ---- access lost while the scanner runs (the C3b gate: guest expired or claimed during a scan)
-  for (const loss of ["expired", "claimed"] as const) {
-    t(`guest ${loss} during a scan: the result is dropped (NOT_FOUND), the asset stays pending and the attempt open; nothing retries`, async () => {
-      let during: () => Promise<void> = async () => {};
-      const ctx = await build({ behaviour: async r => { await during(); return syntheticScanAnswer("clean", r); } }), g = await ctx.pendingAsset(), userId = await ctx.h.newUser();
+  // ---- access lost while the scanner runs (the C3b gate: guest expired or claimed during a scan). M3-F3a: the answer is RECORDED, the caller still gets NOT_FOUND.
+  /** Reads an asset's status after the guest lost access. The harness force-adopts the composition for a new owner: `adoptClaimedGuest` does not look at the guest expiry, so it works for both losses. */
+  async function newOwnerView(ctx: Ctx, g: { id: string; capability: string }, userId: string): Promise<CompositionAccess> {
+    await ctx.h.m1bClaim(g.id, userId);
+    assert.ok(await ctx.store.adoptClaimedGuest(g.id, userId, secretHash(g.capability), new Date()), "the composition is adopted by the new owner");
+    return { kind: "owner", userId };
+  }
+  const LOSS_ANSWERS: readonly [string, SyntheticScanBehaviour, string, string][] = [
+    ["clean", r => syntheticScanAnswer("clean", r), "clean", "pending>clean"],
+    ["infected", r => syntheticScanAnswer("infected", r), "quarantined", "pending>quarantined"],
+    ["error verdict", r => syntheticScanAnswer("error", r), "unknown", "pending>unknown:scanner_error"],
+  ];
+  for (const loss of ["expired", "claimed"] as const) for (const [answer, answerBehaviour, status, event] of LOSS_ANSWERS) {
+    t(`guest ${loss} during a scan answering ${answer}: the caller gets NOT_FOUND, the answer is recorded once, and no second scanner call is ever needed`, async () => {
+      let during: () => Promise<void> = async () => {}, answered = 0;
+      const ctx = await build({ behaviour: async (r, signal) => { await during(); return answered++ === 0 ? answerBehaviour(r, signal) : syntheticScanAnswer("clean", r); } }), g = await ctx.pendingAsset(), userId = await ctx.h.newUser();
       during = async () => { if (loss === "expired") await ctx.h.expireGuest(g.id); else { await ctx.h.m1bClaim(g.id, userId); await ctx.service.claim(g.id, userId, g.capability); } };
       await code(ctx.service.scanAsset(g.id, g.asset.id, g.access, g.bytes), "NOT_FOUND");
       assert.equal(ctx.calls.length, 1);
-      if (loss === "claimed") {
-        const owner: CompositionAccess = { kind: "owner", userId };
-        assert.equal((await ctx.store.getAsset(g.id, g.asset.id, owner, new Date()))!.scanStatus, "pending");
-        assert.deepEqual(await history(ctx, { id: g.id, access: owner }, g.asset.id), [], "the dropped result was never recorded");
-        during = async () => {};
-        assert.equal(await ctx.service.rescanAsset(g.id, g.asset.id, owner), "pending", "the new owner meets the open reservation until its lease passes");
-        assert.equal(ctx.calls.length, 1, "no second call while the first attempt's lease is active");
+      assert.equal(await ctx.store.getAsset(g.id, g.asset.id, g.access, new Date()), null, "the old caller still has no access to anything");
+      during = async () => {};
+      const owner = loss === "claimed" ? { kind: "owner", userId } as CompositionAccess : await newOwnerView(ctx, g, userId);
+      const view = { id: g.id, access: owner };
+      assert.equal((await ctx.store.getAsset(g.id, g.asset.id, owner, new Date()))!.scanStatus, status, "the recorded answer is what the next principal sees");
+      assert.deepEqual(await history(ctx, view, g.asset.id), [event]);
+      const recorded = (await ctx.store.listScanEvents(g.id, g.asset.id, owner, new Date()))!.at(-1)!;
+      assert.equal(recorded.scannerId, "synthetic-scanner"); assert.ok(recorded.attemptId, "the event is tied to the attempt that was reserved before the call");
+      if (status === "unknown") {
+        assert.equal(await ctx.service.rescanAsset(g.id, g.asset.id, owner), "clean", "an unknown answer is the only case that needs an explicit rescan, and it is one request");
+        assert.equal(ctx.calls.length, 2);
       } else {
-        assert.equal(await ctx.store.getAsset(g.id, g.asset.id, g.access, new Date()), null, "an expired guest has no access to anything");
+        assert.equal(await ctx.service.rescanAsset(g.id, g.asset.id, owner), status, "a recorded verdict is reported, not re-scanned");
+        assert.equal(ctx.calls.length, 1, "AGENTS rule 7: the one billable call was not repeated");
       }
     });
   }
+  t("access lost during a scan: the attempt id is the only authority. An unknown, foreign or closed attempt id records nothing and takes the same not_found", async () => {
+    const ctx = await build(), g = await ctx.pendingAsset(), other = await ctx.pendingAsset(2), userId = await ctx.h.newUser(), at = () => new Date();
+    const open = await ctx.store.openScanAttempt(g.id, g.asset.id, g.access, at(), { attemptId: randomUUID(), leaseExpiresAt: new Date(Date.now() + SYNTHETIC_SHORT_LEASE_MS) });
+    assert.equal(open.status, "opened");
+    if (open.status !== "opened") return;
+    const clean = { toStatus: "clean" as const, ...SYNTHETIC_SCAN_EVIDENCE };
+    await ctx.h.m1bClaim(g.id, userId); await ctx.service.claim(g.id, userId, g.capability); // g's guest access is now lost
+    const owner: CompositionAccess = { kind: "owner", userId };
+    // every wrong id: nothing recorded
+    for (const [composition, asset, attemptId] of [
+      [g.id, g.asset.id, randomUUID()],                          // no such attempt
+      [g.id, g.asset.id, open.attempt.attemptId.replace(/.$/, c => (c === "0" ? "1" : "0"))], // one character off
+      [other.id, other.asset.id, open.attempt.attemptId],        // a real open attempt id, aimed at another composition and asset
+      [g.id, other.asset.id, open.attempt.attemptId],            // right composition, another composition's asset
+      [other.id, g.asset.id, open.attempt.attemptId],            // another composition, right asset
+    ] as const) assert.deepEqual(await ctx.store.completeScanAttempt(composition, asset, g.access, at(), { attemptId, result: clean }), { status: "not_found" });
+    assert.deepEqual(await ctx.store.completeScanAttempt("not-a-uuid", g.asset.id, g.access, at(), { attemptId: open.attempt.attemptId, result: clean }), { status: "not_found" });
+    assert.deepEqual(await history(ctx, { id: g.id, access: owner }, g.asset.id), [], "no wrong id wrote an event");
+    assert.deepEqual(await history(ctx, { id: other.id, access: other.access }, other.asset.id), []);
+    // malformed input is still a programming error, not a quiet not_found
+    await assert.rejects(ctx.store.completeScanAttempt(g.id, g.asset.id, g.access, at(), { attemptId: "x", result: clean }), RangeError);
+    await assert.rejects(ctx.store.completeScanAttempt(g.id, g.asset.id, g.access, at(), { attemptId: open.attempt.attemptId, result: { toStatus: "clean", ...SYNTHETIC_SCAN_EVIDENCE, evidenceRef: "" } }), RangeError);
+    // the right id, with the lost access: recorded once, answered not_found
+    assert.deepEqual(await ctx.store.completeScanAttempt(g.id, g.asset.id, g.access, at(), { attemptId: open.attempt.attemptId, result: clean }), { status: "not_found" });
+    assert.deepEqual(await history(ctx, { id: g.id, access: owner }, g.asset.id), ["pending>clean"]);
+    // and it cannot be recorded twice: the attempt is closed now, for the old caller and for the new owner
+    assert.deepEqual(await ctx.store.completeScanAttempt(g.id, g.asset.id, g.access, at(), { attemptId: open.attempt.attemptId, result: { toStatus: "quarantined", ...SYNTHETIC_SCAN_EVIDENCE } }), { status: "not_found" });
+    assert.deepEqual(await ctx.store.completeScanAttempt(g.id, g.asset.id, owner, at(), { attemptId: open.attempt.attemptId, result: { toStatus: "quarantined", ...SYNTHETIC_SCAN_EVIDENCE } }), { status: "rejected", reason: "attempt_not_open", scanStatus: "clean" });
+    assert.deepEqual(await history(ctx, { id: g.id, access: owner }, g.asset.id), ["pending>clean"], "a closed attempt never records a second answer");
+  });
+  t("access lost during a scan, but the lease lapsed and the new owner already closed it: the late answer is dropped and does not overwrite the newer attempt", async () => {
+    const ctx = await build({ config: { scanTimeoutMs: SYNTHETIC_SHORT_TIMEOUT_MS, scanLeaseMs: SYNTHETIC_SHORT_LEASE_MS } }), g = await ctx.pendingAsset(), userId = await ctx.h.newUser();
+    const first = await ctx.store.openScanAttempt(g.id, g.asset.id, g.access, new Date(), { attemptId: randomUUID(), leaseExpiresAt: new Date(Date.now() + SYNTHETIC_SHORT_LEASE_MS) });
+    assert.equal(first.status, "opened"); if (first.status !== "opened") return;
+    await ctx.h.m1bClaim(g.id, userId); await ctx.service.claim(g.id, userId, g.capability);
+    const owner: CompositionAccess = { kind: "owner", userId };
+    await sleep(SYNTHETIC_SHORT_LEASE_MS + 50);
+    assert.equal(await ctx.service.rescanAsset(g.id, g.asset.id, owner), "unknown", "the first explicit request closes the lapsed attempt, with no call");
+    assert.equal(await ctx.service.rescanAsset(g.id, g.asset.id, owner), "clean", "the second scans once");
+    assert.equal(ctx.calls.length, 1);
+    // the first scanner finally answers, for an attempt that is already closed
+    assert.deepEqual(await ctx.store.completeScanAttempt(g.id, g.asset.id, g.access, new Date(), { attemptId: first.attempt.attemptId, result: { toStatus: "quarantined", ...SYNTHETIC_SCAN_EVIDENCE } }), { status: "not_found" });
+    assert.deepEqual(await history(ctx, { id: g.id, access: owner }, g.asset.id), ["pending>unknown:lease_expired", "unknown>pending:rescan_requested", "pending>clean"]);
+  });
 
   // ---- the rescan route: no client-supplied verdict can exist
   t("rescan route: refuses any body (even a verdict) after charging, accepts an empty one, and is limited by *_RESCAN", async () => {
