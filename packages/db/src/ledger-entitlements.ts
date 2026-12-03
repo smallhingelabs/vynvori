@@ -451,6 +451,8 @@ export async function closeBundleWithForfeiture(db: LedgerDb, input: CloseBundle
       disclosingQuote = settled.quote_version_id;
     } else {
       if (finals.some(f => f.state === "settled")) throw new LedgerBusinessRejection("INVALID_TRANSITION");
+      // An explicit close follows an explicit close request: the closure must have begun citing a recorded request (0009 repeats this in the database).
+      if (!(await tx.query(`SELECT 1 FROM ${S}.ledger_package_events WHERE package_id = $1 AND user_id = $2 AND to_state = 'closure_pending' AND begin_reason = 'explicit_close_request' AND close_request_evidence_id IS NOT NULL`, [packageId, userId])).rows.length) throw new LedgerBusinessRejection("INVALID_TRANSITION");
       const authorization = (await tx.query(`SELECT quote_version_id FROM ${S}.ledger_authorizations WHERE authorization_id = $1 AND user_id = $2`, [bundle.authorizationId, userId])).rows[0] as { quote_version_id: string } | undefined;
       if (!authorization) throw new LedgerError("DATABASE_ERROR"); // a package without its authorization is corruption: fail closed
       disclosingQuote = authorization.quote_version_id;
