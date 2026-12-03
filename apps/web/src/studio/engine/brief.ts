@@ -2,6 +2,7 @@
 // same input always produces the same brief. Pure: no clock, no randomness. Brief text is data; it is only ever rendered as text.
 import type { CreativeBriefDisplayV1 } from "@vynvori/contracts";
 import { NormalizedBriefSchema, MOCK_STUDIO_SCHEMA_VERSION, type BriefInput, type NormalizedBrief } from "../types";
+import { moveStage, newProjectRecord, ok, reject, type EngineContext, type Outcome, type ProjectRecord } from "./store";
 
 const collapse = (text: string): string => text.replace(/\s+/g, " ").trim();
 const list = (items: readonly string[]): string[] => items.map(collapse).filter(item => item.length > 0);
@@ -38,3 +39,28 @@ export function briefDisplay(projectId: string, brief: NormalizedBrief): Creativ
 
 /** The version id a plan or a recovery projection uses to name the brief the customer read. */
 export const briefVersionId = (projectId: string, revision: number): string => `${projectId}-brief-r${revision}`;
+
+/** Stages from which a brief edit restarts planning. A promo that is running, or any stage after the bundle is authorized, cannot be restarted from here. */
+const EDITABLE_STAGES: readonly ProjectRecord["stage"][] = ["brief_ready", "director_planning", "director_review", "plan_approved", "offer_choice", "promo_quote", "promo_review", "bundle_quote"];
+
+/**
+ * save_brief. With no project yet it creates one (brief_draft -> brief_ready). With a project it saves a new brief revision, or does
+ * nothing when the content is unchanged. A real change after planning restarts planning: the draft and the approved plan are retired (an
+ * old plan version is then STALE, never unknown), the shown quote is dropped, and an already consumed promo claim stays consumed (CF-20).
+ * That restart is not an edge of the forward Plane A graph; doc 22 says a revision creates a new plan version, so it is a named rule here.
+ */
+export function saveBrief(ctx: EngineContext, existing: ProjectRecord | null, projectId: string, input: BriefInput): Outcome {
+  if (existing === null) {
+    const brief = normalizeBrief(input, 1);
+    return ok(moveStage({ ...newProjectRecord(projectId, ctx.scenario?.id ?? null), brief }, "brief_ready"));
+  }
+  if (!existing.brief) return reject("WRONG_STAGE", "This project has no brief to edit.");
+  const next = normalizeBrief(input, existing.brief.revision + 1);
+  if (sameBriefContent(existing.brief, next)) return ok(existing);
+  if (!EDITABLE_STAGES.includes(existing.stage)) return reject("WRONG_STAGE", "The brief cannot be edited while a preview is running or after a package is authorized.");
+  const retired = existing.approved ? [...existing.retiredPlanVersionIds, existing.approved.planVersionId] : existing.retiredPlanVersionIds;
+  return ok({
+    ...existing, brief: next, stage: "brief_ready", draft: null, approved: null, retiredPlanVersionIds: retired, bundleQuote: null,
+    promo: { ...existing.promo, chosenDirectionId: null, quote: null },
+  });
+}
