@@ -15,6 +15,18 @@ private-preview and state notices, rights wording, quote and checkout terms. Con
 never reword them. `how-it-works` and `promise` sections take no copy at all, and `promise` plus `how-it-works` cannot be
 left out of the home page.
 
+## Looks
+A brand names its `look`. The look decides the stylesheet scope (`<html data-brand="…">`), the header and footer, and how the
+two disclosure sections are drawn. Two exist:
+
+| Look | Brand | Where it lives |
+|---|---|---|
+| `missing-piece` | vynvori | `app/globals.css`, `app/missing-piece.css`, `components/sections/home.tsx` |
+| `password-catalogue` | memeskins | `app/memeskins.css` (every rule scoped to `html[data-brand="memeskins"]` or an `ms-` class; `tests/memeskins.test.ts` enforces it), `components/sections/password.tsx`, `components/memeskins/` |
+
+Shared screens (editor, studio, proof, bag, account) read the role variables (`--surface`, `--foreground`, `--accent` and the
+rest); a look points those at its own palette and fonts. `poweredBy` is the engine credit a satellite brand shows in its footer.
+
 ## Adding a section type
 1. Add its schema to `schema.ts` and to `sectionSchema` and `SECTION_TYPES`.
 2. Add its renderer in `components/sections/home.tsx`. The `switch` in `Sections` is exhaustive, so the type check fails until you do.
@@ -22,8 +34,10 @@ left out of the home page.
 
 ## Adding a brand
 Copy `vynvori.ts`, change the copy, register it in `BRANDS`. Keep `seo` closed (`origin: null`, `launchApproved: false`).
-`tests/brands.test.ts` and `tests/seo.test.ts` then cover it automatically. Logo geometry (`components/home/symbol.tsx`),
-house art and CSS tokens are still VYNVORI's: a second brand needs those made brand-selectable first.
+`tests/brands.test.ts` and `tests/seo.test.ts` then cover it automatically. Pick a `look` (or add one, see above).
+Still the house brand's for every deploy, and to be made brand-selectable before another brand goes public: the icon files
+(`app/favicon.ico`, `icon.svg`, `apple-icon.png`, `public/icons`), the share card drawing (`lib/seo/share-card.tsx`) and the
+404 and error pages.
 
 ## Swapping in a CMS later
 Replace the body of `getContent` with a fetch at build or revalidation time and parse the result with `pageSchema`. No

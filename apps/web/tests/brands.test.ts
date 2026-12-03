@@ -38,7 +38,7 @@ test("brands: the registry keys equal the brand ids and every brand passes its o
 test("brands: BRAND selects the brand, unset means the default, and anything unknown fails closed", () => {
   assert.equal(resolveBrand(undefined), vynvori);
   assert.equal(resolveBrand("vynvori"), vynvori);
-  for (const bad of ["", "VYNVORI", "memeskins", " vynvori", "constructor", "__proto__", "toString", "../vynvori"]) assert.throws(() => resolveBrand(bad), /Unknown BRAND/, JSON.stringify(bad));
+  for (const bad of ["", "VYNVORI", "MEMESKINS", "meme-skins", " vynvori", "constructor", "__proto__", "toString", "../vynvori"]) assert.throws(() => resolveBrand(bad), /Unknown BRAND/, JSON.stringify(bad));
   const fixture = fixtureBrand(); assert.equal(resolveBrand("fixture-brand", { "fixture-brand": fixture }), fixture);
   assert.equal(activeBrand(), resolveBrand(process.env.BRAND), "the active brand is the one the environment names");
 });

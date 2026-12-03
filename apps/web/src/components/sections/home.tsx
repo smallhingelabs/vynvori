@@ -1,12 +1,13 @@
 import Image from "next/image";
 import Link from "next/link";
 import { Fragment } from "react";
-import type { HeroSection, HouseGridSection, Section, SpecTableSection, StorySection, StudioBandSection } from "@/brands";
+import type { HeroSection, HouseGridSection, Look, Section, SpecTableSection, StorySection, StudioBandSection } from "@/brands";
 import { HeroSlot } from "@/components/home/hero-slot";
 import { CheckedStamp } from "@/components/home/stamp";
 import { BrandSymbol } from "@/components/home/symbol";
 import { HOUSE_ART, Tee } from "@/components/home/tee";
 import { HERO_PREVIEW_NOTE, STUDIO_BAND_STATE } from "@/lib/spec-copy";
+import { MakeBand, PartsProcedure, PartsPromise, PasswordHero } from "./password";
 import { ART_BY_KEY, BrokenLines, Crops, Slot } from "./shared";
 
 // The designed blocks a brand's home page can list, in the order it lists them. Each block owns its markup and layout;
@@ -82,17 +83,23 @@ function Story({ section }: { section: StorySection }) {
   </section>;
 }
 
-/** Renders a page's ordered section list. The switch is exhaustive: adding a section type to the schema fails the type check here. */
-export function Sections({ sections }: { sections: readonly Section[] }) {
+/**
+ * Renders a page's ordered section list. The switch is exhaustive: adding a section type to the schema fails the type check here.
+ * The two disclosure sections ("how-it-works" and "promise") are drawn in the brand's look; neither takes content in either look.
+ */
+export function Sections({ sections, look }: { sections: readonly Section[]; look: Look }) {
+  const parts = look === "password-catalogue";
   return <>{sections.map(section => {
     switch (section.type) {
       case "hero": return <Hero key={section.type} section={section} />;
-      case "how-it-works": return <HowItWorks key={section.type} />;
+      case "password-hero": return <PasswordHero key={section.type} section={section} />;
+      case "how-it-works": return parts ? <PartsProcedure key={section.type} /> : <HowItWorks key={section.type} />;
       case "house-grid": return <HouseGrid key={section.type} section={section} />;
       case "spec-table": return <SpecTable key={section.type} section={section} />;
-      case "promise": return <PromiseSection key={section.type} />;
+      case "promise": return parts ? <PartsPromise key={section.type} /> : <PromiseSection key={section.type} />;
       case "studio-band": return <StudioBand key={section.type} section={section} />;
       case "story": return <Story key={section.type} section={section} />;
+      case "make-band": return <MakeBand key={section.type} section={section} />;
     }
   })}</>;
 }
