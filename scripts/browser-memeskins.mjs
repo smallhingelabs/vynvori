@@ -134,7 +134,13 @@ try {
     assert.deepEqual(found.violations.map(v => ({ id: v.id, nodes: v.nodes.map(n => n.target) })), [], `axe ${label}`);
   };
   const noOverflow = async label => {
-    const o = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, width: innerWidth }));
+    const o = await page.evaluate(() => {
+      const clipped = el => { for (let up = el.parentElement; up && up !== document.body; up = up.parentElement) if (getComputedStyle(up).overflowX !== "visible") return true; return false; };
+      // Name the elements that stick out of the viewport (those inside a scroll container do not count), so a failure on an engine we cannot run locally is diagnosable.
+      const culprits = [...document.querySelectorAll("body *")].filter(el => el.getBoundingClientRect().right > innerWidth + 1 && !clipped(el)).slice(0, 8)
+        .map(el => `${el.tagName.toLowerCase()}.${String(el.getAttribute("class") ?? "").slice(0, 40)} right=${Math.round(el.getBoundingClientRect().right)} width=${Math.round(el.getBoundingClientRect().width)}`);
+      return { scroll: document.documentElement.scrollWidth, width: innerWidth, culprits };
+    });
     assert(o.scroll <= o.width + 1, `${label}: horizontal overflow ${JSON.stringify(o)}`);
   };
   const shot = async name => { await page.screenshot({ path: path.join(output, name), fullPage: true }); result.screenshots.push(name); };

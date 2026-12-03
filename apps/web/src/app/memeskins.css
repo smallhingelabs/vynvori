@@ -165,7 +165,7 @@ html[data-brand="memeskins"] .ms-d4 { font-size:clamp(26px,2.3vw,34px); font-wei
 .ms-tile { background:var(--ms-paper); border-right:1px solid var(--ms-carbon); border-bottom:1px solid var(--ms-carbon); min-width:0; }
 .ms-tile-a { display:flex; flex-direction:column; height:100%; }
 .ms-tile-a:focus-visible { outline-offset:-3px; }
-.ms-tile-img { background:var(--ms-tile); aspect-ratio:1/1.04; display:grid; place-items:center; padding:5% 4% 3%; position:relative; }
+.ms-tile-img { background:var(--ms-tile); aspect-ratio:1/1.04; display:grid; grid-template-columns:minmax(0,1fr); place-items:center; padding:5% 4% 3%; position:relative; }
 .ms-tile-img .ms-tee { height:100%; }
 .ms-tile-new { position:absolute; left:0; top:0; background:var(--ms-sheet); color:var(--ms-added); padding:3px 7px; border-right:1px solid var(--ms-carbon); border-bottom:1px solid var(--ms-carbon); }
 .ms-tile-b { padding:10px 12px 12px; display:grid; gap:7px; border-top:1px solid var(--ms-carbon); flex:1; align-content:start; }
