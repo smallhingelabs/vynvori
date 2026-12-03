@@ -88,7 +88,7 @@ CREATE TABLE vynvori_support.staff_grants(
   valid_until timestamptz NOT NULL,
   issued_by text NOT NULL CONSTRAINT staff_grants_issued_by_shape CHECK (issued_by ~ '^[A-Za-z0-9._:-]{1,128}$'),
   created_at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT staff_grants_window CHECK (valid_until > valid_from),
+  CONSTRAINT staff_grants_window CHECK (valid_until > valid_from AND valid_from > '-infinity'::timestamptz AND valid_until < 'infinity'::timestamptz),
   CONSTRAINT staff_grants_permissions_shape CHECK (vynvori_support.staff_text_array_is_set(permissions) AND cardinality(permissions) BETWEEN 1 AND 32),
   CONSTRAINT staff_grants_permissions_in_ceiling CHECK (permissions <@ vynvori_support.staff_role_ceiling(role)),
   CONSTRAINT staff_grants_scope_shape CHECK (vynvori_support.staff_text_array_is_set(storefront_scope) AND cardinality(storefront_scope) BETWEEN 1 AND 16
@@ -189,6 +189,17 @@ CREATE TRIGGER staff_grant_events_no_truncate BEFORE TRUNCATE ON vynvori_support
 CREATE TRIGGER staff_audit_write_guard BEFORE INSERT ON vynvori_support.staff_audit FOR EACH ROW EXECUTE FUNCTION vynvori_support.staff_write_guard();
 CREATE TRIGGER staff_audit_immutable BEFORE UPDATE OR DELETE ON vynvori_support.staff_audit FOR EACH ROW EXECUTE FUNCTION vynvori_support.reject_mutation();
 CREATE TRIGGER staff_audit_no_truncate BEFORE TRUNCATE ON vynvori_support.staff_audit FOR EACH STATEMENT EXECUTE FUNCTION vynvori_support.reject_mutation();
+-- ENABLE ALWAYS: the guards also fire under session_replication_role = replica (a superuser setting that silences ordinary triggers).
+ALTER TABLE vynvori_support.staff_grants ENABLE ALWAYS TRIGGER staff_grants_write_guard;
+ALTER TABLE vynvori_support.staff_grants ENABLE ALWAYS TRIGGER staff_grants_immutable;
+ALTER TABLE vynvori_support.staff_grants ENABLE ALWAYS TRIGGER staff_grants_no_truncate;
+ALTER TABLE vynvori_support.staff_grant_events ENABLE ALWAYS TRIGGER staff_grant_events_write_guard;
+ALTER TABLE vynvori_support.staff_grant_events ENABLE ALWAYS TRIGGER staff_grant_events_zz_check;
+ALTER TABLE vynvori_support.staff_grant_events ENABLE ALWAYS TRIGGER staff_grant_events_immutable;
+ALTER TABLE vynvori_support.staff_grant_events ENABLE ALWAYS TRIGGER staff_grant_events_no_truncate;
+ALTER TABLE vynvori_support.staff_audit ENABLE ALWAYS TRIGGER staff_audit_write_guard;
+ALTER TABLE vynvori_support.staff_audit ENABLE ALWAYS TRIGGER staff_audit_immutable;
+ALTER TABLE vynvori_support.staff_audit ENABLE ALWAYS TRIGGER staff_audit_no_truncate;
 
 -- ---- operator functions (founder-executed; EXECUTE granted to nobody here) ---------------------------------------------------------
 -- Idempotent on grant_id: the same arguments again return the same id and write nothing; different arguments for an existing id

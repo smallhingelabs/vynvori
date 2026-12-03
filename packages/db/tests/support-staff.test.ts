@@ -84,6 +84,8 @@ test("pure: the request carries no email, name, role or claim, and rejects them"
   assert.ok(!StaffAuthorizationRequestV1Schema.safeParse({ ...good, profileId: "admin@vynvori.example" }).success, "an email is not a profile id");
   assert.ok(!StaffAuthorizationRequestV1Schema.safeParse({ ...good, profileId: good.profileId.toUpperCase() }).success, "profile ids are lowercase uuids");
   assert.ok(!StaffAuthorizationRequestV1Schema.safeParse({ ...good, storefrontId: "*" }).success, "no wildcard storefront");
+  for (const naive of ["2026-12-03T10:00:00", "2026-12-03", "Dec 3 2026 10:00"]) assert.ok(!StaffAuthorizationRequestV1Schema.safeParse({ ...good, stepUpAt: naive }).success, "step-up instant needs an explicit zone: " + naive);
+  assert.ok(StaffAuthorizationRequestV1Schema.safeParse({ ...good, stepUpAt: "2026-12-03T10:00:00.000Z" }).success);
   assert.ok(!StaffAuthorizationRequestV1Schema.safeParse({ ...good, permission: "case:everything" }).success);
 });
 
@@ -165,6 +167,12 @@ test("pure: a signed staff assertion proves who, rejects tampering, expiry, wron
   assert.equal(verifyStaffAssertion(forged(value => { value.role = "administrator"; }), options), null, "an added role claim breaks the MAC");
   assert.equal(verifyStaffAssertion(payload + "." + signature.slice(0, -2) + "AA", options), null, "bad signature");
   assert.equal(verifyStaffAssertion(payload + ".", options), null);
+  { // the last base64url character of a 32-byte MAC carries two unused bits: a second spelling of the same MAC is refused
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const respelled = signature.slice(0, -1) + alphabet[alphabet.indexOf(signature.at(-1)!) ^ 1];
+    assert.deepEqual(Buffer.from(respelled, "base64url"), Buffer.from(signature, "base64url"), "same decoded bytes");
+    assert.equal(verifyStaffAssertion(payload + "." + respelled, options), null, "non-canonical signature spelling");
+  }
   assert.equal(verifyStaffAssertion(payload, options), null);
   assert.equal(verifyStaffAssertion("", options), null);
   assert.equal(verifyStaffAssertion(undefined, options), null);
@@ -267,6 +275,10 @@ test("0002 staff grants: journal, empty tables, definer set, catalogue equals th
       await issue(client, { profileId: await insertProfile(client), permissions: ["case:read"] });
       await assert.rejects(client.query(rollbackSql()), sqlMessage(/refusing rollback: rows exist/));
       assert.equal((await client.query("SELECT count(*)::int AS n FROM vynvori_support.staff_grants")).rows[0].n, 1, "nothing was deleted");
+      // a snapshot taken before the table locks could miss a late row, so any isolation above READ COMMITTED is refused outright
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      await assert.rejects(client.query(rollbackSql()), sqlMessage(/READ COMMITTED/));
+      await client.query("ROLLBACK");
     });
 
     await t.test("rollback on an empty database, a refused second rollback, and up -> down -> up", async () => {
@@ -361,6 +373,21 @@ test("staff authorization behaviour and privileges under dedicated non-superuser
       await assert.rejects(opPool.query("SELECT * FROM vynvori_support.staff_authorize($1,'case:read','vynvori','case','c1',NULL,NULL,NULL,NULL)", [profileId]), PERMISSION_DENIED);
       await assert.rejects(opPool.query("SELECT * FROM vynvori_support.staff_grants"), PERMISSION_DENIED);
       assert.equal((await opPool.query("SELECT vynvori_support.staff_grant_revoke($1,'departure','founder-op') AS r", [grantId])).rows[0].r, true);
+    });
+
+    await t.test("the guards still fire under session_replication_role = replica, and a grant window must be finite", async () => {
+      const profileId = await insertProfile(admin);
+      const grantId = await issue(admin, { profileId, permissions: ["case:read"] });
+      const replica = admin;
+      try {
+        await replica.query("SET session_replication_role = replica");
+        await assert.rejects(replica.query("UPDATE vynvori_support.staff_grants SET policy_version = 'x'"), sqlMessage(APPEND_ONLY), "replica mode does not silence the immutability trigger");
+        await assert.rejects(replica.query("DELETE FROM vynvori_support.staff_audit"), sqlMessage(APPEND_ONLY));
+        await assert.rejects(replica.query("INSERT INTO vynvori_support.staff_grant_events(event_id, grant_id, event_kind, actor_ref, reason_code) VALUES($1,$2,'revoked','x','founder_issued')", [randomUUID(), grantId]), sqlMessage(GUARD_MESSAGE), "replica mode does not silence the write guard");
+      } finally { await replica.query("RESET session_replication_role"); }
+      const bad = (input: Parameters<typeof issue>[1]) => assert.rejects(issue(admin, input), sqlMessage(/staff_grants_window/));
+      await bad({ profileId, until: "infinity" });
+      await bad({ profileId, from: "-infinity" });
     });
 
     await t.test("a trigger function attached to a TEMP table by a role that may execute it refuses to run outside its tables; search_path hijack changes nothing", async () => {

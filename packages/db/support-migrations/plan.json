@@ -5,6 +5,6 @@
   "journalSchema": "vynvori_support_migrations",
   "migrations": [
     { "file": "0001_support_schema.sql", "sha256": "0dcdd51094fd10e01e587a3cd68db311e9a723a68c8d91a3748bedc8c08edf8d" },
-    { "file": "0002_staff_grants.sql", "sha256": "9e34c62d73681e5ab68a9e93c5d69ffcd1f9ca37888246e989348f24c9b10aa5" }
+    { "file": "0002_staff_grants.sql", "sha256": "9d968ea7baac1a98955c86d46dc9a6d63e35b73cbc87fc091baaf6e44e255333" }
   ]
 }

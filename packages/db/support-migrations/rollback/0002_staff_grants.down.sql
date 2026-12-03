@@ -10,6 +10,9 @@
 -- owner (or run this as their owner) first.
 DO $rollback$
 BEGIN
+  IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'run this rollback at READ COMMITTED: a snapshot taken before the table locks could miss a late row';
+  END IF;
   PERFORM pg_catalog.set_config('lock_timeout', '4s', true);
   PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
   PERFORM pg_catalog.pg_advisory_xact_lock(742110, 8); -- same lock as the runner: never races an apply

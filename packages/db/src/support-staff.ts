@@ -127,6 +127,7 @@ export function verifyStaffAssertion(token: unknown, options: VerifyStaffAsserti
     const key = options.keys.get(keyId);
     if (!key || key.byteLength < MIN_KEY_BYTES) return null;
     const expected = mac(key, payload), given = Buffer.from(signature, "base64url");
+    if (given.toString("base64url") !== signature) return null; // canonical encoding only: no malleable second spelling of one MAC
     if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
     const parsed = StaffAssertionV1Schema.safeParse(decoded);
     if (!parsed.success) return null;

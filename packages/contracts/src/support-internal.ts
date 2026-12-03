@@ -190,7 +190,7 @@ export const StaffAuthorizationRequestV1Schema = z.object({
   permission: StaffPermissionV1Schema,
   storefrontId: SupportStorefrontIdV1Schema,
   resource: z.object({ kind: StaffResourceKindSchema, id: StaffResourceIdSchema, ownerProfileId: ProfileIdSchema.nullable() }).strict(),
-  stepUpAt: IsoDateSchema.nullable(),
+  stepUpAt: IsoDateSchema.refine(value => /(Z|[+-]\d{2}:\d{2})$/.test(value), "an instant needs an explicit zone").nullable(),
   correlationId: TextIdSchema.nullable(),
 }).strict();
 export type StaffAuthorizationRequestV1 = z.infer<typeof StaffAuthorizationRequestV1Schema>;
