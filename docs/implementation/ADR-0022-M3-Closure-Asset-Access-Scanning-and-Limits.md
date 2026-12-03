@@ -613,7 +613,7 @@ This is **not** a new way to reach a verdict: every verdict still comes from `ru
 
 - The recording path does not re-check the bytes. It does not need to: the service verified size and SHA-256 before the call, the asset row is immutable, and the event stores the row's hash.
 - A process crash between the call and the record still leaves an open attempt (unchanged): the lease and the explicit two-step recovery remain the answer for that case.
-- The contract comment on `completeScanAttempt` in `packages/contracts/src/composition-port.ts` still says every method answers `not_found` without access. That is true of the outcome, but not of the write. The comment is a shared-lane edit and is left to a coordinator PR (see the pull request).
+- The contract comment on `completeScanAttempt` in `packages/contracts/src/composition-port.ts` now states this behaviour. The coordinator granted that comment-only edit for this PR; no type or method changed.
 - The founder's 2026-11-28 acceptance "two `*_RESCAN` tokens after a mid-scan claim" is no longer needed for a clean, infected or timed-out answer; it still describes the `unknown` and crash cases.
 
 ### Security review (M3-F3a)

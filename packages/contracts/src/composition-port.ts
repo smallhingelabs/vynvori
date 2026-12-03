@@ -94,7 +94,13 @@ export interface CompositionStore {
   listScanEvents(compositionId: string, assetId: string, access: CompositionAccess, now: Date): Promise<readonly ScanEventRecord[] | null>;
   /** Reserve the single scan attempt for a `pending` asset BEFORE any scanner call (AGENTS rule 7). Never retried or expired by the store. */
   openScanAttempt(compositionId: string, assetId: string, access: CompositionAccess, now: Date, input: { attemptId: string; leaseExpiresAt: Date }): Promise<OpenScanAttemptOutcome>;
-  /** Close the open attempt and append its result event (`pending -> clean | quarantined | unknown`) atomically. */
+  /**
+   * Close the open attempt and append its result event (`pending -> clean | quarantined | unknown`) atomically.
+   * Access lost during the scan (M3-F3a, ADR-0022): if the caller no longer passes the access predicate (guest expired or claimed
+   * while the scanner ran), the answer is STILL recorded when `attemptId` names an open attempt on exactly this (composition, asset),
+   * under the asset lock, and the outcome is `not_found` either way, so that caller learns nothing. An unknown, foreign or closed
+   * attempt id records nothing. The attempt id (server-generated, never exposed while open) is the authority in that case.
+   */
   completeScanAttempt(compositionId: string, assetId: string, access: CompositionAccess, now: Date, input: { attemptId: string; result: ScanResultEvent }): Promise<ScanTransitionOutcome>;
   /** Explicit request only: close an attempt whose lease has passed as `lease_expired` and record `pending -> unknown(lease_expired)`. */
   expireScanAttempt(compositionId: string, assetId: string, access: CompositionAccess, now: Date, input: { attemptId: string }): Promise<ScanTransitionOutcome>;
