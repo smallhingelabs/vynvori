@@ -8,6 +8,10 @@
 DO $guard$
 BEGIN
   IF to_regclass('vynvori_composition.asset_scan_events') IS NULL THEN RAISE EXCEPTION 'schema objects not present'; END IF;
+  -- Added with 0003 (ADR-0025): rolling back out of order would leave the journal naming a migration whose predecessor is gone.
+  IF EXISTS (SELECT 1 FROM vynvori_composition_migrations.applied WHERE file > '0002_asset_access_and_limits.sql') THEN
+    RAISE EXCEPTION 'refusing rollback: a later migration is still applied; roll it back first';
+  END IF;
   IF EXISTS (SELECT 1 FROM vynvori_composition.asset_scan_events) OR EXISTS (SELECT 1 FROM vynvori_composition.asset_scan_attempts)
      OR EXISTS (SELECT 1 FROM vynvori_composition.asset_download_grants) THEN
     RAISE EXCEPTION 'refusing rollback: scan events, scan attempts or download grants exist; export them and delete rows deliberately first';

@@ -21,6 +21,8 @@ import { SYNTHETIC_BUNDLE_HOLD, SYNTHETIC_CHARGES, SYNTHETIC_FINAL_HOLD, SYNTHET
  * cluster-global: random per-run names (some deliberately mixed-case or punctuated), dropped at the end, leaks reported.
  * Pool budget: at most 5 pooled connections at any time (rt 2 + rtw 1 + at most 2 short-lived single-connection pools).
  * S5 (0005) adds the reservation definer, its exact S9 privileges and the TEMP-trigger / broad-write-role probes on reservations.
+ * S10 (0008) moves the five reservation commands behind definer command functions: the runtime role below holds EXECUTE on them and NO INSERT on
+ * authorizations, packages or reservations and no UPDATE (workflow_ref); ledger-commands.test.ts proves the role split and the forgery refusals.
  * SYNTHETIC_* values are test-only.
  */
 const SYNTHETIC_UNITS = 4, MAX_POOL_CONNECTIONS = 5;
@@ -45,10 +47,14 @@ const migrationSql = () => ledgerMigrationPlan().migrations.map(m => m.sql);
 const q = (identifier: string) => '"' + identifier.replace(/"/g, '""') + '"';
 const APPLY = "vynvori_ledger.ledger_entries_apply_to_wallet()";
 const APPLY_RESERVATION = "vynvori_ledger.ledger_entries_apply_to_reservation()";
+/** The five S10 (0008) definer command functions, as callable signatures. */
+const S10_COMMANDS = ["vynvori_ledger.ledger_command_authorize(uuid, text, text, boolean, text, uuid, timestamptz, text)", "vynvori_ledger.ledger_command_dispatch(uuid, text, uuid, text)",
+  "vynvori_ledger.ledger_command_release(uuid, text, uuid, text, text, text)", "vynvori_ledger.ledger_command_settle(uuid, text, uuid, text, text, text, boolean, boolean)",
+  "vynvori_ledger.ledger_command_hold(uuid, text, uuid, text, text, text, text)"];
 /** Every S5 (0005) trigger function, with a timing at which it can be attached to a TEMP table for the context-check probe. */
 const S5_FUNCTIONS = ["ledger_authorizations_check_insert", "ledger_packages_check_insert", "credit_reservations_check_insert", "credit_reservations_update_guard",
   "credit_reservations_check_not_pending", "ledger_authorizations_check_complete", "ledger_entries_bind_reservation", "ledger_entries_apply_to_reservation",
-  "ledger_quotes_refuse_authorized_lineage"].map(name => `vynvori_ledger.${name}()`);
+  "ledger_quotes_refuse_authorized_lineage", "ledger_commands_definer_kinds_guard", "credit_reservations_workflow_ref_guard"].map(name => `vynvori_ledger.${name}()`);
 
 test("privilege model B: a non-superuser runtime role cannot move wallet balances, mint credits or alter the ledger", { skip: ledgerTarget.skip }, async t => {
   assert.ok(ledgerTarget.url, "CI_REQUIRE_PG_TESTS=1 requires M7_TEST_POSTGRES_URL or M2_CREATIVE_DATABASE_URL");
@@ -77,7 +83,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
       await admin.query(`GRANT USAGE ON SCHEMA vynvori_identity TO ${q(owner)}`);
       await admin.query(`GRANT REFERENCES ON vynvori_identity.profiles TO ${q(owner)}`);
 
-      await t.test("the migration applies as a plain non-superuser owner; exactly four definer functions, owned by the owner, not executable by the runtime role", async () => {
+      await t.test("the migration applies as a plain non-superuser owner; exactly nine definer functions (the four trigger-side writers and the five S10 commands), owned by the owner; the trigger-side writers are not executable by the runtime role, the commands only through an explicit EXECUTE grant", async () => {
         await admin.query(`SET ROLE ${q(owner)}`);
         try { for (const sql of migrationSql()) await admin.query(sql); } finally { await admin.query("RESET ROLE"); }
         // runtime grants as the S9 proposal will shape them (test only; the migration grants nothing)
@@ -89,10 +95,11 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
           await admin.query(`GRANT SELECT ON vynvori_ledger.ledger_grant_sources TO ${q(role)}`);
           // S3 (ADR-0021 addendum A5): exactly SELECT, INSERT on the three quote tables; no UPDATE anywhere.
           await admin.query(`GRANT SELECT, INSERT ON vynvori_ledger.ledger_quote_lineages, vynvori_ledger.ledger_quotes, vynvori_ledger.ledger_quote_allocations TO ${q(role)}`);
-          // S5 (ADR-0021 S5 addendum): SELECT, INSERT on the three S5 tables and UPDATE of the dispatch marker column only.
+          // S5 (ADR-0021 S5 addendum), as revised by S10 (0008): SELECT only on the three S5 tables (the commands write them as the definer).
           // SELECT on ledger_authorizations is needed by issueQuote/renewQuote too (the lineage-authorized trigger reads it).
-          await admin.query(`GRANT SELECT, INSERT ON vynvori_ledger.ledger_authorizations, vynvori_ledger.ledger_packages, vynvori_ledger.credit_reservations TO ${q(role)}`);
-          await admin.query(`GRANT UPDATE (workflow_ref) ON vynvori_ledger.credit_reservations TO ${q(role)}`);
+          await admin.query(`GRANT SELECT ON vynvori_ledger.ledger_authorizations, vynvori_ledger.ledger_packages, vynvori_ledger.credit_reservations TO ${q(role)}`);
+          // S10: EXECUTE on the five command functions replaces INSERT on those tables and UPDATE (workflow_ref); nothing else is granted.
+          for (const fn of S10_COMMANDS) await admin.query(`GRANT EXECUTE ON FUNCTION ${fn} TO ${q(role)}`);
           // S6 (ADR-0021 S6 addendum): SELECT, INSERT on vendor_cost_evidence; settle and hold need nothing new (they write
           // ledger_entries and ledger_commands, already granted; the reservation definer moves the state).
           await admin.query(`GRANT SELECT, INSERT ON vynvori_ledger.vendor_cost_evidence TO ${q(role)}`);
@@ -102,6 +109,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
           // SELECT ... FOR UPDATE needs an UPDATE privilege on at least one column (as with GRANT UPDATE (user_id) ON wallets above). The
           // lock-only grants are on identity columns the update guards never let change: no state or field can move through them.
           await admin.query(`GRANT UPDATE (package_id) ON vynvori_ledger.ledger_packages TO ${q(role)}`);
+          await admin.query(`GRANT UPDATE (reservation_id) ON vynvori_ledger.credit_reservations TO ${q(role)}`); // S10: the S7 commands lock the final reservation FOR UPDATE as the caller
           await admin.query(`GRANT UPDATE (slot_id) ON vynvori_ledger.refinement_slots TO ${q(role)}`);
         }
         // a role with TABLE-level UPDATE on wallets that is NOT in pg_write_all_data: only the design (not missing privileges) can stop it
@@ -109,7 +117,11 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
         await admin.query(`GRANT SELECT, UPDATE ON vynvori_ledger.wallets TO ${q(rtt)}`);
         assert.equal((await admin.query(`SELECT has_function_privilege($1, '${APPLY}', 'EXECUTE') AS x`, [rt])).rows[0].x, false);
         const definers = (await admin.query("SELECT p.proname, pg_get_userbyid(p.proowner) AS owner FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace AND p.prosecdef")).rows;
-        assert.deepEqual(definers.sort((a, b) => a.proname.localeCompare(b.proname)), [{ proname: "ledger_entries_apply_to_reservation", owner }, { proname: "ledger_entries_apply_to_wallet", owner }, { proname: "ledger_package_events_apply", owner }, { proname: "refinement_slot_events_apply", owner }], "exactly four definers: S2's wallet writer, S5's reservation writer and S7's package and slot writers");
+        assert.deepEqual(definers.sort((a, b) => a.proname.localeCompare(b.proname)), [...["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_hold", "ledger_command_release", "ledger_command_settle", "ledger_entries_apply_to_reservation", "ledger_entries_apply_to_wallet", "ledger_package_events_apply", "refinement_slot_events_apply"].map(proname => ({ proname, owner }))], "exactly nine definers: S2's wallet writer, S5's reservation writer, S7's package and slot writers and S10's five command functions");
+        for (const fn of S10_COMMANDS) {
+          assert.equal((await admin.query("SELECT has_function_privilege($1, $2, 'EXECUTE') AS x", [rt, fn])).rows[0].x, true, `${fn}: granted explicitly above`);
+          assert.equal((await admin.query("SELECT has_function_privilege($1, $2, 'EXECUTE') AS x", [rtt, fn])).rows[0].x, false, `${fn}: no EXECUTE through PUBLIC`);
+        }
         assert.equal((await admin.query(`SELECT has_function_privilege($1, '${APPLY_RESERVATION}', 'EXECUTE') AS x`, [rt])).rows[0].x, false);
         assert.equal((await admin.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_grant_sources")).rows[0].n, 0, "0002 registered no grant source (applied by a non-superuser)");
       });
@@ -468,7 +480,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
         for (const column of ["amount_usd_micros", "reservation_id", "evidence_kind"]) assert.equal((await admin.query("SELECT has_column_privilege($1, 'vynvori_ledger.vendor_cost_evidence', $2, 'UPDATE') AS x", [rt, column])).rows[0].x, false, column);
       });
 
-      await t.test("S5: the runtime role holds no privilege to change state, units, authorizations or packages (42501); its one updatable column cannot rewrite a recorded reference (23000)", async () => {
+      await t.test("S5 (S10): the runtime role holds no privilege to change state, units, the dispatch marker, authorizations or packages (42501); no INSERT on any of them either", async () => {
         const [dispatched, fresh] = [s5Bundle.reservations[0]!, s5Bundle.reservations[1]!];
         const before = [await reservationRow(dispatched.reservationId), await reservationRow(fresh.reservationId), await buckets(s5User)];
         for (const sql of [
@@ -477,11 +489,13 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
           "UPDATE vynvori_ledger.ledger_authorizations SET consent_text_version = 'x'", "DELETE FROM vynvori_ledger.ledger_authorizations", "TRUNCATE vynvori_ledger.ledger_authorizations",
           "UPDATE vynvori_ledger.ledger_packages SET state = 'closed'", "DELETE FROM vynvori_ledger.ledger_packages", "TRUNCATE vynvori_ledger.ledger_packages",
         ]) await assert.rejects(rtPool.query(sql), code("42501"), sql);
-        for (const [table, column, expected] of [["credit_reservations", "workflow_ref", true], ["credit_reservations", "state", false], ["credit_reservations", "hold_units", false], ["credit_reservations", "charge_units", false], ["ledger_packages", "state", false], ["ledger_authorizations", "quote_version_id", false]] as const)
+        for (const [table, column, expected] of [["credit_reservations", "workflow_ref", false], ["credit_reservations", "state", false], ["credit_reservations", "hold_units", false], ["credit_reservations", "charge_units", false], ["ledger_packages", "state", false], ["ledger_authorizations", "quote_version_id", false]] as const)
           assert.equal((await admin.query("SELECT has_column_privilege($1, $2, $3, 'UPDATE') AS x", [rt, `vynvori_ledger.${table}`, column])).rows[0].x, expected, `${table}.${column}`);
-        await assert.rejects(rtPool.query("UPDATE vynvori_ledger.credit_reservations SET workflow_ref = 'wf/forged' WHERE reservation_id = $1", [dispatched.reservationId]), code("23000", /recorded once/), "a recorded reference is never rewritten");
-        await assert.rejects(rtPool.query("UPDATE vynvori_ledger.credit_reservations SET workflow_ref = NULL WHERE reservation_id = $1", [dispatched.reservationId]), code("23000", /recorded once/), "nor cleared");
-        await assert.rejects(rtPool.query("UPDATE vynvori_ledger.credit_reservations SET workflow_ref = workflow_ref WHERE reservation_id = $1", [fresh.reservationId]), code("23000", /recorded once/), "a no-op update is not a dispatch");
+        await assert.rejects(rtPool.query("UPDATE vynvori_ledger.credit_reservations SET reservation_id = reservation_id WHERE reservation_id = $1", [dispatched.reservationId]), code("23000", /recorded once/), "the lock-only column grant moves nothing (reservation)");
+        await assert.rejects(rtPool.query("UPDATE vynvori_ledger.credit_reservations SET workflow_ref = 'wf/forged' WHERE reservation_id = $1", [dispatched.reservationId]), code("42501"), "the runtime role cannot rewrite a recorded reference");
+        await assert.rejects(rtPool.query("UPDATE vynvori_ledger.credit_reservations SET workflow_ref = 'wf/forged' WHERE reservation_id = $1", [fresh.reservationId]), code("42501"), "nor forge a dispatch on a fresh reservation");
+        for (const table of ["ledger_authorizations", "ledger_packages", "credit_reservations"] as const)
+          assert.equal((await admin.query("SELECT has_table_privilege($1, $2, 'INSERT') AS x", [rt, `vynvori_ledger.${table}`])).rows[0].x, false, `no INSERT on ${table}: every authorization, package and reservation is written by ledger_command_authorize`);
         assert.deepEqual([await reservationRow(dispatched.reservationId), await reservationRow(fresh.reservationId), await buckets(s5User)], before);
       });
 
@@ -500,6 +514,8 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
           await assert.rejects(tempTrigger(pool, "state = 'released'"), code("23000", /only through ledger entries/), `${label}: TEMP trigger (depth 2, not the function owner)`);
           await assert.rejects(tempTrigger(pool, "state = 'settled'"), code("23000", /only through ledger entries/), `${label}: TEMP trigger to settled (an S6 edge, but only for the function owner)`);
           await assert.rejects(tempTrigger(pool, "state = 'reconciliation_hold'"), code("23000", /only through ledger entries/), `${label}: TEMP trigger to reconciliation_hold (S6 edge, function owner only)`);
+          // S10: the dispatch marker of a fresh reservation is refused for every role that is not the owner of ledger_command_dispatch(), even one that holds UPDATE by privilege
+          await assert.rejects(pool.query("UPDATE vynvori_ledger.credit_reservations SET workflow_ref = 'wf/forged' WHERE reservation_id = $1", [s5Bundle.reservations[1]!.reservationId]), code("23000", /dispatch marker is written only by its definer command function/), `${label}: forged dispatch marker`);
         };
         await withRole(rtt, pool => probe(pool, "table-level UPDATE"));
         assert.equal((await admin.query("SELECT has_table_privilege($1, 'vynvori_ledger.credit_reservations', 'UPDATE') AS x", [rtw])).rows[0].x, true, "precondition: pg_write_all_data CAN update reservations by privilege alone");
@@ -540,7 +556,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
           "DROP TABLE vynvori_ledger.credit_reservations",
         ]) await assert.rejects(rtPool.query(sql), code("42501"), sql);
         const triggers = (await admin.query("SELECT c.relname, count(*)::int n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND NOT t.tgisinternal AND t.tgenabled = 'O' AND c.relname IN ('credit_reservations','ledger_authorizations','ledger_packages') GROUP BY 1 ORDER BY 1")).rows;
-        assert.deepEqual(triggers, [{ relname: "credit_reservations", n: 5 }, { relname: "ledger_authorizations", n: 4 }, { relname: "ledger_packages", n: 4 }], "every S5 trigger present and enabled (S7 swapped the package trigger for its delete guard and owner-checked update guard)");
+        assert.deepEqual(triggers, [{ relname: "credit_reservations", n: 6 }, { relname: "ledger_authorizations", n: 4 }, { relname: "ledger_packages", n: 4 }], "every S5 trigger present and enabled (S7 swapped the package trigger for its delete guard and owner-checked update guard; S10 added the dispatch-marker guard)");
       });
 
       await t.test("S9 step for S5: re-owning ONLY the reservation definer to a dedicated role with EXACTLY USAGE + SELECT + UPDATE(state) on credit_reservations keeps the path working, fails when any one is removed, and blocks the old owner and a superuser", async () => {
