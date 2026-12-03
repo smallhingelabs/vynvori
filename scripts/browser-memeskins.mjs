@@ -235,7 +235,7 @@ try {
     await freshHome();
     const strip = page.locator(".ms-strip");
     assert.equal(await strip.count(), 1);
-    assert.equal(await strip.getAttribute("aria-label"), "Password required. Peel the strip to show the whole print.");
+    assert.equal(await strip.getAttribute("aria-label"), "Password required. Tap, or drag the tab, to reveal. Peel the strip to show the whole print.");
     assert.equal(await strip.getAttribute("aria-controls"), "ms-hero-print");
     assert.equal(await page.locator("#ms-hero-print").count(), 1, "aria-controls target is missing");
     assert.equal(await page.getByRole("img", { name: /^Print: / }).count(), 1, "the whole print must stay described while the strip covers it");
@@ -652,9 +652,9 @@ try {
       await audit(`empty bag ${width}x${height}`);
     }
     await shot("bag-1440x900.png");
-    await page.getByRole("link", { name: "Browse the catalogue" }).click(); await page.waitForURL(`${base}/catalogue`);
+    await main().getByRole("link", { name: "Browse the catalogue" }).click(); await page.waitForURL(`${base}/catalogue`);
     await open("/cart");
-    await page.getByRole("link", { name: "Make your own" }).click(); await page.waitForURL(`${base}/customize`);
+    await main().getByRole("link", { name: "Make your own" }).click(); await page.waitForURL(`${base}/customize`);
   });
 
   // ---- 9. Reduced motion and 200% text ----

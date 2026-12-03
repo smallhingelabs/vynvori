@@ -89,7 +89,7 @@ export function PasswordFigure({ print, strip }: { print: Print; strip: Strip })
         <Image className="ms-print" src={print.image.src} width={print.image.width} height={print.image.height} alt={`Print: ${print.image.alt}`} sizes="(max-width: 820px) 80vw, 480px" preload />
       </div>
       {peeled ? null : <button type="button" className="ms-strip" ref={button} aria-expanded={false} aria-controls="ms-hero-print" aria-label={strip.label} onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onClick={onClick}>
-        <span className="ms-strip-front" ref={front}><span className="ms-strip-txt"><span className="ms-strip-t">{strip.title}</span><span className="ms-strip-s">{strip.hint}</span></span><span className="ms-strip-tab" aria-hidden="true">← {strip.tab}</span></span>
+        <span className="ms-strip-front" ref={front}><span className="ms-strip-txt"><span className="ms-strip-t">{strip.title}</span>{" "}<span className="ms-strip-s">{strip.hint}</span></span><span className="ms-strip-tab" aria-hidden="true">← {strip.tab}</span></span>
         <span className="ms-strip-flap" aria-hidden="true"><span className="ms-strip-flap-in" ref={flap} /></span>
       </button>}
     </div>
