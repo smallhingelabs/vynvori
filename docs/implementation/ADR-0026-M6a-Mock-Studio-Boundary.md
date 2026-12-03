@@ -1,6 +1,6 @@
 # ADR-0026 — M6a mock Studio boundary
 
-Status: **proposed in PR for M6a step SM0, awaiting the founder's merge.** Implemented stepwise; **NOT deployed, and never to be deployed** (the mock is local and CI only until the founder decides a durable adapter, Q4 of the plan). Each later M6a step appends its own section below and does not rewrite this document. Source plan: `docs/implementation/M6a-Plan.md` (PR #84, unmerged at the time of writing) and the reconciliation in PR #93. Allocated by the coordinator for this step: **ADR-0026** (the reconciliation proposed ADR-0027 for M6a and ADR-0026 for M4; see the open points).
+Status: **proposed in PR for M6a step SM0, awaiting the founder's merge.** Implemented stepwise; **NOT deployed, and never to be deployed** (the mock is local and CI only until the founder decides a durable adapter, Q4 of the plan). Each later M6a step appends its own section below and does not rewrite this document. Source plan: `docs/implementation/M6a-Plan.md` (merged in PR #84) and the reconciliation in PR #93. **ADR-0026** was allocated to M6a SM0 by the coordinator and is recorded in the registry (the reconciliation had proposed ADR-0027 for M6a and ADR-0026 for M4; the registry allocation replaces that proposal).
 
 ## Context
 
@@ -117,7 +117,7 @@ Out of scope here and left `NOT_RUN`:
 
 - **JSX in unit tests.** Tests run under `node --conditions=react-server --import tsx` with no root tsconfig, so `react-dom/server` refuses to load and JSX defaults to the classic runtime. Screen files that tests render carry `/** @jsxRuntime automatic */` and `/** @jsxImportSource react */` as their first lines, and `tests/studio-settings.test.ts` walks the element tree with a small renderer. SM4 to SM7 copy both. Tests are `.ts`, so they use `createElement`.
 - **Stylesheets.** A screen component must not import a stylesheet (Node cannot load `.css`). Each UI step imports its stylesheet from the route or page that mounts it, with `st-` selectors only.
-- **Actions.** The production CSP has `form-action 'none'`, so a `<form>` post cannot be the action mechanism the plan's UI rules describe. Buttons call the same-origin `/api/v1/studio/*` routes with `fetch`. SM3a to SM8 must keep every call a literal same-origin path (the isolation test flags anything else), and SM4 to SM7 confirm whether `scripts/security-smoke.mjs` needs a `fetch(` allowlist entry (root request, C-13 of the reconciliation).
+- **Actions.** The production CSP has `form-action 'none'`, so a `<form>` post cannot be the action mechanism the plan's UI rules describe. Buttons call the same-origin `/api/v1/studio/*` routes with `fetch`. The smoke check refuses the global fetch function in any `apps/web` source file that is not on its short allowlist, so **SM4 to SM8 cannot call the routes until the coordinator adds the reviewed mock client files to that allowlist (a root request, C-13 of the reconciliation)**. Each such client keeps every call a literal same-origin `/api/v1/studio/` path.
 
 ## Rollout
 
@@ -131,7 +131,7 @@ Revert the PR. Nothing is deployed, stored or migrated; the switch is closed eve
 
 - Closed by default for every unset, malformed, hosted and launch-approved input; each reason has a test. The page gate runs before `params` is read and answers the standard `notFound()`; a test asserts the order in every mock page.
 - The static isolation test follows the **import closure** (relative and `@/` imports, re-exports, dynamic `import()` and `require`), not only each file's own imports, and bans `@vynvori/db`, `@vynvori/commerce`, `@vynvori/shared/server`, Medusa and storage SDKs, provider SDKs, Node network and filesystem modules, and the identity, Medusa and composition runtimes. Its own scanner is tested against a synthetic tree with a chain of re-exports, so a bypass fails the suite.
-- No network call: a `fetch` is allowed only to a literal same-origin `/api/v1/studio/` path; `XMLHttpRequest`, `WebSocket`, `EventSource`, `sendBeacon`, `innerHTML`, `dangerouslySetInnerHTML`, `eval` and `new Function` are banned in mock files.
+- No network call: `scripts/security-smoke.mjs` (root lane) already refuses the global `fetch` function, `dangerouslySetInnerHTML` and `eval` in every `apps/web` source file, mock files included, so SM0 needs and adds none; the isolation test adds `XMLHttpRequest`, `WebSocket`, `EventSource`, `sendBeacon` and `innerHTML`, and bans the Node network modules and the SDK packages listed above.
 - Fixtures and engine files are deterministic by test: no `Math.random`, `Date.now`, `new Date()`, timers or random ids (the session id of SM3a lives in `studio/server/`, the only exemption).
 - No secret, key or credential is introduced; the session capability of SM3a is opaque and unsigned by design. No cookie, header or body field can set `storefrontId` or `ownerKey` (the command schemas reject them).
 - The pages are noindex, private paths and out of the sitemap for every brand (tested in `seo.test.ts`).
@@ -143,11 +143,11 @@ None public. No route with state was added. `/studio/fixtures/[screenId]` is a s
 
 ## Resources used
 
-ADR-0026 (granted by the coordinator for this step). No migration journal number, no advisory-lock key, no contracts grant. One commented `.env.example` key name (root grant). `apps/web/src/lib/spec-copy.ts` gained the `STUDIO_MOCK_FRAME` block (task 3 of the SM0 brief says the step adds the key; the file list in plan section 6 omitted it) and `apps/web/src/lib/seo/routes.ts` gained three private prefixes (in the plan's list).
+ADR-0026 (allocated in the registry for this step). No migration journal number, no advisory-lock key, no contracts grant. One commented `.env.example` key name (root grant). `apps/web/src/lib/spec-copy.ts` gained the `STUDIO_MOCK_FRAME` block (task 3 of the SM0 brief says the step adds the key; the file list in plan section 6 omitted it) and `apps/web/src/lib/seo/routes.ts` gained three private prefixes (in the plan's list).
 
 ## Open points for the coordinator
 
-1. **ADR number.** The reconciliation (PR #93, table A) proposes ADR-0026 for M4 and ADR-0027 for M6a. This step was told to use ADR-0026 for M6a. If M4 S1 also takes ADR-0026, one of the two files must be renumbered; the contents of this file reference its number in a few comments, so renumbering is a find and replace.
+1. **ADR number.** Settled: the registry records ADR-0026 for M6a SM0 (ADR-0027 for M8a, M4 takes a later number). No action.
 2. **Switch tightening** (D0): confirm that closing every hosted `VERCEL_ENV` value, not only `production`, is acceptable.
 3. **Plan wording on forms.** The plan's UI rule "actions are real `<form>` posts" cannot hold under `form-action 'none'`; SM4 to SM7 should read the "Actions" note above.
-4. **`fetch(` allowlist** in `scripts/security-smoke.mjs` is a root-lane file; whether SM4 to SM8 need an entry is decided at those steps.
+4. **Smoke allowlist.** `scripts/security-smoke.mjs` is a root-lane file. SM4 to SM8 need allowlist entries for the mock client files before they can call the mock routes; the coordinator should plan that root PR before SM4 starts.

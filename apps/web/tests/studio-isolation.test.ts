@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 // M6a SM0, constraint 3 of M6a-Plan (the M7 D13 static-test pattern). The mock Studio imports no database, commerce, identity, Medusa, provider,
-// storage or network code, directly or through any chain of re-exports, and makes no network call except its own same-origin /api/v1/studio/*
-// requests (scripts/security-smoke.mjs already bans unsafe HTML injection and dynamic code in every source file, mock files included). It also keeps engine and fixture code deterministic, and keeps the synthetic amounts inside the fixtures folder. These are
+// storage or network code, directly or through any chain of re-exports, and opens no other transport
+// (scripts/security-smoke.mjs already bans the global fetch function, unsafe HTML injection and dynamic code in every source file, mock files included). It also keeps engine and fixture code deterministic, and keeps the synthetic amounts inside the fixtures folder. These are
 // source-level checks: they run in the unit job with no browser, no database and no cloud.
 const SRC = resolve(import.meta.dirname, "../src");
 
@@ -81,13 +81,11 @@ export function violations(root: string): string[] {
   return problems;
 }
 
-/** Network and dynamic-code use inside the mock's own files. A fetch is allowed only to a literal same-origin /api/v1/studio/ path. */
+/** Network use inside the mock's own files. Calls through the global fetch function are already refused in every apps/web source file by scripts/security-smoke.mjs (root lane), so this list covers the other transports. */
 export function networkUse(root: string): string[] {
   const problems: string[] = [];
   for (const file of mockFiles(root)) {
     const code = stripComments(readFileSync(file, "utf8")), rel = relative(root, file).split(sep).join("/");
-    for (const match of code.matchAll(/\bfetch\s*\(\s*([`"'])([^`"']*)/g)) if (!match[2]!.startsWith("/api/v1/studio/")) problems.push(`${rel}: fetch to ${match[2]}`);
-    for (const match of code.matchAll(/\bfetch\s*\(\s*(?![`"'])/g)) problems.push(`${rel}: fetch with a non-literal target at ${match.index}`);
     for (const token of ["XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "innerHTML"]) if (code.includes(token)) problems.push(`${rel}: ${token}`);
   }
   return problems;
@@ -193,12 +191,11 @@ test("scanner: it catches the identity runtime, a node network module and a prov
   assert.ok(!found.some(item => item.includes("studio/c.ts")), "zod, contracts and node:crypto are allowed");
 });
 
-test("scanner: a fetch is allowed only to a literal same-origin studio path, and other network or dynamic-code use is flagged", () => {
+test("scanner: other network transports and markup injection are flagged in mock files", () => {
   const root = fixtureTree({
-    "studio/server/net.ts": [`fetch("/api/v1/studio/projects");`, "fetch(`/api/v1/studio/projects/${id}/status`);", `fetch("https://example.com/x");`, `fetch(url);`, `new WebSocket("wss://x");`, `el.innerHTML = x;`].join("\n"),
+    "studio/server/net.ts": [`new WebSocket("wss://x");`, `const e = new EventSource("/x");`, `el.innerHTML = x;`, `navigator.sendBeacon("/x");`].join("\n"),
   });
-  const found = networkUse(root).map(item => item.replace(/ at \d+$/, "")).sort();
-  assert.deepEqual(found, ["studio/server/net.ts: WebSocket", "studio/server/net.ts: fetch to https://example.com/x", "studio/server/net.ts: fetch with a non-literal target", "studio/server/net.ts: innerHTML"].sort());
+  assert.deepEqual(networkUse(root).sort(), ["studio/server/net.ts: EventSource", "studio/server/net.ts: WebSocket", "studio/server/net.ts: innerHTML", "studio/server/net.ts: sendBeacon"]);
 });
 
 test("scanner: it flags a clock, randomness or a timer in deterministic code and leaves the session server code alone", () => {
