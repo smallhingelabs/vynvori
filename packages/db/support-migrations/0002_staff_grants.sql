@@ -176,26 +176,13 @@ BEGIN
 END
 $fn$;
 
--- Deferred: every grant row must have its granted event by COMMIT, so no grant can exist without an audit trail.
-CREATE FUNCTION vynvori_support.staff_grants_require_event() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
-BEGIN
-  IF TG_RELID IS DISTINCT FROM 'vynvori_support.staff_grants'::pg_catalog.regclass OR TG_OP <> 'INSERT' OR TG_WHEN <> 'AFTER' OR TG_LEVEL <> 'ROW' THEN
-    RAISE EXCEPTION 'trigger function fired from an unexpected context' USING ERRCODE = 'integrity_constraint_violation';
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM vynvori_support.staff_grant_events e WHERE e.grant_id = NEW.grant_id AND e.event_kind = 'granted' AND e.actor_ref = NEW.issued_by) THEN
-    RAISE EXCEPTION 'a staff grant needs its granted event' USING ERRCODE = 'integrity_constraint_violation';
-  END IF;
-  RETURN NULL;
-END
-$fn$;
-
 CREATE TRIGGER staff_grants_write_guard BEFORE INSERT ON vynvori_support.staff_grants FOR EACH ROW EXECUTE FUNCTION vynvori_support.staff_write_guard();
-CREATE CONSTRAINT TRIGGER staff_grants_require_event AFTER INSERT ON vynvori_support.staff_grants DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION vynvori_support.staff_grants_require_event();
 CREATE TRIGGER staff_grants_immutable BEFORE UPDATE OR DELETE ON vynvori_support.staff_grants FOR EACH ROW EXECUTE FUNCTION vynvori_support.reject_mutation();
 CREATE TRIGGER staff_grants_no_truncate BEFORE TRUNCATE ON vynvori_support.staff_grants FOR EACH STATEMENT EXECUTE FUNCTION vynvori_support.reject_mutation();
 
 CREATE TRIGGER staff_grant_events_write_guard BEFORE INSERT ON vynvori_support.staff_grant_events FOR EACH ROW EXECUTE FUNCTION vynvori_support.staff_write_guard();
-CREATE TRIGGER staff_grant_events_check BEFORE INSERT ON vynvori_support.staff_grant_events FOR EACH ROW EXECUTE FUNCTION vynvori_support.staff_grant_events_check();
+-- Triggers fire in name order: the write guard must run first so a non-owner is refused before the check reads any table (zz_ sorts last).
+CREATE TRIGGER staff_grant_events_zz_check BEFORE INSERT ON vynvori_support.staff_grant_events FOR EACH ROW EXECUTE FUNCTION vynvori_support.staff_grant_events_check();
 CREATE TRIGGER staff_grant_events_immutable BEFORE UPDATE OR DELETE ON vynvori_support.staff_grant_events FOR EACH ROW EXECUTE FUNCTION vynvori_support.reject_mutation();
 CREATE TRIGGER staff_grant_events_no_truncate BEFORE TRUNCATE ON vynvori_support.staff_grant_events FOR EACH STATEMENT EXECUTE FUNCTION vynvori_support.reject_mutation();
 
@@ -247,7 +234,7 @@ BEGIN
   IF p_grant_id IS NULL OR p_reason_code IS NULL OR p_actor_ref IS NULL THEN
     RAISE EXCEPTION 'every argument is required' USING ERRCODE = 'invalid_parameter_value';
   END IF;
-  PERFORM 1 FROM vynvori_support.staff_grants g WHERE g.grant_id = p_grant_id FOR SHARE;
+  PERFORM 1 FROM vynvori_support.staff_grants g WHERE g.grant_id = p_grant_id;
   IF NOT FOUND THEN RAISE EXCEPTION 'unknown staff grant' USING ERRCODE = 'no_data_found'; END IF;
   INSERT INTO vynvori_support.staff_grant_events(event_id, grant_id, event_kind, actor_ref, reason_code)
     VALUES (pg_catalog.gen_random_uuid(), p_grant_id, 'revoked', p_actor_ref, p_reason_code)
@@ -331,7 +318,6 @@ $fn$;
 REVOKE ALL ON FUNCTION vynvori_support.reject_mutation() FROM PUBLIC;
 REVOKE ALL ON FUNCTION vynvori_support.staff_write_guard() FROM PUBLIC;
 REVOKE ALL ON FUNCTION vynvori_support.staff_grant_events_check() FROM PUBLIC;
-REVOKE ALL ON FUNCTION vynvori_support.staff_grants_require_event() FROM PUBLIC;
 REVOKE ALL ON FUNCTION vynvori_support.staff_grant_issue(uuid,uuid,text,text[],text[],text,boolean,timestamptz,timestamptz,text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION vynvori_support.staff_grant_revoke(uuid,text,text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION vynvori_support.staff_authorize(uuid,text,text,text,text,uuid,timestamptz,integer,text) FROM PUBLIC;

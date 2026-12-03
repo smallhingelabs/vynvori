@@ -3,7 +3,7 @@
 -- It refuses while 0002 is not journaled, while a later support migration is journaled (roll those back first, in reverse order),
 -- and while ANY row exists in staff_grants, staff_grant_events or staff_audit. Those tables are append-only, so removing real
 -- grant or audit data means RESTORE FROM BACKUP, never running this script. It drops the three tables (their triggers go with
--- them) and the twelve functions this migration created, then removes the 0002 journal row so up -> down -> up passes the drift
+-- them) and the eleven functions this migration created, then removes the 0002 journal row so up -> down -> up passes the drift
 -- check. 0002 owns vynvori_support.reject_mutation(): a later migration that reuses it must be rolled back first. No GRANT, no
 -- CASCADE, no DELETE of staff rows. One DO block: a failed guard can never be followed by a surviving DROP even under plain
 -- `psql -f` without ON_ERROR_STOP. After a rollout re-own of the three definer functions, re-own them back to the migration
@@ -33,7 +33,6 @@ BEGIN
   DROP FUNCTION vynvori_support.staff_authorize(uuid,text,text,text,text,uuid,timestamptz,integer,text);
   DROP FUNCTION vynvori_support.staff_grant_revoke(uuid,text,text);
   DROP FUNCTION vynvori_support.staff_grant_issue(uuid,uuid,text,text[],text[],text,boolean,timestamptz,timestamptz,text);
-  DROP FUNCTION vynvori_support.staff_grants_require_event();
   DROP FUNCTION vynvori_support.staff_grant_events_check();
   DROP FUNCTION vynvori_support.staff_write_guard();
   DROP FUNCTION vynvori_support.reject_mutation();

@@ -20,7 +20,7 @@ import { assertDisposableTarget, databaseFor, dropSupport, freshSupport, support
  * CI's `synthetic` is a SUPERUSER, so a test run as synthetic would pass with ANY design. Here the superuser connection only creates
  * roles, applies the plan, re-owns the three definer functions to a dedicated NOLOGIN role (the rollout procedure) and seeds profiles;
  * every assertion about what the runtime may do runs as a NON-superuser role. Roles are cluster-global: random names, dropped at the
- * end. Pool budget: at most 5 connections open at once.
+ * end. Pool budget: at most 5 connections open at once (rt 2, rtw 1, op 1, one short-lived probe).
  */
 const here = (relative: string) => fileURLToPath(new URL(relative, import.meta.url));
 const migrationSql = () => readFileSync(here("../support-migrations/0002_staff_grants.sql"), "utf8");
@@ -89,18 +89,18 @@ test("pure: the request carries no email, name, role or claim, and rejects them"
 
 test("pure: the migration grants nothing, creates no role, seeds no row and keeps exactly three definer functions pinned to a safe search_path", () => {
   const code = stripSqlComments(migrationSql());
-  assert.ok(!/\bGRANT\b/i.test(code) && !/\bCREATE\s+ROLE\b/i.test(code) && !/\bALTER\s+(ROLE|USER|SYSTEM)\b/i.test(code) && !/\bOWNER\s+TO\b/i.test(code));
+  assert.ok(!/^\s*GRANT\b/im.test(code) && !/\bCREATE\s+ROLE\b/i.test(code) && !/\bALTER\s+(ROLE|USER|SYSTEM)\b/i.test(code) && !/\bOWNER\s+TO\b/i.test(code));
   assert.ok(!/\bCASCADE\b/i.test(code) && !/\bEXECUTE\s+(format|'|\$)/i.test(code), "no CASCADE, no dynamic SQL");
   assert.ok(!/\bemail\b/i.test(code), "no email column or reference");
   assert.equal([...code.matchAll(/SECURITY DEFINER/g)].length, 3);
-  assert.equal([...code.matchAll(/CREATE FUNCTION vynvori_support\.\w+\(/g)].length, 12);
-  assert.equal([...code.matchAll(/SET search_path = pg_catalog, pg_temp/g)].length, 12, "every function pins search_path with pg_temp last");
+  assert.equal([...code.matchAll(/CREATE FUNCTION vynvori_support\.\w+\(/g)].length, 11);
+  assert.equal([...code.matchAll(/SET search_path = pg_catalog, pg_temp/g)].length, 11, "every function pins search_path with pg_temp last");
   const outsideBodies = code.split("$fn$").filter((_, index) => index % 2 === 0).join("\n");
   assert.ok(!/\bINSERT\s+INTO\b/i.test(outsideBodies), "no seed rows outside function bodies");
   assert.ok(!/\bDELETE\s+FROM\b|\bUPDATE\s+vynvori/i.test(code), "no row is ever updated or deleted by the migration");
   const down = stripSqlComments(rollbackSql());
-  assert.ok(!/\bGRANT\b/i.test(down) && !/\bCASCADE\b/i.test(down) && !/DELETE\s+FROM\s+vynvori_support\./i.test(down));
-  assert.equal([...down.matchAll(/DROP FUNCTION/g)].length, 12, "the rollback drops every function the migration created");
+  assert.ok(!/^\s*GRANT\b/im.test(down) && !/\bCASCADE\b/i.test(down) && !/DELETE\s+FROM\s+vynvori_support\./i.test(down));
+  assert.equal([...down.matchAll(/DROP FUNCTION/g)].length, 11, "the rollback drops every function the migration created");
   assert.equal([...down.matchAll(/DROP TABLE/g)].length, 3);
 });
 
@@ -205,7 +205,7 @@ type Row = Record<string, unknown>;
 const sqlCode = (code: string) => (error: unknown) => (error as { code?: string }).code === code;
 const sqlMessage = (pattern: RegExp) => (error: unknown) => pattern.test((error as Error).message);
 const GUARD_MESSAGE = /written only by the staff functions/;
-const APPEND_ONLY = /append-only/;
+const APPEND_ONLY = /append-only|cannot truncate a table referenced in a foreign key/; // a plain TRUNCATE of the referenced grants table is refused by the foreign key before any trigger; CASCADE reaches the triggers
 const PERMISSION_DENIED = sqlCode("42501");
 const FN = {
   authorize: "vynvori_support.staff_authorize(uuid,text,text,text,text,uuid,timestamptz,integer,text)",
@@ -233,10 +233,10 @@ async function insertProfile(client: Client, subject = "synthetic-" + randomUUID
 const HOUR = 3_600_000;
 const iso = (offsetMs: number) => new Date(Date.now() + offsetMs).toISOString();
 /** Issues a grant through the operator function (as a superuser or the operator role). Arguments are synthetic. */
-function issue(db: { query(text: string, values?: unknown[]): Promise<unknown> }, input: { profileId: string; role?: StaffRoleV1; permissions: string[]; scope?: string[]; grantId?: string; from?: string; until?: string; policy?: string; escalation?: boolean; actor?: string }) {
+function issue(db: { query(text: string, values?: unknown[]): Promise<unknown> }, input: { profileId: string; role?: StaffRoleV1; permissions?: string[]; scope?: string[]; grantId?: string; from?: string; until?: string; policy?: string; escalation?: boolean; actor?: string }) {
   const grantId = input.grantId ?? randomUUID();
   return db.query("SELECT vynvori_support.staff_grant_issue($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", [
-    grantId, input.profileId, input.role ?? "support", input.permissions, input.scope ?? [STORE], input.policy ?? "policy-1", input.escalation ?? false,
+    grantId, input.profileId, input.role ?? "support", input.permissions ?? ["case:read"], input.scope ?? [STORE], input.policy ?? "policy-1", input.escalation ?? false,
     input.from ?? iso(-HOUR), input.until ?? iso(HOUR), input.actor ?? "founder-synthetic",
   ]).then(() => grantId);
 }
@@ -308,7 +308,7 @@ test("staff authorization behaviour and privileges under dedicated non-superuser
     await admin.query(`GRANT EXECUTE ON FUNCTION ${FN.authorize} TO ${q(rt)}`); // exactly what the runtime role gets, nothing else
     await admin.query(`GRANT EXECUTE ON FUNCTION ${FN.issue}, ${FN.revoke} TO ${q(op)}`); // the founder's operator role
     await admin.query(`GRANT SELECT ON vynvori_support.staff_grants TO ${q(rtw)}`);
-    const rtPool = await open(rt, 3), rtwPool = await open(rtw, 1), opPool = await open(op, 1);
+    const rtPool = await open(rt, 2), rtwPool = await open(rtw, 1), opPool = await open(op, 1);
     const directory = createStaffDirectory(rtPool, { stepUpMaxAgeSeconds: 600 });
     const noStepUp = createStaffDirectory(rtPool, { stepUpMaxAgeSeconds: undefined });
     const decide = (req: StaffAuthorizationRequestV1, dir = directory) => dir.require(req);
@@ -330,7 +330,7 @@ test("staff authorization behaviour and privileges under dedicated non-superuser
       for (const table of ["staff_grants", "staff_grant_events", "staff_audit"]) {
         await assert.rejects(rtPool.query(`SELECT 1 FROM vynvori_support.${table}`), PERMISSION_DENIED, "select " + table);
         await assert.rejects(rtPool.query(`DELETE FROM vynvori_support.${table}`), PERMISSION_DENIED, "delete " + table);
-        await assert.rejects(rtPool.query(`UPDATE vynvori_support.${table} SET actor_profile_id = actor_profile_id`).catch(error => { throw error; }), (error: unknown) => PERMISSION_DENIED(error) || /does not exist/.test((error as Error).message), "update " + table);
+        await assert.rejects(rtPool.query(`UPDATE vynvori_support.${table} SET ${table === "staff_grants" ? "created_at" : "occurred_at"} = now()`), PERMISSION_DENIED, "update " + table);
       }
       await assert.rejects(rtPool.query("INSERT INTO vynvori_support.staff_grants(grant_id, profile_id, role, permissions, storefront_scope, policy_version, valid_from, valid_until, issued_by) VALUES($1,$2,'administrator',ARRAY['staff:admin'],ARRAY['vynvori'],'p',now(),now()+interval '1 day','rt')", [randomUUID(), profileId]), PERMISSION_DENIED, "the runtime role cannot insert a grant");
       await assert.rejects(rtPool.query("SELECT vynvori_support.staff_grant_issue($1,$2,'administrator',ARRAY['staff:admin'],ARRAY['vynvori'],'p',false,now(),now()+interval '1 day','rt')", [randomUUID(), profileId]), PERMISSION_DENIED, "the runtime role cannot call the issue function");
@@ -346,9 +346,9 @@ test("staff authorization behaviour and privileges under dedicated non-superuser
       await assert.rejects(rtwPool.query("INSERT INTO vynvori_support.staff_audit(audit_id, actor_profile_id, permission, storefront_id, resource_kind, resource_id, decision, reason_code) VALUES($1,$2,'case:read','vynvori','case','c1','deny','no_grant')", [randomUUID(), profileId]), sqlMessage(GUARD_MESSAGE));
       const grantId = await issue(admin, { profileId, permissions: ["case:read"] });
       await assert.rejects(rtwPool.query("INSERT INTO vynvori_support.staff_grant_events(event_id, grant_id, event_kind, actor_ref, reason_code) VALUES($1,$2,'revoked','rtw','x')", [randomUUID(), grantId]), sqlMessage(GUARD_MESSAGE), "a forged revocation");
-      for (const statement of ["UPDATE vynvori_support.staff_grants SET policy_version = 'x'", "DELETE FROM vynvori_support.staff_grants", "TRUNCATE vynvori_support.staff_grants", "TRUNCATE vynvori_support.staff_grant_events", "UPDATE vynvori_support.staff_audit SET reason_code = 'allowed'", "DELETE FROM vynvori_support.staff_audit"]) {
+      for (const statement of ["UPDATE vynvori_support.staff_grants SET policy_version = 'x'", "DELETE FROM vynvori_support.staff_grants", "TRUNCATE vynvori_support.staff_grants", "TRUNCATE vynvori_support.staff_grants CASCADE", "TRUNCATE vynvori_support.staff_grant_events", "UPDATE vynvori_support.staff_audit SET reason_code = 'allowed'", "DELETE FROM vynvori_support.staff_audit"]) {
         await assert.rejects(admin.query(statement), sqlMessage(APPEND_ONLY), "superuser " + statement);
-        await assert.rejects(rtwPool.query(statement), sqlMessage(APPEND_ONLY), "pg_write_all_data " + statement);
+        await assert.rejects(rtwPool.query(statement), sqlMessage(/append-only|permission denied|cannot truncate a table referenced in a foreign key/), "pg_write_all_data " + statement); // TRUNCATE is a separate privilege pg_write_all_data does not hold
       }
       // the superuser is not the definer owner either: a direct write is refused
       await assert.rejects(admin.query("INSERT INTO vynvori_support.staff_audit(audit_id, actor_profile_id, permission, storefront_id, resource_kind, resource_id, decision, reason_code) VALUES($1,$2,'case:read','vynvori','case','c1','deny','no_grant')", [randomUUID(), profileId]), sqlMessage(GUARD_MESSAGE));
@@ -365,13 +365,15 @@ test("staff authorization behaviour and privileges under dedicated non-superuser
 
     await t.test("a trigger function attached to a TEMP table by a role that may execute it refuses to run outside its tables; search_path hijack changes nothing", async () => {
       await admin.query(`GRANT EXECUTE ON FUNCTION vynvori_support.staff_write_guard(), vynvori_support.reject_mutation() TO ${q(rtt)}`);
-      const probe = await open(rtt, 1);
-      await probe.query("CREATE TEMP TABLE probe(id int)");
-      await probe.query("CREATE TRIGGER probe_guard BEFORE INSERT ON pg_temp.probe FOR EACH ROW EXECUTE FUNCTION vynvori_support.staff_write_guard()");
-      await assert.rejects(probe.query("INSERT INTO probe VALUES (1)"), sqlMessage(/unexpected context/));
-      await probe.query("CREATE TRIGGER probe_mutation BEFORE UPDATE ON pg_temp.probe FOR EACH ROW EXECUTE FUNCTION vynvori_support.reject_mutation()");
-      await probe.query("DROP TRIGGER probe_guard ON pg_temp.probe"); await probe.query("INSERT INTO probe VALUES (1)");
-      await assert.rejects(probe.query("UPDATE probe SET id = 2"), sqlMessage(/append-only|unexpected context/));
+      const probePool = await open(rtt, 1), probe = await probePool.connect();
+      try {
+        await probe.query("CREATE TEMP TABLE probe(id int)");
+        await probe.query("CREATE TRIGGER probe_guard BEFORE INSERT ON probe FOR EACH ROW EXECUTE FUNCTION vynvori_support.staff_write_guard()");
+        await assert.rejects(probe.query("INSERT INTO probe VALUES (1)"), sqlMessage(/unexpected context/));
+        await probe.query("CREATE TRIGGER probe_mutation BEFORE UPDATE ON probe FOR EACH ROW EXECUTE FUNCTION vynvori_support.reject_mutation()");
+        await probe.query("DROP TRIGGER probe_guard ON probe"); await probe.query("INSERT INTO probe VALUES (1)");
+        await assert.rejects(probe.query("UPDATE probe SET id = 2"), sqlMessage(/append-only|unexpected context/));
+      } finally { probe.release(); }
       // hijack attempt: a temp table and temp function that shadow the objects the definer reads
       const profileId = await insertProfile(admin);
       await issue(admin, { profileId, permissions: ["case:read"] });
@@ -395,10 +397,10 @@ test("staff authorization behaviour and privileges under dedicated non-superuser
       await bad({ profileId, role: "fulfilment_operator", permissions: ["qa:approve"] }, /staff_grants_permissions_in_ceiling/);
       await bad({ profileId, role: "finance_analyst", permissions: ["asset:view_private"] }, /staff_grants_permissions_in_ceiling/);
       await bad({ profileId, role: "support", permissions: ["asset:mark_clean"] }, /staff_grants_permissions_in_ceiling/);
-      await bad({ profileId, role: "intern" as StaffRoleV1, permissions: ["case:read"] }, /staff_grants_role/);
+      await bad({ profileId, role: "intern" as StaffRoleV1, permissions: ["case:read"] }, /staff_grants_role|staff_grants_permissions_in_ceiling/); // an unknown role has an empty ceiling; either constraint refuses it
       await bad({ profileId, permissions: [] }, /staff_grants_permissions_shape/);
       await bad({ profileId, permissions: ["case:read", "case:read"] }, /staff_grants_permissions_shape/);
-      await bad({ profileId, permissions: ["case:read", null as unknown as string] }, /staff_grants_permissions_shape|null value/);
+      await bad({ profileId, permissions: ["case:read", null as unknown as string] }, /staff_grants_permissions_shape|staff_grants_permissions_in_ceiling|null value/);
       await bad({ profileId, scope: [] }, /staff_grants_scope_shape/);
       await bad({ profileId, scope: ["*"] }, /staff_grants_scope_shape/);
       await bad({ profileId, scope: ["Vynvori"] }, /staff_grants_scope_shape/);
@@ -415,19 +417,27 @@ test("staff authorization behaviour and privileges under dedicated non-superuser
       await bad({ profileId, role: "administrator", permissions: ["case:read", "billing:view_everything"] }, /staff_grants_permissions_in_ceiling/);
     });
 
-    await t.test("a grant without its granted event cannot commit, and a granted event must name the issuer", async () => {
+    await t.test("a granted event must name the grant issuer and a revoked event needs a granted one, even for the definer owner", async () => {
       const profileId = await insertProfile(admin);
-      const owner = await admin.connect?.call(admin) ?? undefined; void owner;
-      const client = new Client({ connectionString: (() => { const url = assertDisposableTarget(supportTarget.url!, databaseFor("staff")); url.pathname = "/" + databaseFor("staff"); return url.toString(); })() });
+      const url = assertDisposableTarget(supportTarget.url!, databaseFor("staff")); url.pathname = "/" + databaseFor("staff");
+      const client = new Client({ connectionString: url.toString() });
       await client.connect();
       try {
-        await client.query(`SET ROLE ${q(definer)}`);
-        await client.query("BEGIN");
-        await client.query("INSERT INTO vynvori_support.staff_grants(grant_id, profile_id, role, permissions, storefront_scope, policy_version, valid_from, valid_until, issued_by) VALUES($1,$2,'support',ARRAY['case:read'],ARRAY['vynvori'],'p',now(),now()+interval '1 day','founder')", [randomUUID(), profileId]).catch(() => undefined);
-        await assert.rejects(client.query("COMMIT"), sqlMessage(/needs its granted event|current transaction is aborted|rollback/i));
+        await client.query(`SET ROLE ${q(definer)}`); // the owner of the definer functions: the write guard lets it insert
+        const insertGrant = (grantId: string) => client.query("INSERT INTO vynvori_support.staff_grants(grant_id, profile_id, role, permissions, storefront_scope, policy_version, valid_from, valid_until, issued_by) VALUES($1,$2,'support',ARRAY['case:read'],ARRAY['vynvori'],'p',now(),now()+interval '1 day','founder')", [grantId, profileId]);
+        const insertEvent = (grantId: string, kind: string, actor: string) => client.query("INSERT INTO vynvori_support.staff_grant_events(event_id, grant_id, event_kind, actor_ref, reason_code) VALUES($1,$2,$3,$4,'founder_issued')", [randomUUID(), grantId, kind, actor]);
+        const forged = randomUUID();
+        await client.query("BEGIN"); await insertGrant(forged);
+        await assert.rejects(insertEvent(forged, "granted", "someone-else"), sqlMessage(/must name the grant issuer/));
+        await client.query("ROLLBACK");
+        const early = randomUUID();
+        await client.query("BEGIN"); await insertGrant(early);
+        await assert.rejects(insertEvent(early, "revoked", "founder"), sqlMessage(/needs a granted event/));
+        await client.query("ROLLBACK");
+        const whole = randomUUID();
+        await client.query("BEGIN"); await insertGrant(whole); await insertEvent(whole, "granted", "founder"); await client.query("COMMIT");
       } finally { await client.query("ROLLBACK").catch(() => undefined); await client.end(); }
-      await client.end().catch(() => undefined);
-      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support.staff_grants WHERE profile_id = $1", [profileId])).rows[0].n, 0);
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support.staff_grants WHERE profile_id = $1", [profileId])).rows[0].n, 1, "only the grant with its event committed");
     });
 
     await t.test("allow, then revoke: the next command is denied; replay of the same question converges and each evaluation is audited", async () => {

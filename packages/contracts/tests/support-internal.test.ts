@@ -121,7 +121,8 @@ test("deferred capabilities are names only, all not_implemented, and the module 
   const src = readFileSync(new URL("../src/support-internal.ts", import.meta.url), "utf8");
   const outside = src.replace(/\/\/ ---- SA2 STAFF BLOCK[\s\S]*?end SA2 STAFF BLOCK -+\n/, "");
   assert.doesNotMatch(outside.replace(/\/\/.*$/gm, ""), /StaffAssertion|StaffDirectoryPort|STAFF_PERMISSIONS|StaffRole/, "no staff definitions outside SA2's marked block");
-  assert.match(src, /SA2 STAFF BLOCK \(replace\)/);
+  assert.match(src, /---- SA2 STAFF BLOCK -/, "the staff block is still the one marked region");
+  assert.match(src, /STAFF_PERMISSIONS/, "SA2 filled the block");
   // compile-time shape check only (types, never implemented here)
   const _types: [NotificationTransportPort?, RemedyExecutorPort?, ProviderOutcomeEvidencePort?] = []; void _types;
 });
