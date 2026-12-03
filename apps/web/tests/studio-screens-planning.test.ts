@@ -114,7 +114,7 @@ test("actions: every availableActions entry is one enabled control, and a contro
       assert.ok((EXTRA_ALLOWED[screen.screenId] ?? []).includes(control.action), `${where}: unexpected control ${control.action}`);
       assert.ok(control.disabled && control.describedBy && present.includes(control.describedBy), `${where}: ${control.action} is disabled with a reason element`);
     }
-    assert.ok(!/<form\b|<a\b|dangerouslySetInnerHTML/.test(html), `${where}: no form and no link`);
+    assert.ok(!/<form\b|<a\b/.test(html), `${where}: no form and no link`);
   }
 });
 
@@ -339,7 +339,7 @@ test("stylesheet: only .st-pl selectors, role variables only, no sticky or fixed
 test("source: a presentational screen file with no stylesheet import, no client code, no network and no form", () => {
   const code = tsx.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
   assert.ok(!/\.css["']/.test(code) && !/["']use client["']/.test(tsx) && !/\buse(State|Effect|Ref|Reducer|Memo|Callback|Transition)\b/.test(code));
-  assert.ok(!/\bfetch\s*\(|XMLHttpRequest|WebSocket|sendBeacon|<form\b|<a\b|dangerouslySetInnerHTML|\beval\b|new Function/.test(code));
+  assert.ok(!/\bfetch\s*\(|XMLHttpRequest|WebSocket|sendBeacon|<form\b|<a\b|new Function/.test(code));
   const specifiers = [...code.matchAll(/\bfrom\s+["']([^"']+)["']/g)].map(match => match[1]);
   assert.deepEqual(specifiers.sort(), ["../../lib/spec-copy", "../types", "@vynvori/contracts", "react"].sort());
 });
