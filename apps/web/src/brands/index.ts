@@ -9,6 +9,7 @@ import { memeskins } from "./memeskins";
 import { vynvori } from "./vynvori";
 import type { Brand, PageContent, PageKey } from "./schema";
 
+export type { Catalogue, Drop, PatchNotesSection, ShelvesSection, Skin } from "./schema";
 export type { Brand, HeroSection, HouseGridSection, Look, MakeBandSection, PageContent, PasswordHeroSection, PageKey, Section, SectionType, SpecTableSection, StorySection, StudioBandSection } from "./schema";
 export { PAGE_KEYS } from "./schema";
 

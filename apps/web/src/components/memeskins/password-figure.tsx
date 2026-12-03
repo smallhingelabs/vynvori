@@ -1,9 +1,10 @@
 "use client";
 import Image from "next/image";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { dragProgress, PEEL_COMMIT, stripFold } from "@/lib/strip-peel";
 
-type Print = { image: { src: string; width: number; height: number; alt: string }; partNo: string; name: string; figure: string; explain: string };
+type Print = { image: { src: string; width: number; height: number; alt: string }; partNo: string; name: string; figure: string; explain: string; href?: string | undefined };
 type Strip = { title: string; hint: string; tab: string; label: string; sealedCaption: string };
 
 const STORE_KEY = "ms-peeled";
@@ -93,7 +94,9 @@ export function PasswordFigure({ print, strip }: { print: Print; strip: Strip })
       </button>}
     </div>
     {peeled
-      ? <p className="ms-hero-cap ms-mono" ref={caption} tabIndex={-1}><span>{print.partNo} · {print.name}</span><span className="ms-hero-explain">{print.explain}</span></p>
+      ? <p className="ms-hero-cap ms-mono" ref={caption} tabIndex={-1}>{print.href
+        ? <><Link className="ms-link" href={print.href}>{print.partNo} · {print.name}</Link><Link className="ms-link" href={`${print.href}#why`}>for the uninitiated <span aria-hidden="true">→</span></Link></>
+        : <span>{print.partNo} · {print.name}</span>}<span className="ms-hero-explain">{print.explain}</span></p>
       : <p className="ms-hero-cap ms-mono"><span className="muted">{strip.sealedCaption}</span></p>}
     <p className="sr-only" aria-live="polite">{peeled ? `Revealed. ${print.image.alt}` : ""}</p>
   </div>;

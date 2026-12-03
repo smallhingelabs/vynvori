@@ -27,6 +27,13 @@ two disclosure sections are drawn. Two exist:
 Shared screens (editor, studio, proof, bag, account) read the role variables (`--surface`, `--foreground`, `--accent` and the
 rest); a look points those at its own palette and fonts. `poweredBy` is the engine credit a satellite brand shows in its footer.
 
+## House catalogue
+A brand may carry a `catalogue`: numbered parts on shelves, four niche levels and versioned drops (patch notes). It is display
+content for the preview and has no field for a price, a size, stock or a date; the pages show those as slots. `defineBrand`
+checks that every part sits on a known shelf and that each `addedIn` and `retiredIn` matches a line in that drop. The routes
+`/catalogue`, `/skins/[id]` and `/drops` exist only for a brand with a catalogue (404 otherwise) and are not indexed.
+Commerce stays with Medusa: when selling opens, prices, variants and stock come from there, never from this file.
+
 ## Adding a section type
 1. Add its schema to `schema.ts` and to `sectionSchema` and `SECTION_TYPES`.
 2. Add its renderer in `components/sections/home.tsx`. The `switch` in `Sections` is exhaustive, so the type check fails until you do.

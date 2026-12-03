@@ -11,6 +11,6 @@ export default function Home() {
   return <>
     {/* Organization and WebSite data appear only once a public origin is set; until then this renders nothing. */}
     <JsonLdScripts blocks={[organizationJsonLd(), websiteJsonLd()]} />
-    <Sections sections={sections} look={brand.look} />
+    <Sections sections={sections} look={brand.look} catalogue={brand.catalogue} />
   </>;
 }
