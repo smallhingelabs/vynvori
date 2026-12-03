@@ -10,7 +10,7 @@
 
 **S10 revision (M7 S10, migration 0008, ADR-0021 S10 addendum).** The five reservation commands (authorize, dispatch, release, settle,
 hold) now run as `SECURITY DEFINER` command functions, and the database refuses to record those command kinds or a dispatch marker from
-any role that does not own the matching function. This proposal changes accordingly: the runtime role loses `INSERT` on authorizations,
+any role that does not own the matching function. This proposal changes accordingly: the runtime role loses `INSERT` on ledger entries, authorizations,
 packages and reservations and `UPDATE (workflow_ref)`, and gets `EXECUTE` on `ledger_command_authorize` only; a new system role gets
 `EXECUTE` on dispatch, release, settle and hold only; a new command definer role owns the seven command and helper functions. Nothing
 here has been applied to any database.
@@ -61,8 +61,8 @@ Three deliberate differences from what the earlier addenda wrote, all found by t
 - **Vendor-cost evidence goes to a dedicated internal role, not the runtime role** (founder decision delegated to the coordinator,
   2026-11-28): `ledger_reconciliation`. The runtime role has no privilege on `vendor_cost_evidence` at all.
 - **Checker role** with read-only access and nothing on vendor cost (ADR-0021 S8 addendum).
-- **Hard gates that this proposal does not close** (§7): the definer-only command path for settle, hold, authorize, dispatch and
-  release; the append-only close and delivery evidence record; and the grant-source gate. Applying these grants does not authorise a
+- **Hard gates that this proposal does not close** (§7): the append-only close and delivery evidence record and the grant-source gate.
+  The definer-only command path for authorize, dispatch, release, settle and hold is met by S10 (§7 gate 2), with the limits listed there. Applying these grants does not authorise a
   non-synthetic rollout on its own.
 
 ## 3. Who runs it, and what must be true first
@@ -71,7 +71,7 @@ Three deliberate differences from what the earlier addenda wrote, all found by t
 function, and the `vynvori_ledger_migrations` journal. On a managed database this is not a superuser, so the blocks are written to work
 without one. It needs:
 
-- `CREATEROLE` (to create the seven roles; PostgreSQL 16 and later then give it `ADMIN OPTION` on them, with `INHERIT FALSE` and
+- `CREATEROLE` (to create the nine roles; PostgreSQL 16 and later then give it `ADMIN OPTION` on them, with `INHERIT FALSE` and
   `SET FALSE`, which is what lets it grant and revoke the transient memberships in step 5);
 - ownership of the database, or `TEMPORARY ... WITH GRANT OPTION` on it (to revoke `TEMPORARY` from `PUBLIC` in step 2);
 - `USAGE ... WITH GRANT OPTION` on schema `vynvori_identity` and `SELECT (id, issuer, subject) ... WITH GRANT OPTION` on
@@ -513,10 +513,10 @@ need differs by statement:
   exact end state: `GRANT` of a privilege already held is a no-op, and `ALTER FUNCTION ... OWNER TO` the role that already owns it is a
   no-op.
 
-The documented order is therefore: run `reown_back` above, then the down scripts in reverse order (0007 to 0001); to remove the roles
+The documented order is therefore: run `reown_back` above, then the down scripts in reverse order (0008 to 0001); to remove the roles
 as well, run `drop_roles` **before** the downs (it needs the schema to exist). After any up, run step 6 and, if it reports rows, steps 3
-to 5 again (partial) or the whole proposal from step 1 (after `drop_roles`). Tested as up → re-own → `0007.down` (succeeds) →
-`0006.down` (refused, nothing changed) → `0007` up → steps 3 to 6 → `reown_back` → `drop_roles` → down 0007 to 0001 → up → the whole
+to 5 again (partial) or the whole proposal from step 1 (after `drop_roles`). Tested as up → re-own → `0008.down` and `0007.down` (succeed) →
+`0006.down` (refused, nothing changed) → `0007` and `0008` up → steps 3 to 6 → `reown_back` → `drop_roles` → down 0008 to 0001 → up → the whole
 proposal again → undo. The same applies to any later migration that replaces a definer function: it must re-own back first and
 re-own afterwards (ADR-0021 S6 caveat), and must update this proposal in the same PR. A migration that only drops one does not need
 the re-own back; step 6 then reports the missing function.
@@ -542,14 +542,19 @@ There is no code bypass and none is added. After step 5:
 
 1. **Grant sources.** "No real grant source may be registered by any means (migration, seed, runtime, operator script) before grant
    writes sit behind a definer command function bound to verified external evidence. Gate for M4 and W3; precondition in the S9 grants
-   proposal." Under this proposal the runtime role still holds `INSERT` on `ledger_entries` and `ledger_commands`, so a registered
-   source would let it mint up to the entry bounds. It has no privilege on `ledger_grant_sources` (not even `SELECT`), and steps 1 and 6
+   proposal." Since S10 the runtime role has no `INSERT` on `ledger_entries`, but it still holds `INSERT` on `ledger_commands` (for the
+   quote, promo and S7 kinds), and no definer command exists yet for grants; S11 and S12 move the rest. So the gate stays open: a
+   registered source must still not exist. It has no privilege on `ledger_grant_sources` (not even `SELECT`), and steps 1 and 6
    refuse a database where any source is registered.
 2. **Definer-only command path for settle, hold, authorize, dispatch and release** (founder, 2026-11-28, HARD GATE before any
-   non-synthetic rollout). Under this proposal the runtime role writes these commands through the library with `INSERT` on
-   `ledger_commands` and `ledger_entries`, and evidence is caller-asserted (ADR-0021 S5 limit 1, S6 review MEDIUM-1). A forged settle
-   or hold through raw runtime-role SQL is irreversible in W1. The gate is met only by a later migration that moves these writes behind
-   `SECURITY DEFINER` command functions and revokes the runtime role's direct `INSERT`; this proposal would then change in that PR.
+   non-synthetic rollout). **Met by S10 (migration 0008), with limits.** The runtime role has no `INSERT` on `ledger_entries`,
+   `ledger_authorizations`, `ledger_packages` or `credit_reservations` and no `UPDATE (workflow_ref)`; it can execute only
+   `ledger_command_authorize`. The `ledger_system` role can execute only dispatch, release, settle and hold. Two database triggers
+   (`ledger_commands_definer_kinds_guard`, `credit_reservations_workflow_ref_guard`) refuse a raw write of those five command kinds
+   or a `workflow_ref` change from any role that does not own the matching command function. Limits that remain, recorded in the
+   ADR-0021 S10 addendum: eligibility, price policy, the injected clock and Plane B evidence are still asserted by the caller of
+   the function until M6b and M8a; the runtime role still writes the other command kinds with `INSERT` on `ledger_commands`
+   (S11 and S12).
 3. **Append-only close and delivery evidence record** (founder, 2026-11-28, HARD GATE before non-synthetic rollout): explicit close and
    delivery counts need an append-only evidence record (actor issuer + subject, time, source event id), with delivery counts from
    system delivery events, never caller-asserted. Not built in W1; the runtime role can record a caller-asserted delivery or close event
@@ -562,11 +567,12 @@ There is no code bypass and none is added. After step 5:
    SQL, everything ADR-0021 S5 limit 1 and S7 limit 1 list (authorize against a user's own quote without consent, set a dispatch
    marker, release, settle or hold with caller-asserted evidence, record a delivery or close event). It cannot move a wallet bucket,
    reservation state, package state or slot state outside the definer path, mint credits while no source exists, delete or rewrite
-   history, or disable a trigger. Closing the rest is hard gates 2 and 3.
-2. **The executor keeps `ADMIN OPTION` on the seven roles** (PostgreSQL 16 gives it to the creating role, with `INHERIT FALSE` and
+   history, or disable a trigger. The authorize, dispatch, release, settle and hold writes now go through the command functions (S10),
+   but the functions take eligibility, price policy, the clock and evidence from their caller; closing that is M6b, M8a and hard gate 3.
+2. **The executor keeps `ADMIN OPTION` on the nine roles** (PostgreSQL 16 gives it to the creating role, with `INHERIT FALSE` and
    `SET FALSE`). It is not usable membership, but the executor could grant itself a definer role again. That is the same trust as the
    table owner's `DISABLE TRIGGER` (§6), so the executor is the break-glass identity, not an application login. Step 6 allows exactly
-   this one administrative row on each of the seven roles and nothing else: it reports any other `ADMIN` holder, any membership the
+   this one administrative row on each of the nine roles and nothing else: it reports any other `ADMIN` holder, any membership the
    executor can use (`INHERIT` or `SET`), and every login whose full membership closure (direct or chained, `INHERIT` or `SET`) reaches
    any role other than its one ledger role, including every predefined `pg_*` role. If the provider sets `createrole_self_grant`, the
    executor gets usable membership in the roles it creates; step 6 then reports "the executor can act as a ledger role". Stop there and
@@ -576,7 +582,7 @@ There is no code bypass and none is added. After step 5:
 4. **Logins are outside this proposal.** Step 6 checks their attributes and memberships when they hold a ledger role. It cannot check how
    their passwords are stored or rotated, or `pg_hba`/network rules. Direct privileges of a login are checked on the ledger and identity
    schemas only.
-5. **The proposal is tied to migrations 0001 to 0007.** Step 1 refuses any other journal, and the test fails if `plan.json` changes
+5. **The proposal is tied to migrations 0001 to 0008.** Step 1 refuses any other journal, and the test fails if `plan.json` changes
    without this document. A migration that adds a table, a column the runtime writes, a trigger that reads another table, or a definer
    function must update this proposal and its test in the same PR (the S8 maintenance rule, extended).
 6. **Database-wide `TEMPORARY` revoke** affects every role in the database (§4 step 2).
@@ -596,7 +602,7 @@ There is no code bypass and none is added. After step 5:
 - a unit test (runs everywhere) parses the nine `s9-sql:*` blocks, refuses `$$` and unknown variables, and checks that step 1's
   journal list equals `plan.json` and that every definer function and table named here exists in the migrations;
 - the `S9-B*` and `S9-G*` database subtests apply the blocks verbatim as the non-superuser executor on a fresh database, then: step 6 returns zero
-  rows; the real library runs every runtime command kind as the runtime role, the checker report is clean as the checker role, and
+  rows; the real library runs every runtime command kind as the runtime role and the four system commands as the system role, the checker report is clean as the checker role, and
   vendor-cost evidence is recorded as the reconciliation role; each privilege removed one at a time makes its path fail with `42501`;
   no role can act as a definer (catalog and a real `LOGIN` that tries `SET ROLE`, also with `pg_write_all_data`); the re-own was done
   without a superuser; a down that replaces a re-owned definer is refused and changes nothing, a down that only drops succeeds, step 6 reports what an up leaves ungranted, and the full down/up/proposal cycle works after `reown_back`; and `drop_roles` returns the
