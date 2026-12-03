@@ -60,7 +60,7 @@ test("packages/db/src exports no numeric constants and nothing that mints or reg
 });
 
 test("ledger-core exposes exactly the reviewed API (a new export, e.g. another minting path, must be added here deliberately)", () => {
-  assert.deepEqual(Object.keys(ledgerCore).sort(), ["LedgerBusinessRejection", "LedgerError", "PERSISTABLE_REJECTION_CODES", "appendGrantEntry", "assertPositiveUnits", "canonicalRequestHash", "classifyCommitFailure", "classifyStatementFailure", "ensureWallet", "getWalletSummary", "parseSafeUnits", "runLedgerCommand"]);
+  assert.deepEqual(Object.keys(ledgerCore).sort(), ["LedgerBusinessRejection", "LedgerError", "PERSISTABLE_REJECTION_CODES", "appendGrantEntry", "assertPositiveUnits", "canonicalRequestHash", "classifyCommitFailure", "classifyStatementFailure", "ensureWallet", "getWalletSummary", "parseSafeUnits", "runDefinerCommand", "runLedgerCommand"]);
 });
 
 test("ledger-quotes exposes exactly the reviewed API (S3; a new export must be added here deliberately)", () => {
@@ -156,18 +156,36 @@ test("A4(3): INSERT INTO the quote tables appears only in ledger-quotes.ts", () 
   }
 });
 
-test("A4(3) for S5: INSERT INTO the authorization, package and reservation tables, and any UPDATE of reservations, appear only in ledger-reservations.ts", () => {
-  const insert = /INSERT\s+INTO\s+\S*(?:ledger_authorizations|ledger_packages|credit_reservations)\b/i, update = /UPDATE\s+\S*credit_reservations\b/i;
+test("A4(3) for S5 (S10): no TypeScript file inserts into the authorization, package, reservation or command tables, or updates reservations; the five commands are definer function calls", () => {
+  const write = /(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+\S*(?:ledger_authorizations|ledger_packages|credit_reservations)\b/i;
+  const commandInsert = /INSERT\s+INTO\s+\S*ledger_commands\b/i;
   for (const file of dbSrcFiles()) {
-    const text = readFileSync(join(root, "packages/db/src", file), "utf8");
-    if (file === "ledger-reservations.ts") {
-      assert.match(text, insert, "ledger-reservations.ts should itself insert into the S5 tables");
-      // Its only UPDATE writes the dispatch marker; state is written by the 0005 definer function, never from TypeScript.
-      assert.deepEqual([...text.matchAll(/UPDATE\s+\S*credit_reservations\s+SET\s+(\w+)/gi)].map(m => m[1]), ["workflow_ref"]);
-      assert.doesNotMatch(text, /SET\s+state\b/i, "no TypeScript writes a reservation state");
-      continue;
-    }
-    assert.doesNotMatch(text, insert, file); assert.doesNotMatch(text, update, file);
+    const code = stripComments(readFileSync(join(root, "packages/db/src", file), "utf8"));
+    assert.doesNotMatch(code, write, `${file}: S10 moved every S5/S6 write behind the definer command functions`);
+    if (/credit_reservations/.test(code)) assert.doesNotMatch(code, /SET\s+(state|workflow_ref)\b/i, `${file}: no TypeScript writes a reservation state or dispatch marker`);
+    // Command rows of the five definer kinds are written by the definer functions only; ledger-core.ts writes the command rows of the other kinds.
+    if (file !== "ledger-core.ts") assert.doesNotMatch(code, commandInsert, `${file}: only ledger-core.ts inserts command rows`);
+  }
+  const core = stripComments(readFileSync(join(root, "packages/db/src/ledger-core.ts"), "utf8"));
+  assert.match(core, /FROM \$\{S\}\.\$\{fn\}\(/, "runDefinerCommand calls the function by name");
+  assert.match(core, /DEFINER_FUNCTIONS|ledger_command_authorize/, "the reviewed function names are listed in ledger-core.ts");
+  for (const [file, fn] of [["ledger-reservations.ts", "ledger_command_authorize"], ["ledger-reservations.ts", "ledger_command_dispatch"], ["ledger-reservations.ts", "ledger_command_release"], ["ledger-settlement.ts", "ledger_command_settle"], ["ledger-settlement.ts", "ledger_command_hold"]] as const) {
+    assert.match(readFileSync(join(root, "packages/db/src", file), "utf8"), new RegExp(`"${fn}"`), `${file} calls ${fn}`);
+  }
+});
+
+test("A4(1) for S10: every definer command function takes the wallet lock first, through ledger_command_begin, before touching a reservation or any other ledger table", () => {
+  const sql = readFileSync(join(root, "packages/db/ledger-migrations/0008_definer_commands.sql"), "utf8");
+  assert.match(sql, /PERFORM 1 FROM vynvori_ledger\.wallets w WHERE w\.user_id = p_user_id FOR UPDATE;/, "ledger_command_begin locks the wallet row");
+  for (const fn of ["authorize", "dispatch", "release", "settle", "hold"]) {
+    const start = sql.indexOf(`CREATE FUNCTION vynvori_ledger.ledger_command_${fn}(`);
+    assert.ok(start >= 0, fn);
+    const next = sql.indexOf("CREATE FUNCTION", start + 10);
+    const body = sql.slice(start, next === -1 ? undefined : next);
+    const begin = body.indexOf("vynvori_ledger.ledger_command_begin(");
+    assert.ok(begin >= 0, `${fn} calls ledger_command_begin`);
+    const before = body.slice(0, begin).replace(/--.*$/gm, "");
+    assert.doesNotMatch(before, /\b(?:FROM|INTO|UPDATE)\s+vynvori_ledger\./i, `${fn} reads or writes no ledger table before the wallet lock`);
   }
 });
 
@@ -207,6 +225,9 @@ test("A4(1): every ledger command locks the wallet row FOR UPDATE before touchin
       return after.find(q => /^(SELECT|INSERT|UPDATE|DELETE)\b/i.test(q));
     };
 
+    // S10: the five definer commands run as ONE function call as the first in-transaction statement; the wallet lock is the function's own first
+    // statement (ledger_command_begin), proven statically by the A4(1) for S10 test above.
+    const definerCall = (fn: string) => new RegExp(`^SELECT out_command_id, out_outcome, out_rejection_code, out_replayed FROM vynvori_ledger\\.${fn}\\(`);
     const source = await registerSyntheticGrantSource(client);
     const user = await syntheticProfileWithWallet(client);
 
@@ -238,24 +259,24 @@ test("A4(1): every ledger command locks the wallet row FOR UPDATE before touchin
     const originalPackageId = await bundlePackage();
     log.length = 0;
     const authorized = await authorizeQuote(spyDb, { userId: user, quoteVersionId, idempotencyKey: "lock-order-authorize-0001", consent: consent(), originalPackageId, now: new Date(), pricePolicy: currentPricePolicy, eligibility: eligibilityPort() });
-    assert.match(firstLedgerStatement() ?? "", WALLET_LOCK, "reservation_authorize");
+    assert.match(firstLedgerStatement() ?? "", definerCall("ledger_command_authorize"), "reservation_authorize");
     const reservation = authorized.reservations[0]!;
     log.length = 0;
     await recordWorkflowRef(spyDb, { userId: user, component: "lock-order", reservationId: reservation.reservationId, workflowRef: "wf/lock-order-1", idempotencyKey: "lock-order-dispatch-0001" });
-    assert.match(firstLedgerStatement() ?? "", WALLET_LOCK, "reservation_dispatch");
+    assert.match(firstLedgerStatement() ?? "", definerCall("ledger_command_dispatch"), "reservation_dispatch");
     log.length = 0;
     await releaseReservation(spyDb, { userId: user, component: "lock-order", reservationId: reservation.reservationId, evidence: releaseEvidence(reservation.operationId), idempotencyKey: "lock-order-release-0001" });
-    assert.match(firstLedgerStatement() ?? "", WALLET_LOCK, "reservation_release");
+    assert.match(firstLedgerStatement() ?? "", definerCall("ledger_command_release"), "reservation_release");
 
     // S6 commands: settle and hold (system) take the wallet lock first, on two dispatched bundle reservations.
     const [toSettle, toHold] = bundleReservations;
     for (const [i, r] of [toSettle!, toHold!].entries()) await recordWorkflowRef(spyDb, { userId: user, component: "lock-order", reservationId: r.reservationId, workflowRef: `wf/lock-order-s6-${i}`, idempotencyKey: `lock-order-s6-dispatch-${i}` });
     log.length = 0;
     await settleReservation(spyDb, { userId: user, component: "lock-order", reservationId: toSettle!.reservationId, evidence: { transition: "settle", operationId: toSettle!.operationId, evidenceKind: "persisted_delivered", evidenceRef: "lock-order-settle", hasVerifiedManifestHash: true, ownerAndRightsVerified: true }, idempotencyKey: "lock-order-settle-0001" });
-    assert.match(firstLedgerStatement() ?? "", WALLET_LOCK, "reservation_settle");
+    assert.match(firstLedgerStatement() ?? "", definerCall("ledger_command_settle"), "reservation_settle");
     log.length = 0;
     await holdReservation(spyDb, { userId: user, component: "lock-order", reservationId: toHold!.reservationId, evidence: { transition: "hold", operationId: toHold!.operationId, evidenceKind: "outcome_unknown", evidenceRef: "lock-order-hold", reason: "outcome_unknown" }, idempotencyKey: "lock-order-hold-0001" });
-    assert.match(firstLedgerStatement() ?? "", WALLET_LOCK, "reservation_hold");
+    assert.match(firstLedgerStatement() ?? "", definerCall("ledger_command_hold"), "reservation_hold");
 
     async function bundlePackage() {
       const bundle = await issueTestQuote(spyDb, user, "bundle", "lock-order-bundle");
