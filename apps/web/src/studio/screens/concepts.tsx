@@ -199,7 +199,7 @@ export function ConceptsScreen({ screen }: StudioScreenProps) {
   const refinements = screen.status?.refinements ?? [], packageState = screen.status?.packageState ?? null;
   const message = screen.recovery?.customerMessage ?? (screen.errorCode ? ERROR_MESSAGE[screen.errorCode] ?? GENERIC_ERROR_MESSAGE : null);
   const wantsSupport = screen.availableActions.includes("open_support");
-  return <section className="cs" data-screen={screen.screenId} data-stage={screen.stage} aria-label={heading.title}>
+  return <section className="cs" data-st-screen={screen.screenId} data-stage={screen.stage} aria-label={heading.title}>
     <header className="cs-head">
       <p className="meta">{heading.eyebrow}</p>
       <h2 className="display d3">{heading.title}</h2>

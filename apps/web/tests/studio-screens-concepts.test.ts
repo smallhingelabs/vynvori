@@ -48,7 +48,7 @@ test("registry: ST-09 to ST-11 render through the concepts group and are no long
     assert.equal(SCREEN_REGISTRY[id]!.group, "concepts");
     const markup = html(GOLDEN_SCREENS[id]!);
     assert.ok(!markup.includes("st-stub") && !markup.includes("not built yet"), `${id} is not the stub`);
-    assert.ok(markup.includes(`data-screen="${id}"`));
+    assert.ok(markup.includes(`data-st-screen="${id}"`));
   }
 });
 
