@@ -51,6 +51,14 @@ export function memoryHarness(): StoreHarness {
   };
   const rejected = (reason: "attempt_not_open" | "lease_active" | "illegal_transition", a: RawAsset): ScanTransitionOutcome => ({ status: "rejected", reason, scanStatus: statusOf(a.id) });
   const close = (attempt: ScanAttemptRecord, now: Date, outcome: "completed" | "lease_expired") => attempts.set(attempt.attemptId, Object.freeze({ ...attempt, finishedAt: now, outcome }));
+  /** Closes the (open) attempt and appends its result event; `undefined` when the edge is illegal (nothing written). */
+  const recordResult = (a: RawAsset, attempt: ScanAttemptRecord, now: Date, r: ScanResultEvent): ScanTransitionOutcome | undefined => {
+    if (!MEM_EDGES[statusOf(a.id)].includes(r.toStatus)) return undefined;
+    close(attempt, now, "completed");
+    return { status: "recorded", event: r.toStatus === "unknown"
+      ? append(a, now, { toStatus: "unknown", attemptId: attempt.attemptId, scannerId: r.scannerId ?? null, reasonCode: r.reasonCode })
+      : append(a, now, { toStatus: r.toStatus, attemptId: attempt.attemptId, scannerId: r.scannerId, engineVersion: r.engineVersion, definitionsVersion: r.definitionsVersion, evidenceRef: r.evidenceRef, reasonCode: r.reasonCode ?? null }) };
+  };
   const principal = (access: CompositionAccess) => access.kind === "owner" ? { kind: "owner" as const, hash: sha256(Buffer.from(access.userId)) } : { kind: "guest" as const, hash: access.capabilityHash };
   const redeemable = (compositionId: string, assetId: string, access: CompositionAccess, now: Date, tokenHash: string): Grant | null => {
     if (!isMemDate(now) || typeof tokenHash !== "string" || !MEM_HEX64.test(tokenHash)) return null;
@@ -112,15 +120,17 @@ export function memoryHarness(): StoreHarness {
     async completeScanAttempt(compositionId, assetId, access, now, input) {
       if (!MEM_ID.test(input?.attemptId ?? "") || !isMemDate(now)) memInvalid();
       memScanResult(input.result);
-      const a = accessible(compositionId, assetId, access, now); if (!a) return { status: "not_found" };
+      const a = accessible(compositionId, assetId, access, now);
+      if (!a) {
+        // Access lost during the scan (ADR-0022): the OPEN attempt is the authority. Record the answer, then still say not_found. Mirrors the SQL store.
+        const raw = MEM_ID.test(compositionId) && MEM_ID.test(assetId) ? assets.get(assetId) : undefined, held = attempts.get(input.attemptId);
+        if (raw && raw.compositionId === compositionId && held && held.assetId === raw.id && held.compositionId === compositionId && held.finishedAt === null) recordResult(raw, held, now, input.result);
+        return { status: "not_found" };
+      }
       const attempt = attempts.get(input.attemptId);
       if (!attempt || attempt.assetId !== a.id || attempt.compositionId !== compositionId || attempt.finishedAt !== null) return rejected("attempt_not_open", a);
       if (!MEM_EDGES[statusOf(a.id)].includes(input.result.toStatus)) return rejected("illegal_transition", a);
-      close(attempt, now, "completed");
-      const r = input.result;
-      return { status: "recorded", event: r.toStatus === "unknown"
-        ? append(a, now, { toStatus: "unknown", attemptId: attempt.attemptId, scannerId: r.scannerId ?? null, reasonCode: r.reasonCode })
-        : append(a, now, { toStatus: r.toStatus, attemptId: attempt.attemptId, scannerId: r.scannerId, engineVersion: r.engineVersion, definitionsVersion: r.definitionsVersion, evidenceRef: r.evidenceRef, reasonCode: r.reasonCode ?? null }) };
+      return recordResult(a, attempt, now, input.result)!;
     },
     async expireScanAttempt(compositionId, assetId, access, now, input) {
       if (!MEM_ID.test(input?.attemptId ?? "") || !isMemDate(now)) memInvalid();

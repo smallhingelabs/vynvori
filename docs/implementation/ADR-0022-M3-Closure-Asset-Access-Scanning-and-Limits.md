@@ -300,7 +300,7 @@ Implements D3 and the C5 half of D5 on the C3b store primitives. **No scanner ve
 - **Scanner-side calls are not user-side calls (hard gate).** `completeScanAttempt` and `expireScanAttempt` are named in exactly one file of `packages/commerce/src` and `apps/web/src`: the service. There is exactly one `completeScanAttempt(` call, and its result is the `runScan` result. `composition-http.ts` names no scan primitive and no internal scan field. Static tests in `composition-scan.test.ts` enforce all of this.
 - **Whitelisted HTTP view.** `assetView` returns `assetId`, `sha256`, `mime`, `widthPx`, `heightPx` and `scanStatus` only. The rescan route returns `{ assetId, scanStatus }`. Scan history is not exposed at all, and tests assert that no scanner id, evidence reference, engine or definitions version, or reason code is serialised.
 - **Late detection (`clean -> quarantined`).** A new store primitive, `recordLateDetection`, takes `lockAsset` first (inside `underAssetLock`: access check, lock, re-read). It refuses unless the asset is `clean` with no open attempt, then writes a born-closed attempt row and the `quarantined` event in one transaction. Both stores implement it, and the conformance suite covers it. **It has no caller.** What triggers a late re-scan of a `clean` asset (new definitions, a vendor callback, a schedule), and which bucket or reservation pays for it, depends on the scanner the founder chooses. The static test fails if the service starts calling it without that decision.
-- **Guest expired or claimed during a scan.** `completeScanAttempt` runs the access predicate again. If the guest expired or was claimed while the call ran, the result is **dropped** (`NOT_FOUND` to that request). The asset stays `pending` and the attempt stays open, which is fail-closed. Once the lease passes, the rightful principal (the new owner after a claim) recovers in two explicit requests: the first closes the attempt as `unknown(lease_expired)` without a call, and the second scans. An expired guest draft is unreachable by design. Both cases are tested.
+- **Guest expired or claimed during a scan.** `completeScanAttempt` runs the access predicate again. If the guest expired or was claimed while the call ran, the result is **dropped** (`NOT_FOUND` to that request). The asset stays `pending` and the attempt stays open, which is fail-closed. Once the lease passes, the rightful principal (the new owner after a claim) recovers in two explicit requests: the first closes the attempt as `unknown(lease_expired)` without a call, and the second scans. An expired guest draft is unreachable by design. Both cases are tested. **Superseded by M3-F3a (below): the answer is now recorded; the caller still gets `NOT_FOUND`.**
 
 ### Editor (`apps/web/src/components/editor`)
 
@@ -318,7 +318,7 @@ Layer names and the canvas `aria-label` carry the state, for example "Image · A
 - **Retention (Q6b).** Nothing deletes `pending`, `unknown` or `quarantined` objects. Storage has no delete, and that is unchanged.
 - **Open for the founder.**
   - The late-detection trigger, and what pays for it (above).
-  - Recovery after a mid-scan claim costs two explicit requests, and two `*_RESCAN` tokens.
+  - Recovery after a mid-scan claim costs two explicit requests, and two `*_RESCAN` tokens. **Superseded by M3-F3a (below): the answer is now recorded; the caller still gets `NOT_FOUND`.**
   - The parser is hand-written instead of Zod (above).
 
 ### Security review (C5)
@@ -331,7 +331,7 @@ The `security-reviewer` pass on the diff found no CRITICAL or HIGH issue. Dispos
 - **Fixed (LOW): the "only implementer" static test missed some `src` roots.** It now walks every `src` root, and it asserts that the contracts file only declares the port type.
 - **Handed to the scanner-choice step (LOW): provider state after a timeout.** `scan_timeout` aborts the signal, but a port that ignores the abort may still be running or billing. The next explicit rescan is a new call. This stays within "at most one call per explicit request", and that request is rate-limited, but AGENTS rule 7 asks for provider-state reconciliation. The real port must offer idempotency or a cancel or status call, and the founder decides whether a `scan_timeout` asset needs a human before it can be rescanned.
 - **Handed to the scanner-choice step (LOW): `scannedAt` is validated for format, not for freshness.** A replayed older `clean` for the same hash would be accepted. The port is server-side and trusted, and a freshness bound needs a chosen scanner.
-- **Accepted (INFO): an inline upload scan that loses access mid-call answers `404`.** The row and object exist, and the asset stays `pending`. This is the documented mid-scan recovery above.
+- **Accepted (INFO): an inline upload scan that loses access mid-call answers `404`.** The row and object exist, and the asset stays `pending`. This is the documented mid-scan recovery above. **Superseded by M3-F3a (below): the answer is now recorded; the caller still gets `NOT_FOUND`.**
 
 ### Rollback
 
@@ -506,7 +506,7 @@ Nothing in the app releases a quarantined asset, and no operator tool exists. Re
 
 The `security-reviewer` pass found no CRITICAL or HIGH issue. Dispositions:
 
-- **Accepted (MEDIUM, existing behaviour, documented in C5): a timeout whose result cannot be recorded can still lead to a call.** If the guest draft expires or is claimed while the scanner runs, `completeScanAttempt` answers `not_found` and the result (including this quarantine) is dropped. The asset stays `pending` with an open attempt, and after the lease two explicit requests close it as `unknown(lease_expired)` and start a new scan. A process crash mid-scan has the same shape. The founder accepted the two-request recovery on 2026-11-28; this section records that it is also a way around the "no re-check after a timeout" rule in this narrow case. Closing it needs a store primitive that records a result without the caller's access, which is a new reviewed step.
+- **Accepted (MEDIUM, existing behaviour, documented in C5): a timeout whose result cannot be recorded can still lead to a call.** If the guest draft expires or is claimed while the scanner runs, `completeScanAttempt` answers `not_found` and the result (including this quarantine) is dropped. The asset stays `pending` with an open attempt, and after the lease two explicit requests close it as `unknown(lease_expired)` and start a new scan. A process crash mid-scan has the same shape. The founder accepted the two-request recovery on 2026-11-28; this section records that it is also a way around the "no re-check after a timeout" rule in this narrow case. Closing it needs a store primitive that records a result without the caller's access, which is a new reviewed step. **Closed by M3-F3a (below).**
 - **Fixed (MEDIUM): a port that enforces its own deadline by throwing.** A thrown `TimeoutError` or `AbortError` is now a timeout, tested. **Binding condition for the scanner-choice step:** a real port must not turn its own timeout into some other throw or into an `error` verdict after the request may have been accepted; map it to a `TimeoutError`/`AbortError` or let the typed timeout fire.
 - **Accepted (LOW): the quarantine is per composition.** Assets are keyed by composition and SHA-256, so a quarantine never affects another user. Re-uploading the same bytes into a fresh composition makes a new row and a new scan, bounded by the upload rate limits and quotas. If "no user re-check" must hold across compositions, that is a decision for the scanner-choice step.
 - **Fixed (LOW): wording** (above).
@@ -573,3 +573,61 @@ Revert the PR, or unset `M3_SCAN_ADAPTER` in the deployment (the runtime returns
 - `composition-config.test.ts`: the wiring matrix (every closing condition, every wrong adapter value, Production, missing limits, invalid private configuration) and the `.env.example` key.
 - `composition-assets.test.ts`: the second-SOF rejection.
 - No new database file: the D8 budget is unchanged.
+
+## M3-F3a — Access lost during a scan: the answer is recorded (2026-12-03)
+
+Closes follow-up (2) of the M3-F2 open items (registry, 2026-11-28): "if access is lost mid-scan, a scan can be called again". No migration, no new dependency, no flag or environment change, no contract file change.
+
+### The gap
+
+`scanPending` reserves an attempt, calls the scanner, then calls `completeScanAttempt` with the request's access. If the guest draft expired or was claimed while the scanner ran, that access no longer passed the predicate, so the store answered `not_found` and the answer the scanner had already given (and, for a real vendor, billed for) was thrown away. The asset stayed `pending` with an open attempt. After the lease, the rightful principal needed two explicit requests, and the second made **a second scanner call for the same bytes**. That is an uncontrolled repeat of a paid provider call (AGENTS rule 7). For a timeout the same path dropped a `quarantined(scan_timeout)` and then allowed the re-check that M3-F2a forbids.
+
+### Decision
+
+`completeScanAttempt` keeps its signature and its outcomes. When the access predicate fails, it no longer stops. It looks for an **open attempt with exactly this attempt id on exactly this (composition, asset)**. If there is one, it records the answer; if not, it does nothing. In both cases it returns `not_found`, so the caller whose access is gone learns neither the answer nor that anything was recorded, and the service still answers that request `NOT_FOUND`.
+
+Why the attempt id may stand in for access:
+
+- `openScanAttempt` only creates an attempt for a caller that passed the access predicate, under the asset lock. An open attempt is therefore proof that access existed when the scanner was committed to.
+- The id is a server-generated random UUID (`randomUUID` in the service). It is never returned by any route and never appears in an event or history while the attempt is open: events are written only when an attempt closes. `listScanEvents` therefore cannot reveal the id of an open attempt, and a closed attempt id records nothing.
+- The store primitive is still scanner-side only: the one-implementer static tests are unchanged, and no HTTP code names it.
+
+What is recorded is only what the scan path already produced for the access path: the same `ScanResultEvent`, the same legal edges (`pending` to `clean`, `quarantined` or `unknown`), the same append-only event with the attempt id, and the 0002 trigger re-verifies it. The time is the service clock, as before.
+
+### Order and locks
+
+Access path first, unchanged. Only if it answers `not_found`: a lock-free read for the open attempt (a wrong id takes no lock and writes nothing), then `lockAsset` (which takes the composition lock before the asset lock by construction), a re-read of the row and the attempt **under the lock**, the legal-edge check, then the attempt close and the event in one transaction. A new owner who closes a lapsed attempt (`expireScanAttempt`) takes the same lock; whichever wins, the other sees a closed attempt and writes nothing. A late answer for an attempt that was already closed is dropped, so it cannot overwrite a newer attempt's verdict.
+
+### Behaviour change, stated plainly
+
+| Case | Before | After |
+|---|---|---|
+| Guest claimed mid-scan, scanner says `clean` | `NOT_FOUND`; asset `pending`; two requests and a second scanner call later it is `clean` | `NOT_FOUND` to that request; asset is `clean`; the new owner sees `clean`; one scanner call |
+| Same, scanner says infected, or times out | dropped; second call possible | recorded `quarantined` (a timeout is `quarantined(scan_timeout)`, M3-F2a); no second call |
+| Same, scanner errors | dropped | recorded `unknown`; one explicit rescan request, which is the existing rule for `unknown` |
+| Guest expired mid-scan | dropped, unreachable | recorded on a row nobody can reach until the draft is garbage collected (a later step); harmless |
+
+This is **not** a new way to reach a verdict: every verdict still comes from `runScan` on the server, never from a request.
+
+### Limits and open items
+
+- The recording path does not re-check the bytes. It does not need to: the service verified size and SHA-256 before the call, the asset row is immutable, and the event stores the row's hash.
+- A process crash between the call and the record still leaves an open attempt (unchanged): the lease and the explicit two-step recovery remain the answer for that case.
+- The contract comment on `completeScanAttempt` in `packages/contracts/src/composition-port.ts` still says every method answers `not_found` without access. That is true of the outcome, but not of the write. The comment is a shared-lane edit and is left to a coordinator PR (see the pull request).
+- The founder's 2026-11-28 acceptance "two `*_RESCAN` tokens after a mid-scan claim" is no longer needed for a clean, infected or timed-out answer; it still describes the `unknown` and crash cases.
+
+### Security review (M3-F3a)
+
+SECURITY_REVIEW_PLACEHOLDER
+
+### Rollback
+
+Revert the PR. `completeScanAttempt` returns to dropping the answer when access is lost. No schema or data change: events recorded while the PR was live are ordinary append-only rows and stay valid.
+
+### Tests
+
+- `composition-scan-suite.ts` (in-memory and PostgreSQL), replacing the two "result is dropped" tests: guest expired and guest claimed, each with a clean, infected and error answer. The caller gets `NOT_FOUND`, the scanner is called once, the answer is recorded with its attempt id, a rescan reports it without a call, and an `unknown` answer needs exactly one rescan request.
+- The attempt id is the only authority: an unknown, one-character-off, foreign-composition and foreign-asset id, and a malformed composition id, record nothing; malformed input is still a `RangeError`; the right id records once; a closed attempt never records a second answer, for the old caller or the new owner.
+- A late answer for an attempt the new owner already closed is dropped and does not overwrite the newer verdict.
+- No new database file: the D8 budget is unchanged.
+
