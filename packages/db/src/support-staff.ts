@@ -10,7 +10,7 @@ import {
  * M8a SA2 staff authorization (ADR-0027). The ONE staff foundation: M5's QA and release steps wrap it, they do not rebuild it.
  *
  * Library only: nothing under apps/ imports it yet (a static test enforces that). It talks to the Neon/Drizzle journal
- * `vynvori_support` through exactly one SECURITY DEFINER function, `staff_authorize`, and never to Medusa. It holds no role map of
+ * `vynvori_support` through exactly one definer-rights function (see the ADR), `staff_authorize`, and never to Medusa. It holds no role map of
  * its own at run time: the grant, its permissions, its storefront scope, its window and its revocation are read FRESH from the
  * database on every call, so a revocation takes effect on the next call and no browser role, token claim or cache is ever trusted.
  *
