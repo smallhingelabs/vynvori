@@ -94,9 +94,25 @@ test("seo: the sitemap lists only open public routes, never private ones; produc
 });
 
 test("seo: private path matching keeps /customize public and its owned drafts private", () => {
-  for (const p of ["/account", "/account/orders", "/cart", "/checkout", "/customize/abc", "/customize/abc/review", "/studio/projects/x", "/studio/brief/x", "/api/health", "/auth/tcm/callback"]) assert.equal(isPrivatePath(p), true, p);
-  for (const p of ["/", "/customize", "/studio", "/gallery", "/products/black-oversized-tshirt", "/accounts-faq", "/cartography"]) assert.equal(isPrivatePath(p), false, p);
+  for (const p of ["/account", "/account/orders", "/cart", "/checkout", "/customize/abc", "/customize/abc/review", "/studio/projects/x", "/studio/brief/x", "/studio/guide", "/studio/free", "/studio/fixtures/ST-08", "/api/health", "/auth/tcm/callback"]) assert.equal(isPrivatePath(p), true, p);
+  for (const p of ["/", "/customize", "/studio", "/gallery", "/products/black-oversized-tshirt", "/accounts-faq", "/cartography", "/studio/guidebook", "/studio/freedom", "/studio/fixturesque"]) assert.equal(isPrivatePath(p), false, p);
   assert.deepEqual(privatePageMetadata("Cart").robots, { index: false, follow: false });
+});
+
+test("seo: the M6a mock Studio paths are private and noindex for every brand, and /studio itself stays public", () => {
+  // The mock pages (guide, free, brief, projects, fixtures) can never reach a sitemap or a crawler, whichever brand is deployed.
+  for (const [id, brand] of Object.entries(BRANDS)) {
+    const open: SeoState = { ...brand.seo, origin: "https://shop.example", launchApproved: true, verifiedOffer: true, galleryModerationLive: true };
+    const paths = buildSitemap(open, brand).map(entry => new URL(entry.url).pathname);
+    assert.ok(paths.includes("/studio"), id);
+    for (const prefix of ["/studio/guide", "/studio/free", "/studio/fixtures/", "/studio/brief/", "/studio/projects/"]) {
+      assert.ok(PRIVATE_PREFIXES.includes(prefix as (typeof PRIVATE_PREFIXES)[number]), `${id} ${prefix}`);
+      assert.equal(paths.some(entry => entry === prefix || entry.startsWith(prefix)), false, `${id} ${prefix} is not in the sitemap`);
+    }
+    const everyone = (() => { const rules = buildRobots(open).rules; return (Array.isArray(rules) ? rules : [rules]).find(rule => rule.userAgent === "*"); })();
+    assert.ok(Array.isArray(everyone?.disallow) && everyone.disallow.includes("/studio/fixtures/") && everyone.disallow.includes("/studio/guide") && everyone.disallow.includes("/studio/free"), `${id} robots`);
+  }
+  assert.match(read("src/app/studio/fixtures/[screenId]/page.tsx").toString(), /privatePageMetadata\(/, "the fixture gallery is noindex");
 });
 
 test("seo: every registered public route is a real page using its registry metadata; private pages are noindex", () => {
