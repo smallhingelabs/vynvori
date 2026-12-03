@@ -73,7 +73,7 @@ export interface FindOrphanedReservationsOptions {
   readonly olderThan: Date;
 }
 
-// ---- trigger manifest: the exact set of triggers migrations 0002-0010 leave on vynvori_ledger tables -------------------------
+// ---- trigger manifest: the exact set of triggers migrations 0002-0011 leave on vynvori_ledger tables -------------------------
 
 /** Compact trigger shape: B|A (before/after), then the events I U D T. T is a statement trigger; everything else is per row. */
 type Shape = "BI" | "BU" | "BD" | "BT" | "BUD" | "AI";
@@ -113,6 +113,8 @@ const EXPECTED_TRIGGERS: readonly TriggerSpec[] = [
   ...immutable("ledger_evidence_records"), own("ledger_evidence_records", "guard", "BI"), own("ledger_commands", "evidence_kinds_guard", "BI"), own("ledger_package_events", "evidence_bind", "BI"),
   // 0010
   own("promo_claim_events", "command_kind_bind", "BI"),
+  // 0011
+  own("ledger_commands", "promo_kinds_guard", "BI"), own("promo_claims", "definer_guard", "BI"), own("promo_claim_events", "definer_guard", "BI"),
 ];
 /** pg_trigger.tgtype bits: ROW 1, BEFORE 2, INSERT 4, DELETE 8, UPDATE 16, TRUNCATE 32. */
 function tgtypeOf(shape: Shape): number {
@@ -126,11 +128,15 @@ const EXPECTED_DEFINERS: ReadonlySet<string> = new Set([
   "ledger_command_authorize", "ledger_command_dispatch", "ledger_command_release", "ledger_command_settle", "ledger_command_hold",
   // 0009: the two evidence command functions (ADR-0021 S11).
   "ledger_command_record_close_request", "ledger_command_record_delivery",
+  // 0011: the two promo command functions (ADR-0021 S13).
+  "ledger_command_promo_claim", "ledger_command_promo_outcome",
 ]);
 
-/** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0010 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
+/** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0011 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
 const EXPECTED_FUNCTION_BODIES: Readonly<Record<string, string>> = {
   promo_claim_events_command_kind_bind: "cc99c77c4a463784a9b5054d7a2026a8",
+  ledger_command_promo_claim: "522d7948139cca9fc8db58fc872d1b4a", ledger_command_promo_outcome: "80258a58969530a5b7e2a0ce8deff7d3", ledger_commands_promo_kinds_guard: "2ba8f0dcb843b978c1ef217d3b5d2c01",
+  promo_claim_events_definer_guard: "4831da7f6f3dd5b542e839d5ac942367", promo_claims_definer_guard: "c6ba48cd51537e4cbcb3dd973234c9b3",
   ledger_command_record_close_request: "c3e22a3422ba2a028ee31d36c912cde5", ledger_command_record_delivery: "037e78da881826027a484ab8832b892e",
   ledger_commands_evidence_kinds_guard: "c3bbcf98e77554f95b7b59dff4cb1310", ledger_evidence_records_guard: "9fa7b1d0d3102129218b026706a687e1",
   ledger_package_events_evidence_bind: "6d67c27c9721c2fe4335b445af0cc2f3",

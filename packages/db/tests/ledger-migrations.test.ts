@@ -11,9 +11,9 @@ import { assertDisposableTarget, assertServerIsDisposableSynthetic, databaseFor,
 const planDir = new URL("../ledger-migrations", import.meta.url).pathname;
 const code = (c: string) => (e: unknown) => e instanceof LedgerMigrationError && e.code === c;
 
-test("ledger plan loads, pins the reviewed SQL and lists 0001 (schema only), 0002 (wallet + ledger), 0003 (quotes), 0004 (promo claims), 0005 (reservations) then 0006 (settlement + vendor-cost evidence) then 0007 (refinement slots) then 0008 (definer commands) then 0009 (close and delivery evidence) then 0010 (promo event command kinds)", () => {
+test("ledger plan loads, pins the reviewed SQL and lists 0001 (schema only), 0002 (wallet + ledger), 0003 (quotes), 0004 (promo claims), 0005 (reservations) then 0006 (settlement + vendor-cost evidence) then 0007 (refinement slots) then 0008 (definer commands) then 0009 (close and delivery evidence) then 0010 (promo event command kinds) then 0011 (definer promo commands)", () => {
   const plan = ledgerMigrationPlan();
-  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_ledger_schema.sql", "0002_wallet_ledger.sql", "0003_quotes.sql", "0004_promo_claims.sql", "0005_reservations.sql", "0006_vendor_cost_evidence.sql", "0007_refinement_slots.sql", "0008_definer_commands.sql", "0009_close_delivery_evidence.sql", "0010_promo_event_command_kinds.sql"]);
+  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_ledger_schema.sql", "0002_wallet_ledger.sql", "0003_quotes.sql", "0004_promo_claims.sql", "0005_reservations.sql", "0006_vendor_cost_evidence.sql", "0007_refinement_slots.sql", "0008_definer_commands.sql", "0009_close_delivery_evidence.sql", "0010_promo_event_command_kinds.sql", "0011_definer_promo_commands.sql"]);
   assert.match(plan.digest, /^[a-f0-9]{64}$/); assert.deepEqual(plan.plan.requires, ["vynvori_identity"]);
 });
 
@@ -29,8 +29,9 @@ const GOLDEN_0007_SQL_SHA256 = "f0ca7b72f280b507e68accab25eaa3b712fe0bfca389ace9
 const GOLDEN_0008_SQL_SHA256 = "c92f5f439267aafad451daf4221233289c41d0b9292eb2f17b9b0c72ee21d4c5";
 const GOLDEN_0009_SQL_SHA256 = "ea59fccf89dfe1abf4e54aa37b098ea776375ed0ff656f098133ab91f057c1dd";
 const GOLDEN_0010_SQL_SHA256 = "1dd0658e1894db4504835ef8cbc8b24696ae7a793831a01f7bf4158532674df0";
+const GOLDEN_0011_SQL_SHA256 = "PLACEHOLDER_0011";
 const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
-test("golden digests pin plan.json, 0001, 0002, 0003, 0004, 0005, 0006, 0007, 0008, 0009 and 0010 independently of the loader", () => {
+test("golden digests pin plan.json, 0001, 0002, 0003, 0004, 0005, 0006, 0007, 0008, 0009, 0010 and 0011 independently of the loader", () => {
   assert.equal(sha(join(planDir, "plan.json")), GOLDEN_PLAN_JSON_SHA256);
   assert.equal(sha(join(planDir, "0001_ledger_schema.sql")), GOLDEN_0001_SQL_SHA256);
   assert.equal(ledgerMigrationPlan().digest, GOLDEN_PLAN_JSON_SHA256);
@@ -53,6 +54,8 @@ test("golden digests pin plan.json, 0001, 0002, 0003, 0004, 0005, 0006, 0007, 00
   assert.equal(ledgerMigrationPlan().migrations[8]!.sha256, GOLDEN_0009_SQL_SHA256);
   assert.equal(sha(join(planDir, "0010_promo_event_command_kinds.sql")), GOLDEN_0010_SQL_SHA256);
   assert.equal(ledgerMigrationPlan().migrations[9]!.sha256, GOLDEN_0010_SQL_SHA256);
+  assert.equal(sha(join(planDir, "0011_definer_promo_commands.sql")), GOLDEN_0011_SQL_SHA256);
+  assert.equal(ledgerMigrationPlan().migrations[10]!.sha256, GOLDEN_0011_SQL_SHA256);
 });
 
 test("0007 is additive: ledger-schema objects only; exactly two new SECURITY DEFINER apply functions; the only DROP is S5's package-immutable trigger; function-level REVOKE only; no grants, roles, owners, ALTERs, identity alteration or Medusa", () => {
@@ -405,6 +408,7 @@ test("ledger migration journal: apply, replay, drift, rollback guards, up-down-u
   const down8 = readFileSync(join(planDir, "rollback/0008_definer_commands.down.sql"), "utf8");
   const down9 = readFileSync(join(planDir, "rollback/0009_close_delivery_evidence.down.sql"), "utf8");
   const down10 = readFileSync(join(planDir, "rollback/0010_promo_event_command_kinds.down.sql"), "utf8");
+  const down11 = readFileSync(join(planDir, "rollback/0011_definer_promo_commands.down.sql"), "utf8");
   const s5Sql = readFileSync(join(planDir, "0005_reservations.sql"), "utf8");
   const schemas = async () => (await client.query("SELECT nspname FROM pg_namespace WHERE nspname LIKE 'vynvori_ledger%' ORDER BY 1")).rows.map(r => r.nspname);
   const relations = async () => (await client.query("SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='vynvori_ledger'")).rows[0].n as number;
@@ -423,6 +427,8 @@ test("ledger migration journal: apply, replay, drift, rollback guards, up-down-u
       await client.query("UPDATE vynvori_ledger_migrations.applied SET sha256=$1 WHERE file='0002_wallet_ledger.sql'", [plan.migrations[1]!.sha256]);
     });
     await t.test("0010 rollback refuses while a later migration is journaled and while an object is missing; it is NOT refused by existing promo rows and deletes or changes none of them (non-destructive)", async () => {
+      await assert.rejects(client.query(down10), /later ledger migration is applied/, "0011 is journaled: 0010 cannot be rolled back before it");
+      await client.query(down11); // the 0011 tests above leave 0011 applied; the rollback order is newest first
       await client.query("INSERT INTO vynvori_ledger_migrations.applied(file,sha256) VALUES('0011_future_step.sql', repeat('b',64))");
       await assert.rejects(client.query(down10), /later ledger migration is applied/);
       await client.query("DELETE FROM vynvori_ledger_migrations.applied WHERE file='0011_future_step.sql'");
@@ -466,10 +472,12 @@ test("ledger migration journal: apply, replay, drift, rollback guards, up-down-u
       for (const fn of ["promo_claim_events_check()", "promo_claim_events_apply()", "promo_claims_update_guard()", "ledger_evidence_records_guard()", "ledger_command_authorize(uuid, text, text, boolean, text, uuid, timestamptz, text)"]) assert.equal((await client.query("SELECT to_regprocedure($1) IS NULL AS gone", [`vynvori_ledger.${fn}`])).rows[0].gone, false, fn + " remains");
       assert.deepEqual((await client.query("SELECT file FROM vynvori_ledger_migrations.applied ORDER BY file")).rows.map(r => r.file), ["0001_ledger_schema.sql", "0002_wallet_ledger.sql", "0003_quotes.sql", "0004_promo_claims.sql", "0005_reservations.sql", "0006_vendor_cost_evidence.sql", "0007_refinement_slots.sql", "0008_definer_commands.sql", "0009_close_delivery_evidence.sql"]);
       await assert.rejects(client.query(down10), /not applied/);
-      assert.equal((await applyLedgerMigrations(client, expected)).applied, 1, "up again applies exactly 0010");
+      assert.equal((await applyLedgerMigrations(client, expected)).applied, 2, "up again applies the pending tail: 0010 then 0011");
+      await client.query(down11); // withGuard was taken with 0011 rolled back (the previous test), so compare after rolling it back again
       assert.deepEqual(await names(), withGuard, "the same functions and triggers as before the rollback");
+      assert.equal((await applyLedgerMigrations(client, expected)).applied, 1, "0011 applies again");
       assert.equal((await applyLedgerMigrations(client, expected)).applied, 0, "replay applies nothing");
-      await client.query(down10); // the older rollback steps below assume 0009 is the newest applied migration
+      await client.query(down11); await client.query(down10); // the older rollback steps below assume 0009 is the newest applied migration
     });
     await t.test("0009 rollback refuses while an evidence row, a package event citing one, or a command of the two evidence kinds exists, while a later migration is journaled, and while an object is missing", async () => {
       // As for 0008: replica mode inside a rolled-back transaction lets one probe row exist per case; CHECK constraints stay active.
@@ -515,10 +523,10 @@ test("ledger migration journal: apply, replay, drift, rollback guards, up-down-u
       for (const fn of ["reject_mutation()", "ledger_command_authorize(uuid, text, text, boolean, text, uuid, timestamptz, text)", "ledger_commands_definer_kinds_guard()", "ledger_package_events_bind()", "ledger_package_events_apply()"]) assert.equal((await client.query("SELECT to_regprocedure($1) IS NULL AS gone", [`vynvori_ledger.${fn}`])).rows[0].gone, false, fn + " remains");
       assert.deepEqual((await client.query("SELECT file FROM vynvori_ledger_migrations.applied ORDER BY file")).rows.map(r => r.file), ["0001_ledger_schema.sql", "0002_wallet_ledger.sql", "0003_quotes.sql", "0004_promo_claims.sql", "0005_reservations.sql", "0006_vendor_cost_evidence.sql", "0007_refinement_slots.sql", "0008_definer_commands.sql"]);
       await assert.rejects(client.query(down9), /not applied/);
-      assert.equal((await applyLedgerMigrations(client, expected)).applied, 2, "up again applies the pending tail: 0009 then 0010");
+      assert.equal((await applyLedgerMigrations(client, expected)).applied, 3, "up again applies the pending tail: 0009, 0010 then 0011");
       assert.deepEqual(await objects(), { tbl: true, col: true, triggers: 3, constraints: 3 });
       assert.equal((await applyLedgerMigrations(client, expected)).applied, 0, "replay applies nothing");
-      await client.query(down10); await client.query(down9); // the older rollback steps below assume 0008 is the newest applied migration
+      await client.query(down11); await client.query(down10); await client.query(down9); // the older rollback steps below assume 0008 is the newest applied migration
     });
     await t.test("0008 rollback refuses while any command row of the five definer kinds exists, while a later migration is journaled, and while an object is missing", async () => {
       const u = "00000000-0000-4000-8000-000000000008";
@@ -552,10 +560,10 @@ test("ledger migration journal: apply, replay, drift, rollback guards, up-down-u
       for (const fn of ["reject_mutation()", "ledger_entries_apply_to_reservation()", "credit_reservations_update_guard()", "ledger_package_events_apply()", "refinement_slot_events_apply()"]) assert.equal((await client.query("SELECT to_regprocedure($1) IS NULL AS gone", [`vynvori_ledger.${fn}`])).rows[0].gone, false, fn + " remains");
       assert.deepEqual((await client.query("SELECT file FROM vynvori_ledger_migrations.applied ORDER BY file")).rows.map(r => r.file), ["0001_ledger_schema.sql", "0002_wallet_ledger.sql", "0003_quotes.sql", "0004_promo_claims.sql", "0005_reservations.sql", "0006_vendor_cost_evidence.sql", "0007_refinement_slots.sql"]);
       await assert.rejects(client.query(down8), /not applied/);
-      assert.equal((await applyLedgerMigrations(client, expected)).applied, 3, "up again applies the pending tail: 0008, 0009 then 0010");
+      assert.equal((await applyLedgerMigrations(client, expected)).applied, 4, "up again applies the pending tail: 0008, 0009, 0010 then 0011");
       assert.deepEqual(await triggerNames(), ["credit_reservations_workflow_ref_guard", "ledger_commands_definer_kinds_guard"]);
       assert.equal((await applyLedgerMigrations(client, expected)).applied, 0, "replay applies nothing");
-      await client.query(down10); await client.query(down9); await client.query(down8); // the older rollback steps below assume 0007 is the newest applied migration
+      await client.query(down11); await client.query(down10); await client.query(down9); await client.query(down8); // the older rollback steps below assume 0007 is the newest applied migration
     });
     await t.test("0007 rollback refuses while any event or slot row exists, while a package has moved off authorized, and while a later migration is journaled", async () => {
       // As for 0005: replica mode disables triggers and FK checks inside each rolled-back transaction so one probe row can exist;
@@ -588,11 +596,11 @@ test("ledger migration journal: apply, replay, drift, rollback guards, up-down-u
       for (const fn of ["reject_mutation()", "ledger_entries_apply_to_reservation()", "credit_reservations_update_guard()"]) assert.equal((await client.query("SELECT to_regprocedure($1) IS NULL AS gone", [`vynvori_ledger.${fn}`])).rows[0].gone, false, fn + " (0002/0005) remains");
       assert.deepEqual((await client.query("SELECT file FROM vynvori_ledger_migrations.applied ORDER BY file")).rows.map(r => r.file), ["0001_ledger_schema.sql", "0002_wallet_ledger.sql", "0003_quotes.sql", "0004_promo_claims.sql", "0005_reservations.sql", "0006_vendor_cost_evidence.sql"]);
       await assert.rejects(client.query(down7), /not applied/);
-      assert.equal((await applyLedgerMigrations(client, expected)).applied, 4, "up again applies the pending tail: 0007, 0008, 0009 then 0010");
+      assert.equal((await applyLedgerMigrations(client, expected)).applied, 5, "up again applies the pending tail: 0007, 0008, 0009, 0010 then 0011");
       assert.deepEqual(await gone(), [false, false, false]);
       assert.deepEqual(await triggers(), ["ledger_packages_check_insert", "ledger_packages_no_delete", "ledger_packages_no_truncate", "ledger_packages_update_guard"]);
       assert.equal((await applyLedgerMigrations(client, expected)).applied, 0, "replay applies nothing");
-      await client.query(down10); await client.query(down9); await client.query(down8); await client.query(down7); // the older rollback steps below assume 0006 is the newest applied migration
+      await client.query(down11); await client.query(down10); await client.query(down9); await client.query(down8); await client.query(down7); // the older rollback steps below assume 0006 is the newest applied migration
     });
     await t.test("0006 rollback refuses while vendor-cost evidence, a settle or hold entry, or a settled or held reservation exists, and while a later migration is journaled", async () => {
       // As for 0005: session_replication_role = replica inside a rolled-back transaction lets one probe row exist per case.
@@ -641,9 +649,9 @@ test("ledger migration journal: apply, replay, drift, rollback guards, up-down-u
       for (const fn of ["reject_mutation", "ledger_entries_apply_to_wallet", "credit_reservations_check_insert"]) assert.equal((await client.query("SELECT to_regprocedure($1) IS NULL AS gone", [`vynvori_ledger.${fn}()`])).rows[0].gone, false, fn + " remains");
       assert.deepEqual((await client.query("SELECT file FROM vynvori_ledger_migrations.applied ORDER BY file")).rows.map(r => r.file), ["0001_ledger_schema.sql", "0002_wallet_ledger.sql", "0003_quotes.sql", "0004_promo_claims.sql", "0005_reservations.sql"]);
       await assert.rejects(client.query(down6), /not applied/);
-      assert.equal((await applyLedgerMigrations(client, expected)).applied, 5, "up again applies the pending tail: 0006, 0007, 0008, 0009 then 0010");
+      assert.equal((await applyLedgerMigrations(client, expected)).applied, 6, "up again applies the pending tail: 0006, 0007, 0008, 0009, 0010 then 0011");
       assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_constraint WHERE conname='ledger_entries_s5_kinds'")).rows[0].n, 0);
-      await client.query(down10); await client.query(down9); await client.query(down8); await client.query(down7); await client.query(down6);
+      await client.query(down11); await client.query(down10); await client.query(down9); await client.query(down8); await client.query(down7); await client.query(down6);
     });
     await t.test("0005 rollback refuses while any reservation table holds a row or a non-grant entry exists, and while a later migration is journaled", async () => {
       // session_replication_role = replica disables ordinary triggers and FK checks INSIDE this rolled-back transaction only, so
@@ -708,8 +716,8 @@ test("ledger migration journal: apply, replay, drift, rollback guards, up-down-u
       assert.equal((await client.query("SELECT to_regclass('vynvori_ledger.ledger_quotes') IS NULL AS gone")).rows[0].gone, false, "0003's objects remain");
       assert.deepEqual((await client.query("SELECT file FROM vynvori_ledger_migrations.applied ORDER BY file")).rows.map(r => r.file), ["0001_ledger_schema.sql", "0002_wallet_ledger.sql", "0003_quotes.sql"]);
       await assert.rejects(client.query(down4), /not applied/);
-      assert.equal((await applyLedgerMigrations(client, expected)).applied, 7, "up again applies exactly the pending tail, 0004, 0005, 0006, 0007, 0008, 0009 then 0010");
-      await client.query(down10); await client.query(down9); await client.query(down8); await client.query(down7); await client.query(down6); await client.query(down5); await client.query(down4);
+      assert.equal((await applyLedgerMigrations(client, expected)).applied, 8, "up again applies exactly the pending tail, 0004, 0005, 0006, 0007, 0008, 0009, 0010 then 0011");
+      await client.query(down11); await client.query(down10); await client.query(down9); await client.query(down8); await client.query(down7); await client.query(down6); await client.query(down5); await client.query(down4);
     });
     await t.test("0003 rollback refuses while any quote table holds a row, and while a later migration is journaled", async () => {
       const quoteProfile = "INSERT INTO vynvori_identity.profiles(id,issuer,subject) VALUES('00000000-0000-4000-8000-000000000002','https://synthetic.invalid','rollback-probe-quotes')";
@@ -766,10 +774,10 @@ test("ledger migration journal: apply, replay, drift, rollback guards, up-down-u
       await client.query("DROP TABLE vynvori_ledger.synthetic_probe");
       await client.query(down1);
       assert.deepEqual(await schemas(), []);
-      assert.equal((await applyLedgerMigrations(client, expected)).applied, 10);
+      assert.equal((await applyLedgerMigrations(client, expected)).applied, 11);
       assert.deepEqual(await schemas(), ["vynvori_ledger", "vynvori_ledger_migrations"]);
-      await client.query(down10); await client.query(down9); await client.query(down8); await client.query(down7); await client.query(down6); await client.query(down5); await client.query(down4); await client.query(down3); await client.query(down2); await client.query(down1); await assert.rejects(client.query(down1), /schema not present/);
-      assert.equal((await applyLedgerMigrations(client, expected)).applied, 10);
+      await client.query(down11); await client.query(down10); await client.query(down9); await client.query(down8); await client.query(down7); await client.query(down6); await client.query(down5); await client.query(down4); await client.query(down3); await client.query(down2); await client.query(down1); await assert.rejects(client.query(down1), /schema not present/);
+      assert.equal((await applyLedgerMigrations(client, expected)).applied, 11);
     });
     await t.test("the in-transaction identity check rejects a different database or role than expected", async () => {
       await assert.rejects(applyLedgerMigrations(client, { ...expected, database: databaseFor("fixture") }), code("TARGET_REJECTED"));
@@ -790,7 +798,7 @@ test("ledger migration journal: apply, replay, drift, rollback guards, up-down-u
       await client.end(); client = await freshLedger("migrations");
     });
     await t.test("the identity prerequisite is enforced and the pool honours the D15 cap", async () => {
-      await client.query(down10); await client.query(down9); await client.query(down8); await client.query(down7); await client.query(down6); await client.query(down5); await client.query(down4); await client.query(down3); await client.query(down2); await client.query(down1); await client.query("DROP SCHEMA vynvori_identity CASCADE");
+      await client.query(down11); await client.query(down10); await client.query(down9); await client.query(down8); await client.query(down7); await client.query(down6); await client.query(down5); await client.query(down4); await client.query(down3); await client.query(down2); await client.query(down1); await client.query("DROP SCHEMA vynvori_identity CASCADE");
       await assert.rejects(applyLedgerMigrations(client, expected), code("PREREQUISITE_MISSING"));
       const { pool, max, serverMax, degraded } = await ledgerPool("migrations", "standard");
       try { assert.ok(max <= POOL_CAPS.standard); assert.equal(degraded, serverMax - 3 < POOL_CAPS.standard); } finally { await pool.end(); }

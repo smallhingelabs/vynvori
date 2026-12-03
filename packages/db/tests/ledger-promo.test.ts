@@ -9,7 +9,7 @@ import { dropLedger, freshLedger, grantSyntheticCredits, ledgerPool, ledgerPoolA
 
 /**
  * ADR-0021 S4 addendum: promo_claims / promo_claim_events DDL + store behaviour (D8). Non-concurrency file: pool capped at 5 (D15);
- * declared peak connections = 5 (pool) + 1 (persistent fixture client) + 2 (restricted-role pool) = 8. No SYNTHETIC credit value is
+ * declared peak connections = 5 (pool) + 1 (persistent fixture client) + 2 (at most two single-connection restricted-role pools open at once: S13) = 8. No SYNTHETIC credit value is
  * exported from src/: the only numbers below are test-local.
  */
 const SYNTHETIC_GRANT_UNITS = 5;
@@ -28,13 +28,13 @@ const STATES = [...PLANE_C_PROMO_GRAPH.keys()] as PlaneCPromoState[];
 
 // ---- no database needed ---------------------------------------------------------------------------------------------
 
-test("ledger-promo source: only promo tables are written; no wallet, ledger-entry, grant-source, quote or reservation SQL; no raw state UPDATE", () => {
+test("ledger-promo source (S13): the module writes no promo table and no command row itself; each command is exactly one definer call", () => {
   const text = readFileSync(new URL("../src/ledger-promo.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   assert.doesNotMatch(text, /\b(wallets|ledger_entries|ledger_grant_sources|ledger_quote\w*|credit_reservations|appendGrantEntry)\b/, "a promo never reads or writes a wallet, entry, source, quote or reservation");
-  assert.doesNotMatch(text, /\b(UPDATE|DELETE\s+FROM|TRUNCATE)\s+\S*promo_claim/i, "claim state changes only by inserting events; no direct UPDATE/DELETE in code");
-  assert.doesNotMatch(text, /session_replication_role|DISABLE\s+TRIGGER|SECURITY\s+DEFINER/i);
-  assert.equal([...text.matchAll(/INSERT\s+INTO\s+\S*promo_claim_events/gi)].length, 2, "exactly two event writers: claimPromo and markPromoOutcome");
-  assert.equal([...text.matchAll(/INSERT\s+INTO\s+\S*promo_claims\b/gi)].length, 1, "exactly one claim writer: claimPromo");
+  assert.doesNotMatch(text, /\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM|TRUNCATE)\s+\S*(promo_claim|ledger_commands)/i, "S13: no promo or command-row write in the library; only the definer commands write them");
+  assert.doesNotMatch(text, /runLedgerCommand|session_replication_role|DISABLE\s+TRIGGER|SECURITY\s+DEFINER/i);
+  assert.deepEqual([...text.matchAll(/runDefinerCommand\(\s*db,\s*"([a-z_]+)"/g)].map(m => m[1]), ["ledger_command_promo_claim", "ledger_command_promo_outcome"], "exactly two command calls: claimPromo and markPromoOutcome");
+  assert.equal([...text.matchAll(/\bSELECT\b/g)].length, 2, "only the two owner-scoped read-backs (getPromoClaim, the replay-safe reconstruction) read SQL");
   assert.doesNotMatch(text, /VYNVORI_|process\.env/, "no flag, no environment access");
 });
 
@@ -61,9 +61,7 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
   assert.ok(ledgerTarget.url, "CI_REQUIRE_PG_TESTS=1 requires M7_TEST_POSTGRES_URL or M2_CREATIVE_DATABASE_URL");
   const client = await freshLedger("promo");
   const { pool } = await ledgerPool("promo", "standard");
-  let restrictedPool: Awaited<ReturnType<typeof ledgerPoolAs>> | undefined;
-  const role = "m7_promo_rt_" + randomBytes(6).toString("hex"); // roles are cluster-global: never a fixed name
-  let roleCreated = false;
+  const extraRoles: string[] = []; // roles are cluster-global: never a fixed name, always dropped in the finally below
 
   const profileOnly = async (issuer = "https://synthetic.invalid", subject = "synthetic-" + randomUUID()) => {
     const id = randomUUID();
@@ -442,55 +440,90 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
       assert.deepEqual(rows, [], "every claim's state and event_seq equal the last event of its trail");
     });
 
-    await t.test("every promo command locks the wallet row FOR UPDATE before touching any promo table (ADR-0021 D10, A4)", async () => {
-      const log: string[] = [];
-      const spyDb = {
-        query: (text: string, values?: unknown[]) => { log.push(text.trim()); return client.query(text, values); },
-        acquire: async () => ({ query: (text: string, values?: unknown[]) => { log.push(text.trim()); return client.query(text, values); }, release: () => undefined }),
+    await t.test("every promo command takes the wallet row lock FOR UPDATE before it reads or writes anything else (ADR-0021 D10; S13: inside the definer command)", async () => {
+      // (1) static: each command function calls the lock-taking helper before its first statement on a promo or identity table.
+      for (const fn of ["ledger_command_promo_claim", "ledger_command_promo_outcome"]) {
+        const src = (await client.query("SELECT prosrc FROM pg_proc WHERE pronamespace = 'vynvori_ledger'::regnamespace AND proname = $1", [fn])).rows[0].prosrc as string;
+        const begin = src.indexOf("ledger_command_begin("), firstTable = src.search(/FROM vynvori_(ledger\.promo_claims|identity\.profiles)/);
+        assert.ok(begin > 0 && firstTable > begin, `${fn} locks the wallet (ledger_command_begin) before its first promo or identity read`);
+      }
+      // (2) behavioural: while another transaction holds the claimant's wallet row lock, a promo command waits at the lock and, with a short
+      // lock_timeout, fails TRANSIENT having recorded nothing (no command row, no claim, no event).
+      const shortLock = {
+        query: (text: string, values?: unknown[]) => pool.query(text, values),
+        acquire: async () => { const c = await pool.connect(); return { query: (text: string, values?: unknown[]) => c.query(text.replace(/lock_timeout = '\d+ms'/, "lock_timeout = '300ms'"), values), release: (destroy?: boolean) => c.release(destroy) }; },
       };
-      const WALLET_LOCK = /^SELECT 1 FROM vynvori_ledger\.wallets WHERE user_id = \$1 FOR UPDATE$/;
-      const firstLedgerStatement = () => { const begin = log.findIndex(q => /^BEGIN$/i.test(q)); return log.slice(begin + 1).find(q => /^(SELECT|INSERT|UPDATE|DELETE)\b/i.test(q)); };
       const userId = await syntheticProfileWithWallet(client), op = operation();
-      log.length = 0;
-      const { claim } = await claimPromo(spyDb, { userId, operationId: op, idempotencyKey: key("lock-claim") });
-      assert.match(firstLedgerStatement() ?? "", WALLET_LOCK, "promo_claim");
-      log.length = 0;
-      await markPromoOutcome(spyDb, { userId, claimId: claim.claimId, idempotencyKey: key("lock-outcome"), outcome: "consumed", evidence: delivered(op, "persisted_delivered") });
-      assert.match(firstLedgerStatement() ?? "", WALLET_LOCK, "promo_outcome");
+      const holder = await pool.connect();
+      try {
+        await holder.query("BEGIN");
+        await holder.query("SELECT 1 FROM vynvori_ledger.wallets WHERE user_id = $1 FOR UPDATE", [userId]);
+        await assert.rejects(claimPromo(shortLock, { userId, operationId: op, idempotencyKey: key("lock-claim") }), code("TRANSIENT"));
+        assert.equal((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_commands WHERE user_id = $1", [userId])).rows[0].n, 0, "nothing recorded while the wallet lock was held");
+        await assert.rejects(getPromoClaim(pool, userId), code("NOT_FOUND"));
+      } finally { await holder.query("ROLLBACK").catch(() => undefined); holder.release(); }
+      const { claim } = await claimPromo(pool, { userId, operationId: op, idempotencyKey: key("lock-claim") });
+      const holder2 = await pool.connect();
+      try {
+        await holder2.query("BEGIN");
+        await holder2.query("SELECT 1 FROM vynvori_ledger.wallets WHERE user_id = $1 FOR UPDATE", [userId]);
+        await assert.rejects(markPromoOutcome(shortLock, { userId, claimId: claim.claimId, idempotencyKey: key("lock-outcome"), outcome: "consumed", evidence: delivered(op, "persisted_delivered") }), code("TRANSIENT"));
+        assert.equal((await getPromoClaim(pool, userId)).state, "claim_reserved", "the outcome was not applied while the lock was held");
+      } finally { await holder2.query("ROLLBACK").catch(() => undefined); holder2.release(); }
     });
 
-    await t.test("restricted runtime role: SELECT/INSERT on the promo tables plus column UPDATE(state, event_seq) is enough; it cannot rewrite history or touch other columns", async () => {
-      await client.query(`CREATE ROLE "${role}" NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB`); roleCreated = true;
+    await t.test("S13: raw writers cannot forge a promo trail: with every raw privilege a non-owner role is refused for the two command kinds, a claim row and an event; EXECUTE alone is enough to run a command", async () => {
+      const attacker = "m7_promo_atk_" + randomBytes(6).toString("hex"), customer = "m7_promo_cus_" + randomBytes(6).toString("hex"), system = "m7_promo_sys_" + randomBytes(6).toString("hex");
+      extraRoles.push(attacker, customer, system);
+      for (const r of [attacker, customer, system]) await client.query(`CREATE ROLE "${r}" NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB`);
       for (const sql of [
-        `GRANT USAGE ON SCHEMA vynvori_ledger, vynvori_identity TO "${role}"`,
-        `GRANT SELECT ON vynvori_identity.profiles TO "${role}"`,
-        `GRANT SELECT, INSERT ON vynvori_ledger.wallets, vynvori_ledger.ledger_commands TO "${role}"`,
-        `GRANT SELECT ON vynvori_ledger.ledger_entries TO "${role}"`, // runLedgerCommand reconstructs every command's entries after the callback (S2); a promo command has none
-        `GRANT UPDATE (user_id) ON vynvori_ledger.wallets TO "${role}"`, // lets SELECT ... FOR UPDATE take the command lock; the guard still rejects any balance change
-        `GRANT SELECT, INSERT ON vynvori_ledger.promo_claims, vynvori_ledger.promo_claim_events TO "${role}"`,
-        `GRANT UPDATE (state, event_seq) ON vynvori_ledger.promo_claims TO "${role}"`, // the invoker-rights apply trigger needs it; the guard allows only the next recorded event
+        `GRANT USAGE ON SCHEMA vynvori_ledger, vynvori_identity TO "${attacker}", "${customer}", "${system}"`,
+        // the attacker holds EVERY raw privilege the pre-S13 runtime role needed, plus the profile read
+        `GRANT SELECT ON vynvori_identity.profiles TO "${attacker}"`,
+        `GRANT SELECT, INSERT ON vynvori_ledger.wallets, vynvori_ledger.ledger_commands, vynvori_ledger.promo_claims, vynvori_ledger.promo_claim_events TO "${attacker}"`,
+        `GRANT UPDATE (user_id) ON vynvori_ledger.wallets TO "${attacker}"`,
+        `GRANT UPDATE (state, event_seq) ON vynvori_ledger.promo_claims TO "${attacker}"`,
+        // the customer and system callers hold EXECUTE on one command each, the wallet bootstrap, and the read-back
+        `GRANT SELECT, INSERT ON vynvori_ledger.wallets TO "${customer}"`,
+        `GRANT SELECT ON vynvori_ledger.promo_claims, vynvori_ledger.promo_claim_events TO "${customer}", "${system}"`,
+        `GRANT EXECUTE ON FUNCTION vynvori_ledger.ledger_command_promo_claim(uuid, text, text) TO "${customer}"`,
+        `GRANT EXECUTE ON FUNCTION vynvori_ledger.ledger_command_promo_outcome(uuid, text, uuid, text, text, text, text, boolean, boolean) TO "${system}"`,
       ]) await client.query(sql);
-      restrictedPool = await ledgerPoolAs("promo", role, { max: 2 });
-      const rt = restrictedPool;
-      const userId = await syntheticProfileWithWallet(client), op = operation();
-      const claimed = await claimPromo(rt, { userId, operationId: op, idempotencyKey: key("rt-claim") });
-      assert.equal(claimed.claim.state, "claim_reserved");
-      const done = await markPromoOutcome(rt, { userId, claimId: claimed.claim.claimId, idempotencyKey: key("rt-outcome"), outcome: "consumed", evidence: delivered(op, "persisted_delivered") });
-      assert.equal(done.claim.state, "consumed");
-      await assert.rejects(claimPromo(rt, { userId, operationId: operation(), idempotencyKey: key("rt-again") }), rejection("PROMO_ALREADY_USED"));
-      const open = (await claimFor("claim_reserved")).claimId;
-      await assert.rejects(rt.query("UPDATE vynvori_ledger.promo_claims SET state = 'consumed', event_seq = 2 WHERE claim_id = $1", [open]), sqlCode("23000"), "a direct state UPDATE passes privileges and is stopped by the guard");
-      await assert.rejects(rt.query("UPDATE vynvori_ledger.promo_claims SET operation_id = 'x' WHERE claim_id = $1", [open]), sqlCode("42501"), "no privilege on any other column");
-      await assert.rejects(rt.query("UPDATE vynvori_ledger.promo_claim_events SET evidence_ref = 'x'"), sqlCode("42501"));
-      await assert.rejects(rt.query("DELETE FROM vynvori_ledger.promo_claims"), sqlCode("42501"));
-      await assert.rejects(rt.query("DELETE FROM vynvori_ledger.promo_claim_events"), sqlCode("42501"));
-      await assert.rejects(rt.query("TRUNCATE vynvori_ledger.promo_claims"), sqlCode("42501"));
-      await assert.rejects(rt.query("INSERT INTO vynvori_ledger.ledger_entries(entry_id) VALUES(gen_random_uuid())"), sqlCode("42501"), "the promo role has no INSERT on ledger entries");
+      const victim = await claimFor("claim_reserved"), fresh = await syntheticProfileWithWallet(client), op = operation();
+      const strayOutcomeCommand = await rawCommand(victim.userId, "promo_outcome"); // an applied promo_outcome row that backs no event yet (written by the owner, as the fixture is)
+      const atk = await ledgerPoolAs("promo", attacker, { max: 1 });
+      try {
+        const rawCmd = (userId: string, kind: string) => atk.query("INSERT INTO vynvori_ledger.ledger_commands(command_id,scope,idempotency_key,request_sha256,user_id,command_kind,outcome) VALUES($1,$2,$3,$4,$5,$6,'applied')",
+          [randomUUID(), `${userId}:${kind}`, "atk-" + randomUUID(), "a".repeat(64), userId, kind]);
+        await assert.rejects(rawCmd(fresh, "promo_claim"), sqlCode("23000"), "a raw promo_claim command row, for ANY user");
+        await assert.rejects(rawCmd(victim.userId, "promo_outcome"), sqlCode("23000"), "a raw promo_outcome command row");
+        const freshIdentity = (await client.query("SELECT issuer, subject FROM vynvori_identity.profiles WHERE id = $1", [fresh])).rows[0];
+        await assert.rejects(atk.query("INSERT INTO vynvori_ledger.promo_claims(claim_id,user_id,issuer,subject,operation_id,state,event_seq) VALUES($1,$2,$3,$4,$5,'eligible',0)", [randomUUID(), fresh, freshIdentity.issuer, freshIdentity.subject, operation()]), sqlCode("23000"), "a raw claim row would burn the identity's one promo");
+        await assert.rejects(atk.query("INSERT INTO vynvori_ledger.promo_claim_events(event_id,claim_id,user_id,operation_id,seq,from_state,to_state,evidence_kind,evidence_ref,command_id) VALUES($1,$2,$3,$4,2,'claim_reserved','consumed','persisted_delivered','atk',$5)",
+          [randomUUID(), victim.claimId, victim.userId, victim.operationId, strayOutcomeCommand]), (e: unknown) => sqlCode("23000")(e) && /definer command function of its kind/.test((e as Error).message), "an event citing a real applied promo_outcome command of the victim is still refused: the INSERT is not the command function's");
+        assert.deepEqual(await claimRow(victim.claimId), { state: "claim_reserved", event_seq: 1 }, "nothing above changed the claim");
+        assert.equal((await client.query("SELECT count(*)::int n FROM vynvori_ledger.promo_claims WHERE user_id = $1", [fresh])).rows[0].n, 0);
+      } finally { await atk.end().catch(() => undefined); }
+      const cus = await ledgerPoolAs("promo", customer, { max: 1 });
+      try {
+        const claimed = await claimPromo(cus, { userId: fresh, operationId: op, idempotencyKey: key("cus-claim") });
+        assert.equal(claimed.claim.state, "claim_reserved", "EXECUTE on the one command (and the read-back) is enough to claim");
+        await assert.rejects(claimPromo(cus, { userId: fresh, operationId: operation(), idempotencyKey: key("cus-again") }), rejection("PROMO_ALREADY_USED"));
+        await assert.rejects(markPromoOutcome(cus, { userId: fresh, claimId: claimed.claim.claimId, idempotencyKey: key("cus-outcome"), outcome: "consumed", evidence: delivered(op, "persisted_delivered") }), (e: unknown) => e instanceof LedgerError && e.sqlstate === "42501", "the customer path cannot record an outcome");
+        await assert.rejects(cus.query("INSERT INTO vynvori_ledger.promo_claim_events(event_id) VALUES(gen_random_uuid())"), sqlCode("42501"), "no raw INSERT privilege");
+        await assert.rejects(cus.query("UPDATE vynvori_ledger.promo_claims SET state = 'consumed', event_seq = 2"), sqlCode("42501"));
+        const sys = await ledgerPoolAs("promo", system, { max: 1 });
+        try {
+          await assert.rejects(claimPromo(sys, { userId: fresh, operationId: operation(), idempotencyKey: key("sys-claim") }), (e: unknown) => e instanceof LedgerError && (e.sqlstate === "42501" || e.code === "DATABASE_ERROR"), "the system path cannot claim");
+          const done = await markPromoOutcome(sys, { userId: fresh, claimId: claimed.claim.claimId, idempotencyKey: key("sys-outcome"), outcome: "consumed", evidence: delivered(op, "persisted_delivered") });
+          assert.equal(done.claim.state, "consumed", "EXECUTE on the one outcome command (and the read-back) is enough");
+          await assert.rejects(sys.query("INSERT INTO vynvori_ledger.ledger_commands(command_id) VALUES(gen_random_uuid())"), sqlCode("42501"));
+        } finally { await sys.end().catch(() => undefined); }
+      } finally { await cus.end().catch(() => undefined); }
     });
   } finally {
-    await restrictedPool?.end().catch(() => undefined);
     await pool.end().catch(() => undefined);
-    if (roleCreated) { await client.query(`DROP OWNED BY "${role}"`).catch(() => undefined); await client.query(`DROP ROLE IF EXISTS "${role}"`).catch(() => undefined); }
+    for (const r of extraRoles) { await client.query(`DROP OWNED BY "${r}"`).catch(() => undefined); await client.query(`DROP ROLE IF EXISTS "${r}"`).catch(() => undefined); }
     await client.end().catch(() => undefined);
     await dropLedger("promo");
   }
