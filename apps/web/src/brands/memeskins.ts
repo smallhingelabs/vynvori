@@ -12,6 +12,7 @@ export const memeskins = defineBrand({
   name: "memeskins",
   tagline: "If you get it, you get it",
   look: "password-catalogue",
+  icons: "own",
   poweredBy: {
     name: "VYNVORI",
     wordmark: { src: "/assets/vynvori-wordmark-black.svg", width: 2287, height: 320, alt: "VYNVORI" },

@@ -359,6 +359,11 @@ html[data-brand="memeskins"] .ms-photos-note { margin-top:10px; }
 }
 @media(max-width:520px) { .ms-nl { grid-template-columns:1.4ch 8ch minmax(0,1fr) auto; } .ms-nl-note { grid-template-columns:1.4ch minmax(0,1fr); } .ms-nl-k { display:none; } }
 
+/* ---------- shared screens: only what the role variables cannot reach ---------- */
+html[data-brand="memeskins"] .dir-sheet .on-black { background:#191919; padding:8%; }
+html[data-brand="memeskins"] .nf-fig .ms-tee,html[data-brand="memeskins"] .bag-empty-fig .ms-tee { width:100%; }
+html[data-brand="memeskins"] .nf-copy .meta { color:var(--ms-graphite); }
+
 /* The phone tab bar belongs to the house look; this look keeps every link in the header row instead. */
 @media(max-width:720px) { html[data-brand="memeskins"] body { padding-bottom:0; } }
 

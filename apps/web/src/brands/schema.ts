@@ -193,6 +193,8 @@ export const brandSchema = z.strictObject({
   look: z.enum(LOOKS),
   /** The engine credit shown in the footer of a satellite brand ("powered by ..."). null for the engine's own brand. */
   poweredBy: z.strictObject({ name: text, wordmark: image }).nullable(),
+  /** "house": the icon files in src/app and public/icons. "own": the brand's set in public/icons/<id>/ (scripts/generate-brand-icons.ts). */
+  icons: z.enum(["house", "own"]),
   palette: z.strictObject({ ink: hex, mineral: hex, paper: hex, muted: hex, accent: hex }),
   seo: seoState,
   navigation: z.strictObject({ main: z.array(navItem).min(1).max(8), tabs: z.array(navItem).min(1).max(5), footer: z.array(navItem).min(1).max(8) }),

@@ -21,15 +21,19 @@ export function parsePolygons(d: string): Point[][] {
   return polygons;
 }
 
+/** A mark the icon generator can draw: a view box, three colours and layers of straight-edged polygons. */
+export type Mark = { readonly view: readonly [number, number]; readonly colours: Readonly<Record<"tile" | "mark" | "accent", Rgb>>; readonly layers: readonly { readonly polygons: readonly (readonly Point[])[]; readonly colour: "mark" | "accent" }[] };
+
 const [, , VIEW_W, VIEW_H] = SYMBOL_VIEWBOX.split(" ").map(Number) as [number, number, number, number];
-const LAYERS = [
+/** The house symbol. Every function below draws it unless it is handed another mark. */
+export const HOUSE_MARK: Mark = { view: [VIEW_W, VIEW_H], colours: ICON_COLOURS, layers: [
   { polygons: [...parsePolygons(SYMBOL_V), ...parsePolygons(SYMBOL_Y)], colour: "mark" },
   { polygons: parsePolygons(SYMBOL_DIAMOND), colour: "accent" },
-] as const;
+] };
 
-/** Where the symbol sits in a square tile: its width is `scale` of the tile, centred. */
-function placement(size: number, scale: number) {
-  const w = size * scale, h = (w * VIEW_H) / VIEW_W, k = w / VIEW_W;
+/** Where the mark sits in a square tile: its width is `scale` of the tile, centred. */
+function placement(size: number, scale: number, mark: Mark) {
+  const w = size * scale, h = (w * mark.view[1]) / mark.view[0], k = w / mark.view[0];
   return { k, dx: (size - w) / 2, dy: (size - h) / 2 };
 }
 
@@ -53,8 +57,8 @@ function coverage(size: number, polygons: readonly (readonly Point[])[], n: numb
 }
 
 /** RGBA pixels of the icon: ink tile, off-white V and Y, vermilion diamond. */
-export function renderIcon(size: number, scale: number): Uint8Array {
-  const { k, dx, dy } = placement(size, scale), n = size <= 64 ? 16 : 6;
+export function renderIcon(size: number, scale: number, mark: Mark = HOUSE_MARK): Uint8Array {
+  const { k, dx, dy } = placement(size, scale, mark), n = size <= 64 ? 16 : 6, ICON_COLOURS = mark.colours, LAYERS = mark.layers;
   const px = new Uint8Array(size * size * 4);
   for (let i = 0; i < size * size; i++) px.set([...ICON_COLOURS.tile, 255], i * 4);
   for (const layer of LAYERS) {
@@ -97,8 +101,8 @@ export function encodeIco(images: readonly { size: number; png: Buffer }[]): Buf
 }
 
 /** The same icon as SVG, for browsers that take an SVG favicon. */
-export function iconSvg(scale: number): string {
-  const size = 64, { k, dx, dy } = placement(size, scale), f = (v: number) => Number(v.toFixed(4));
+export function iconSvg(scale: number, mark: Mark = HOUSE_MARK): string {
+  const size = 64, { k, dx, dy } = placement(size, scale, mark), ICON_COLOURS = mark.colours, LAYERS = mark.layers, f = (v: number) => Number(v.toFixed(4));
   const paths = LAYERS.map(layer => `<path fill="${hex(ICON_COLOURS[layer.colour])}" d="${layer.polygons.map(poly => `M${poly.map(([x, y]) => `${f(x * k + dx)},${f(y * k + dy)}`).join("L")}Z`).join("")}"/>`).join("");
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}"><rect width="${size}" height="${size}" fill="${hex(ICON_COLOURS.tile)}"/>${paths}</svg>\n`;
 }

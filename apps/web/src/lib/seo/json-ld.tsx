@@ -1,6 +1,6 @@
 // schema.org JSON-LD. Only facts that are true today; anything unverified is a SLOT and is left out, never filled.
 // No ratings, reviews, prices, stock, addresses, contact points or social profiles exist yet, so none are emitted.
-import { activeBrand, type Brand } from "../../brands";
+import { activeBrand, type Brand, iconBase } from "../../brands";
 import { absoluteUrl, SEO_STATE, type SeoState, validOrigin } from "./site";
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
@@ -10,7 +10,7 @@ export type JsonLd = { "@context": "https://schema.org"; "@type": string; [key: 
 export type VerifiedOffer = { readonly amount: string; readonly currency: string; readonly availability: "InStock" | "OutOfStock" | "PreOrder" };
 
 export function organizationJsonLd(state: SeoState = SEO_STATE, brand: Brand = activeBrand()): JsonLd | null {
-  const url = absoluteUrl(state, "/"), logo = absoluteUrl(state, "/icons/icon-512.png");
+  const url = absoluteUrl(state, "/"), logo = absoluteUrl(state, `${iconBase(brand)}/icon-512.png`);
   if (!url || !logo) return null;
   // SLOT: legal name, address, contact point and sameAs profiles. Add only when they are real.
   return { "@context": "https://schema.org", "@type": "Organization", name: brand.name, url, logo };

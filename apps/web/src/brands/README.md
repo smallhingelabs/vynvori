@@ -42,9 +42,10 @@ Commerce stays with Medusa: when selling opens, prices, variants and stock come 
 ## Adding a brand
 Copy `vynvori.ts`, change the copy, register it in `BRANDS`. Keep `seo` closed (`origin: null`, `launchApproved: false`).
 `tests/brands.test.ts` and `tests/seo.test.ts` then cover it automatically. Pick a `look` (or add one, see above).
-Still the house brand's for every deploy, and to be made brand-selectable before another brand goes public: the icon files
-(`app/favicon.ico`, `icon.svg`, `apple-icon.png`, `public/icons`), the share card drawing (`lib/seo/share-card.tsx`) and the
-404 and error pages.
+A brand says whether it uses the house icon files (`icons: "house"`: `app/favicon.ico`, `icon.svg`, `apple-icon.png`,
+`public/icons`) or its own set (`icons: "own"`: `public/icons/<id>/`, written by `scripts/generate-brand-icons.ts` and served
+at the standard icon URLs by the rewrites in `next.config.mjs`). The share card (`lib/seo/share-card.tsx`), the 404 page, the
+empty bag and the studio's sample studies follow the brand's look or catalogue. The error page is shared and names no brand.
 
 ## Swapping in a CMS later
 Replace the body of `getContent` with a fetch at build or revalidation time and parse the result with `pageSchema`. No

@@ -1,6 +1,12 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+// A brand with its own icon set (public/icons/<brand>/, written by scripts/generate-brand-icons.ts) is served that set at
+// the standard icon URLs. The house brand has no such folder and keeps the icon files in src/app. BRAND is matched
+// against a strict pattern before it is used in a path, and src/brands refuses an unknown id at build time anyway.
+const brandId = /^[a-z][a-z0-9-]{0,31}$/.test(process.env.BRAND ?? "") ? process.env.BRAND : null;
+const ownIcons = brandId && existsSync(path.join(root, "apps/web/public/icons", brandId, "favicon.ico")) ? `/icons/${brandId}` : null;
 /** @type {import('next').NextConfig} */
 const config = {
   poweredByHeader: false,
@@ -9,6 +15,9 @@ const config = {
   outputFileTracingRoot: root,
   outputFileTracingExcludes: { "/*": ["../../design/**/*", "../../docs/**/*", "../../logo/**/*", "../../apps/medusa/**/*", "../../services/**/*", "../../packages/*/tests/**/*", "../../packages/db/auth-migrations/**/*", "../../packages/db/migrations/**/*", "../../packages/db/src/migrate*.ts", "../../packages/db/src/identity-migrations.ts", "../../packages/db/composition-migrations/**/*", "../../packages/db/src/composition-migrations.ts"] },
   turbopack: { root },
+  async rewrites() {
+    return { beforeFiles: ownIcons ? ["favicon.ico", "icon.svg", "apple-icon.png"].map(file => ({ source: `/${file}`, destination: `${ownIcons}/${file}` })) : [], afterFiles: [], fallback: [] };
+  },
   async headers() {
     return [{ source: "/:path*", headers: [
       { key: "X-Content-Type-Options", value: "nosniff" },
