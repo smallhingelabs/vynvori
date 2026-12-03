@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { ImageResponse } from "next/og";
 import { SYMBOL_DIAMOND, SYMBOL_V, SYMBOL_VIEWBOX, SYMBOL_Y } from "@/components/home/symbol";
+import { MS_MARK_M, MS_MARK_STRIP, points } from "@/components/memeskins/mark";
 import { activeBrand, type Brand } from "../../brands";
 import { SHARE_IMAGE_ALT } from "./metadata";
 
@@ -15,6 +16,7 @@ export { SHARE_IMAGE_ALT };
 const font = (file: string) => readFile(path.join(process.cwd(), "src/fonts/og", file));
 
 export async function renderShareCard(brand: Brand = activeBrand()): Promise<ImageResponse> {
+  if (brand.look === "password-catalogue") return renderPasswordCard(brand);
   const { ink: INK, mineral: MINERAL, paper: PAPER, muted: MUTED, accent: ACCENT } = brand.palette, card = brand.shareCard;
   const [display, mono] = await Promise.all([font("archivo-og-display.ttf"), font("martian-mono-og.ttf")]);
   const meta = { fontFamily: "Mono", fontSize: 17, letterSpacing: 1, textTransform: "uppercase" as const, color: MUTED };
@@ -41,5 +43,39 @@ export async function renderShareCard(brand: Brand = activeBrand()): Promise<Ima
       </div>
     </div>,
     { ...SHARE_SIZE, fonts: [{ name: "Display", data: display, weight: 800, style: "normal" }, { name: "Mono", data: mono, weight: 500, style: "normal" }] },
+  );
+}
+
+// The same card in the password-catalogue look: cool paper, a condensed headline, the name set as a label, and on the
+// right a carbon chest with an empty dashed print and the "password required" strip across it. Type and geometry only.
+async function renderPasswordCard(brand: Brand): Promise<ImageResponse> {
+  const { ink: INK, mineral: PAPER, paper: WHITE, muted: MUTED, accent: ACCENT } = brand.palette, card = brand.shareCard;
+  const [display, mono] = await Promise.all([font("sofia-sans-extra-condensed-og.ttf"), font("azeret-mono-og.ttf")]);
+  const meta = { fontFamily: "Mono", fontSize: 17, letterSpacing: 1, textTransform: "uppercase" as const, color: MUTED };
+  return new ImageResponse(
+    <div style={{ width: "100%", height: "100%", display: "flex", background: PAPER, color: INK }}>
+      <div style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", width: 700, padding: "60px 0 56px 68px" }}>
+        <div style={{ display: "flex", ...meta, fontSize: 15, borderBottom: `1px solid ${INK}`, paddingBottom: 16, marginRight: 48 }}>{card.eyebrow}</div>
+        <div style={{ display: "flex", flexDirection: "column", fontFamily: "Display", fontSize: 138, lineHeight: 0.92, textTransform: "uppercase" }}>
+          {card.headline.map(line => <span key={line}>{line}</span>)}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 20 }}>
+          <svg width="46" height="46" viewBox="0 0 100 100"><rect width="100" height="100" fill={INK} /><polygon points={points(MS_MARK_M)} fill={WHITE} /><polygon points={points(MS_MARK_STRIP)} fill={ACCENT} /></svg>
+          <span style={{ display: "flex", background: INK, color: WHITE, fontFamily: "Display", fontSize: 36, letterSpacing: 1.5, textTransform: "uppercase", padding: "7px 12px 3px" }}>{brand.name}</span>
+          <span style={{ ...meta, fontSize: 15, marginLeft: 6 }}>{card.checkedLabel}</span>
+        </div>
+      </div>
+      <div style={{ display: "flex", flex: 1, alignItems: "center", justifyContent: "center", background: "#191919", position: "relative" }}>
+        <svg width="300" height="300" viewBox="0 0 300 300"><rect x="2" y="2" width="296" height="296" fill="none" stroke={WHITE} strokeWidth="2" strokeDasharray="12 10" opacity="0.55" /></svg>
+        <div style={{ position: "absolute", left: 0, right: 0, top: 330, height: 150, display: "flex", background: INK, borderTop: "1px solid rgba(255,255,255,.3)", borderBottom: "1px solid rgba(255,255,255,.3)" }}>
+          <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", flex: 1, paddingLeft: 30, color: WHITE }}>
+            <span style={{ fontFamily: "Display", fontSize: 70, lineHeight: 0.9, textTransform: "uppercase" }}>Password required</span>
+          </div>
+          <div style={{ display: "flex", width: 64, background: ACCENT, border: `2px solid ${WHITE}` }} />
+        </div>
+        <div style={{ position: "absolute", left: 30, top: 28, display: "flex", ...meta, fontSize: 14, color: "#a6a6a0" }}>{card.slotLabel}</div>
+      </div>
+    </div>,
+    { ...SHARE_SIZE, fonts: [{ name: "Display", data: display, weight: 900, style: "normal" }, { name: "Mono", data: mono, weight: 500, style: "normal" }] },
   );
 }

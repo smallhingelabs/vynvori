@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Image from "next/image";
+import { activeBrand } from "@/brands";
 import { HOUSE_ART } from "@/components/home/tee";
 import { LinkButton } from "@/components/link-button";
 import { Button } from "@/components/ui/button";
@@ -10,6 +11,9 @@ const Crops = () => <><i className="crop c1" aria-hidden="true" /><i className="
 
 // ST entry. Generation, briefs, sign-in and packages are all closed; the three studies below are house art, never generated output.
 export default function Studio() {
+  // The sample studies are always house art, never generated output. A brand with a catalogue shows its own prints.
+  const prints = activeBrand().catalogue?.skins.filter(part => part.retiredIn === undefined).slice(-3).reverse() ?? null;
+  const lead = prints?.[0];
   return <section className="studio-surface st-page">
     <div className="st-head">
       <div className="st-head-copy">
@@ -19,8 +23,10 @@ export default function Studio() {
         <p id="studio-availability" className="notice">Studio entry preview. Brief drafting, sign-in, promotional eligibility and generation are unavailable. No AI credits are used.</p>
       </div>
       <figure className="st-hero dir-sheet"><Crops />
-        <Image src="/assets/studio-sentinel-study.svg" width={900} height={1200} alt="Illustrative Midnight Sentinel: an ivory geometric helmet, crown and wings against black, with the words After Dark" priority />
-        <figcaption className="meta">House study · illustrative artwork</figcaption>
+        {lead
+          ? <Image className="on-black" src={lead.art.src} width={lead.art.width} height={lead.art.height} alt={`House print: ${lead.art.alt}`} sizes="(max-width: 1020px) 300px, 400px" priority />
+          : <Image src="/assets/studio-sentinel-study.svg" width={900} height={1200} alt="Illustrative Midnight Sentinel: an ivory geometric helmet, crown and wings against black, with the words After Dark" priority />}
+        <figcaption className="meta">{lead ? "House print · placeholder art" : "House study · illustrative artwork"}</figcaption>
       </figure>
     </div>
     <div className="st-modes">
@@ -33,7 +39,9 @@ export default function Studio() {
         <p className="lede">You get three directions. Pick one and it goes on the shirt, then into the same editor and proof as your own art.</p>
         <p><span className="slot-tag">Sample studies, not generated</span></p>
       </div>
-      <ol className="st-dirs">{HOUSE_ART.map((art, index) => <li key={art.src} className="dir-sheet"><Crops /><Image src={art.src} width={600} height={800} alt={`House study: ${art.name}`} /><p className="meta">Direction {index + 1}</p></li>)}</ol>
+      <ol className="st-dirs">{prints
+        ? prints.map((part, index) => <li key={part.id} className="dir-sheet"><Crops /><Image className="on-black" src={part.art.src} width={part.art.width} height={part.art.height} alt={`House print: ${part.art.alt}`} sizes="(max-width: 720px) 30vw, 220px" /><p className="meta">Direction {index + 1}</p></li>)
+        : HOUSE_ART.map((art, index) => <li key={art.src} className="dir-sheet"><Crops /><Image src={art.src} width={600} height={800} alt={`House study: ${art.name}`} /><p className="meta">Direction {index + 1}</p></li>)}</ol>
     </section>
     <div className="st-byo"><p className="meta">Already have art?</p><LinkButton href="/customize" outline>Bring Your Own Art</LinkButton></div>
   </section>;

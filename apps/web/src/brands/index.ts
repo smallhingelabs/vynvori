@@ -26,6 +26,8 @@ export function resolveBrand(raw: string | undefined, registry: Readonly<Record<
 
 let active: Brand | undefined;
 /** The brand of this deploy. Resolved once per process from process.env.BRAND. */
+/** Where a brand's web-app icons are served from: the house set at /icons, a brand's own set in its folder. */
+export const iconBase = (brand: Brand): string => (brand.icons === "own" ? `/icons/${brand.id}` : "/icons");
 export function activeBrand(): Brand { return active ??= resolveBrand(process.env.BRAND); }
 
 /** Copy and ordered sections for one page of a brand. The only read path for marketing content. */

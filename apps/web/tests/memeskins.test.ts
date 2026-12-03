@@ -115,3 +115,45 @@ test("memeskins: a drag follows slower than the finger, and only a real pull fin
   assert.ok(Math.abs(dragProgress(300, 600) - 0.4) < 1e-9); assert.equal(dragProgress(5000, 600), 1.02);
   assert.ok(dragProgress(299, 600) < PEEL_COMMIT && dragProgress(300, 600) >= PEEL_COMMIT - 1e-9);
 });
+
+test("memeskins: its own icon set is generated from its mark and served in place of the house icons", async () => {
+  const { MS_MARK } = await import("../src/components/memeskins/mark");
+  const { HOUSE_MARK, ICON_SCALE, iconSvg, renderIcon } = await import("../src/lib/brand-raster");
+  const { iconBase } = await import("../src/brands");
+  assert.equal(memeskins.icons, "own"); assert.equal(BRANDS.vynvori?.icons, "house");
+  assert.equal(iconBase(memeskins), "/icons/memeskins"); assert.equal(iconBase(BRANDS.vynvori as Brand), "/icons");
+  const dir = "public/icons/memeskins";
+  assert.equal(readFileSync(path.join(web, dir, "icon.svg"), "utf8"), iconSvg(ICON_SCALE.favicon, MS_MARK));
+  assert.notEqual(iconSvg(ICON_SCALE.favicon, MS_MARK), iconSvg(ICON_SCALE.favicon, HOUSE_MARK));
+  for (const [file, size] of [["apple-icon.png", 180], ["icon-192.png", 192], ["icon-512.png", 512], ["icon-maskable-512.png", 512]] as const) {
+    const png = readFileSync(path.join(web, dir, file));
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [size, size], file);
+  }
+  const ico = readFileSync(path.join(web, dir, "favicon.ico"));
+  assert.equal(ico.readUInt16LE(4), 3); assert.deepEqual([ico[6], ico[22], ico[38]], [16, 32, 48]);
+  // Tile corner is carbon, the strip is selection blue, the M is white.
+  const px = renderIcon(100, 1, MS_MARK), at = (x: number, y: number) => [...px.subarray((y * 100 + x) * 4, (y * 100 + x) * 4 + 3)];
+  assert.deepEqual(at(2, 2), [0x0e, 0x0e, 0x0e]); assert.deepEqual(at(50, 80), [0x24, 0x40, 0xff]); assert.deepEqual(at(18, 30), [0xff, 0xff, 0xff]);
+  // Every brand with its own set has the folder the rewrites look for, and no other folder exists there.
+  for (const brand of Object.values(BRANDS)) assert.equal(existsSync(path.join(web, "public/icons", brand.id, "favicon.ico")), brand.icons === "own", brand.id);
+  const config = readFileSync(path.join(web, "next.config.mjs"), "utf8");
+  assert.match(config, /\/\^\[a-z\]\[a-z0-9-\]\{0,31\}\$\/\.test\(process\.env\.BRAND/);
+  assert.match(config, /beforeFiles: ownIcons \? \["favicon\.ico", "icon\.svg", "apple-icon\.png"\]/);
+});
+
+test("memeskins: the share card, 404, empty bag and studio samples do not borrow the house brand's art", () => {
+  const read = (file: string) => readFileSync(path.join(web, file), "utf8");
+  const card = read("src/lib/seo/share-card.tsx");
+  assert.match(card, /if \(brand\.look === "password-catalogue"\) return renderPasswordCard\(brand\)/);
+  const own = card.slice(card.indexOf("async function renderPasswordCard"));
+  assert.doesNotMatch(own, /SYMBOL_|archivo|martian/);
+  const provenance = read("ASSET-PROVENANCE.md");
+  for (const file of ["src/fonts/og/sofia-sans-extra-condensed-og.ttf", "src/fonts/og/azeret-mono-og.ttf"]) {
+    assert.ok(own.includes(path.basename(file)), file); assert.ok(provenance.includes(sha256(file)), `${file} is recorded in ASSET-PROVENANCE.md`);
+  }
+  assert.match(read("src/app/not-found.tsx"), /look === "password-catalogue"[\s\S]*THIS PAGE IS NOT HERE\.[\s\S]*PartsTee outline/);
+  const cart = read("src/app/cart/page.tsx");
+  assert.match(cart, /Checkout unavailable/); assert.match(cart, /Nothing equipped\. Yet\./);
+  const studio = read("src/app/studio/page.tsx");
+  assert.match(studio, /House print · placeholder art/); assert.match(studio, /Sample studies, not generated/);
+});
