@@ -1,4 +1,4 @@
-# M7 ledger roles and grants: proposal (S9)
+# M7 ledger roles and grants: proposal (S9, revised by S10)
 
 > **PROPOSAL, NOT APPLIED.** Nothing in this document has been run against staging, production or any Neon database. No migration
 > grants anything. A future apply needs, in this order: the founder's separate remote-database approval, a native backup (the M2
@@ -8,21 +8,30 @@
 > "Tested" below means exercised by the S9 suite. A local PostgreSQL 16 run is feedback only; the evidence is CI's `db-integration`
 > run on PostgreSQL 17.6, recorded in [M7-Evidence.md](M7-Evidence.md).
 
+**S10 revision (M7 S10, migration 0008, ADR-0021 S10 addendum).** The five reservation commands (authorize, dispatch, release, settle,
+hold) now run as `SECURITY DEFINER` command functions, and the database refuses to record those command kinds or a dispatch marker from
+any role that does not own the matching function. This proposal changes accordingly: the runtime role loses `INSERT` on authorizations,
+packages and reservations and `UPDATE (workflow_ref)`, and gets `EXECUTE` on `ledger_command_authorize` only; a new system role gets
+`EXECUTE` on dispatch, release, settle and hold only; a new command definer role owns the seven command and helper functions. Nothing
+here has been applied to any database.
+
 Plan step: [M7-Plan.md](M7-Plan.md) §7 S9. Design record: [ADR-0021](ADR-0021-M7-Core-Ledger-Foundation.md) (privilege model B, and the
 grants each addendum S2 to S8 says it needs). Evidence: [M7-Evidence.md](M7-Evidence.md). The SQL here is **executed verbatim** by
 `packages/db/tests/ledger-acceptance.test.ts` on a disposable PostgreSQL database, as a non-superuser executor; see §9.
 
 ## 1. What this sets up
 
-Seven `NOLOGIN` privilege roles. None can log in, none is a superuser, none has `CREATEDB`, `CREATEROLE`, `REPLICATION` or
+Nine `NOLOGIN` privilege roles. None can log in, none is a superuser, none has `CREATEDB`, `CREATEROLE`, `REPLICATION` or
 `BYPASSRLS`, and none is a member of any other role. People and services log in with their own login roles, which are only ever
-granted the runtime, checker or reconciliation role (§4 step 7). The four definer roles never get a member.
+granted the runtime, system, checker or reconciliation role (§4 step 7). The five definer roles never get a member.
 
 | Role (psql variable) | Suggested name | Purpose | Privileges, exactly |
 |---|---|---|---|
-| `ledger_runtime` | `vynvori_ledger_runtime` | The library's customer-path and system-path commands (`runLedgerCommand` and everything built on it) | `USAGE` on `vynvori_ledger`; `SELECT, INSERT` on `wallets`, `ledger_commands`, `ledger_entries`, `ledger_quote_lineages`, `ledger_quotes`, `ledger_quote_allocations`, `promo_claims`, `promo_claim_events`, `ledger_authorizations`, `ledger_packages`, `credit_reservations`, `ledger_package_events`; `INSERT` only on `refinement_slot_events`; `SELECT` on `refinement_slots`; column `UPDATE` on `wallets (user_id)`, `promo_claims (state, event_seq)`, `credit_reservations (workflow_ref)`, `ledger_packages (package_id)`, `refinement_slots (slot_id)`; `USAGE` on `vynvori_identity` and column `SELECT (id, issuer, subject)` on `vynvori_identity.profiles`. Nothing on `ledger_grant_sources` or `vendor_cost_evidence`. No `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, no `EXECUTE` granted on any ledger function (it keeps PostgreSQL's default `PUBLIC` `EXECUTE` on the three pure `*_edge_allowed(text, text)` helpers, which step 6 expects; every trigger function has `EXECUTE` revoked from `PUBLIC`), no `TEMP`. |
+| `ledger_runtime` | `vynvori_ledger_runtime` | The customer path: the commands built on `runLedgerCommand` (quotes, promo, S7 package and slot commands) and `authorizeQuote` | `USAGE` on `vynvori_ledger`; `SELECT, INSERT` on `wallets`, `ledger_commands`, `ledger_quote_lineages`, `ledger_quotes`, `ledger_quote_allocations`, `promo_claims`, `promo_claim_events`, `ledger_package_events`; `SELECT` only on `ledger_entries`, `ledger_authorizations`, `ledger_packages`, `credit_reservations`; `INSERT` only on `refinement_slot_events`; `SELECT` on `refinement_slots`; column `UPDATE` on `wallets (user_id)`, `promo_claims (state, event_seq)`, `credit_reservations (reservation_id)`, `ledger_packages (package_id)`, `refinement_slots (slot_id)`; `EXECUTE` on `ledger_command_authorize` only; `USAGE` on `vynvori_identity` and column `SELECT (id, issuer, subject)` on `vynvori_identity.profiles`. Nothing on `ledger_grant_sources` or `vendor_cost_evidence`. No `INSERT` on authorizations, packages or reservations and no `UPDATE (workflow_ref)` (S10). No `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, no other `EXECUTE` on any ledger function (it keeps PostgreSQL's default `PUBLIC` `EXECUTE` on the three pure `*_edge_allowed(text, text)` helpers, which step 6 expects; every trigger function and command function has `EXECUTE` revoked from `PUBLIC`), no `TEMP`. |
+| `ledger_system` | `vynvori_ledger_system` | The system path (S10): dispatch, release, settle and hold, called by the workflow and reconciliation side, never by the customer path | `USAGE` on `vynvori_ledger`; `SELECT` on `credit_reservations`; `EXECUTE` on `ledger_command_dispatch`, `ledger_command_release`, `ledger_command_settle`, `ledger_command_hold` and on nothing else. No `INSERT`, `UPDATE` or `DELETE`, nothing on `wallets`, `ledger_entries` or `ledger_commands`. |
 | `ledger_wallet_definer` | `vynvori_ledger_wallet_definer` | Owns `ledger_entries_apply_to_wallet()` (S2) | `USAGE` on `vynvori_ledger`; `SELECT, UPDATE` on `wallets` |
 | `ledger_reservation_definer` | `vynvori_ledger_reservation_definer` | Owns `ledger_entries_apply_to_reservation()` (S5, also S6's settle and hold) | `USAGE`; `SELECT` and `UPDATE (state)` on `credit_reservations` |
+| `ledger_command_definer` | `vynvori_ledger_command_definer` | Owns the five definer command functions and the two invoker helpers of 0008 (S10): `ledger_command_authorize`, `_dispatch`, `_release`, `_settle`, `_hold`, `ledger_command_begin`, `ledger_command_record` | `USAGE`; `SELECT, INSERT` on `ledger_commands`, `ledger_authorizations`, `ledger_packages`, `credit_reservations`; `INSERT` only on `ledger_entries`; `SELECT` on `wallets`, `ledger_quotes`, `ledger_quote_allocations`; column `UPDATE` on `wallets (user_id)` (the wallet lock) and `credit_reservations (workflow_ref)` (the dispatch marker and the reservation lock) |
 | `ledger_package_definer` | `vynvori_ledger_package_definer` | Owns `ledger_package_events_apply()` (S7) | `USAGE`; `SELECT` and `UPDATE (state)` on `ledger_packages`; `INSERT` on `refinement_slots` |
 | `ledger_slot_definer` | `vynvori_ledger_slot_definer` | Owns `refinement_slot_events_apply()` (S7) | `USAGE`; `SELECT` and `UPDATE (state, source_version_id, operation_id, delivered_version_id, closure_cause, closure_notice_version)` on `refinement_slots` |
 | `ledger_checker` | `vynvori_ledger_checker` | Runs `checkWalletInvariants` and `findOrphanedReservations` (S8) | `USAGE`; `SELECT` on `wallets`, `ledger_commands`, `ledger_entries`, `credit_reservations`, `ledger_quotes`, `ledger_quote_allocations`, `ledger_authorizations`, `ledger_packages`, `ledger_grant_sources`, `promo_claims`, `promo_claim_events`. Nothing on `vendor_cost_evidence`. No write of any kind. |
@@ -102,16 +111,16 @@ SELECT check_name, detail FROM (
   UNION ALL SELECT 'schema vynvori_ledger is missing', '' WHERE to_regnamespace('vynvori_ledger') IS NULL
   UNION ALL SELECT 'executor does not own schema', n.nspname || ' owned by ' || pg_get_userbyid(n.nspowner)
     FROM pg_namespace n WHERE n.nspname IN ('vynvori_ledger', 'vynvori_ledger_migrations') AND pg_get_userbyid(n.nspowner) <> current_user
-  UNION ALL SELECT 'journal is not exactly migrations 0001 to 0007 (file and sha256)', coalesce(string_agg(a.file, ',' ORDER BY a.file), 'empty')
+  UNION ALL SELECT 'journal is not exactly migrations 0001 to 0008 (file and sha256)', coalesce(string_agg(a.file, ',' ORDER BY a.file), 'empty')
     FROM vynvori_ledger_migrations.applied a
-    HAVING coalesce(string_agg(a.file || ':' || a.sha256, ',' ORDER BY a.file), '') <> '0001_ledger_schema.sql:a8273f3fac59de2d0c2f1a661a852d22b9a360c9d9c83e672bd7f0d25d74ef4e,0002_wallet_ledger.sql:28a6d0e3727bf8c8cd20d98586d2f2564cb57df31412cd655c150e720ea2ea82,0003_quotes.sql:f32217a8a099728e5956a2166cf6ecc163cb2ea12af4511879fd0e282ba46159,0004_promo_claims.sql:0ceee68eb748af0ed0ddb86558bb652900c15f64fe6a8185a6de358e31dba397,0005_reservations.sql:07948d4f934cdee709da3b7cded3d36919185075991594f6f3e112f2eb8e1ddf,0006_vendor_cost_evidence.sql:2eb40569cc4a5cf3d226dca3a8bf63c393999b4ffd087e9411900cba59c8267a,0007_refinement_slots.sql:f0ca7b72f280b507e68accab25eaa3b712fe0bfca389ace965b01d1d9df06cfb'
+    HAVING coalesce(string_agg(a.file || ':' || a.sha256, ',' ORDER BY a.file), '') <> '0001_ledger_schema.sql:a8273f3fac59de2d0c2f1a661a852d22b9a360c9d9c83e672bd7f0d25d74ef4e,0002_wallet_ledger.sql:28a6d0e3727bf8c8cd20d98586d2f2564cb57df31412cd655c150e720ea2ea82,0003_quotes.sql:f32217a8a099728e5956a2166cf6ecc163cb2ea12af4511879fd0e282ba46159,0004_promo_claims.sql:0ceee68eb748af0ed0ddb86558bb652900c15f64fe6a8185a6de358e31dba397,0005_reservations.sql:07948d4f934cdee709da3b7cded3d36919185075991594f6f3e112f2eb8e1ddf,0006_vendor_cost_evidence.sql:2eb40569cc4a5cf3d226dca3a8bf63c393999b4ffd087e9411900cba59c8267a,0007_refinement_slots.sql:f0ca7b72f280b507e68accab25eaa3b712fe0bfca389ace965b01d1d9df06cfb,0008_definer_commands.sql:c92f5f439267aafad451daf4221233289c41d0b9292eb2f17b9b0c72ee21d4c5'
   UNION ALL SELECT 'executor does not own relation', c.relname || ' owned by ' || pg_get_userbyid(c.relowner)
     FROM pg_class c WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND pg_get_userbyid(c.relowner) <> current_user
   UNION ALL SELECT 'executor does not own function', p.proname || ' owned by ' || pg_get_userbyid(p.proowner)
     FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace AND pg_get_userbyid(p.proowner) <> current_user
-  UNION ALL SELECT 'SECURITY DEFINER set is not the reviewed four', coalesce(string_agg(p.proname, ',' ORDER BY p.proname), 'none')
+  UNION ALL SELECT 'SECURITY DEFINER set is not the reviewed nine', coalesce(string_agg(p.proname, ',' ORDER BY p.proname), 'none')
     FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace AND p.prosecdef
-    HAVING coalesce(string_agg(p.proname, ',' ORDER BY p.proname), '') <> 'ledger_entries_apply_to_reservation,ledger_entries_apply_to_wallet,ledger_package_events_apply,refinement_slot_events_apply'
+    HAVING coalesce(string_agg(p.proname, ',' ORDER BY p.proname), '') <> 'ledger_command_authorize,ledger_command_dispatch,ledger_command_hold,ledger_command_release,ledger_command_settle,ledger_entries_apply_to_reservation,ledger_entries_apply_to_wallet,ledger_package_events_apply,refinement_slot_events_apply'
   UNION ALL SELECT 'HARD GATE: a grant source is registered', count(*)::text FROM vynvori_ledger.ledger_grant_sources HAVING count(*) > 0
   UNION ALL SELECT 'a privilege on a ledger relation already exists', pg_get_userbyid(a.grantee) || ' ' || a.privilege_type || ' on ' || c.relname
     FROM pg_class c, aclexplode(c.relacl) a WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND a.grantee <> c.relowner
@@ -125,7 +134,7 @@ SELECT check_name, detail FROM (
   UNION ALL SELECT 'default privileges exist for the ledger schema', pg_get_userbyid(d.defaclrole)
     FROM pg_default_acl d WHERE d.defaclnamespace = 'vynvori_ledger'::regnamespace
   UNION ALL SELECT 'a role to be created already exists', r.rolname FROM pg_roles r
-    WHERE r.rolname IN (:'ledger_runtime', :'ledger_wallet_definer', :'ledger_reservation_definer', :'ledger_package_definer', :'ledger_slot_definer', :'ledger_checker', :'ledger_reconciliation')
+    WHERE r.rolname IN (:'ledger_runtime', :'ledger_system', :'ledger_wallet_definer', :'ledger_reservation_definer', :'ledger_package_definer', :'ledger_slot_definer', :'ledger_command_definer', :'ledger_checker', :'ledger_reconciliation')
   UNION ALL SELECT 'executor cannot create roles', current_user FROM pg_roles r WHERE r.rolname = current_user AND NOT (r.rolcreaterole OR r.rolsuper)
   UNION ALL SELECT 'executor cannot revoke TEMPORARY from PUBLIC', current_database()
     WHERE NOT has_database_privilege(current_user, current_database(), 'TEMPORARY WITH GRANT OPTION')
@@ -147,6 +156,8 @@ CREATE ROLE :"ledger_wallet_definer" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
 CREATE ROLE :"ledger_reservation_definer" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE ROLE :"ledger_package_definer" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE ROLE :"ledger_slot_definer" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE :"ledger_command_definer" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE :"ledger_system" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE ROLE :"ledger_checker" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE ROLE :"ledger_reconciliation" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 REVOKE TEMPORARY ON DATABASE :"ledger_database" FROM PUBLIC;
@@ -163,17 +174,18 @@ first step of every executed `TEMP`-table trigger exploit. If another component 
 ```sql
 BEGIN;
 GRANT USAGE ON SCHEMA vynvori_ledger TO :"ledger_runtime";
-GRANT SELECT, INSERT ON vynvori_ledger.wallets, vynvori_ledger.ledger_commands, vynvori_ledger.ledger_entries TO :"ledger_runtime";
+GRANT SELECT, INSERT ON vynvori_ledger.wallets, vynvori_ledger.ledger_commands TO :"ledger_runtime";
+GRANT SELECT ON vynvori_ledger.ledger_entries TO :"ledger_runtime";
 GRANT UPDATE (user_id) ON vynvori_ledger.wallets TO :"ledger_runtime";
 GRANT SELECT, INSERT ON vynvori_ledger.ledger_quote_lineages, vynvori_ledger.ledger_quotes, vynvori_ledger.ledger_quote_allocations TO :"ledger_runtime";
 GRANT SELECT, INSERT ON vynvori_ledger.promo_claims, vynvori_ledger.promo_claim_events TO :"ledger_runtime";
 GRANT UPDATE (state, event_seq) ON vynvori_ledger.promo_claims TO :"ledger_runtime";
-GRANT SELECT, INSERT ON vynvori_ledger.ledger_authorizations, vynvori_ledger.ledger_packages, vynvori_ledger.credit_reservations TO :"ledger_runtime";
-GRANT UPDATE (workflow_ref) ON vynvori_ledger.credit_reservations TO :"ledger_runtime";
+GRANT SELECT ON vynvori_ledger.ledger_authorizations, vynvori_ledger.ledger_packages, vynvori_ledger.credit_reservations TO :"ledger_runtime";
 GRANT SELECT, INSERT ON vynvori_ledger.ledger_package_events TO :"ledger_runtime";
 GRANT INSERT ON vynvori_ledger.refinement_slot_events TO :"ledger_runtime";
 GRANT SELECT ON vynvori_ledger.refinement_slots TO :"ledger_runtime";
 GRANT UPDATE (package_id) ON vynvori_ledger.ledger_packages TO :"ledger_runtime";
+GRANT UPDATE (reservation_id) ON vynvori_ledger.credit_reservations TO :"ledger_runtime";
 GRANT UPDATE (slot_id) ON vynvori_ledger.refinement_slots TO :"ledger_runtime";
 GRANT USAGE ON SCHEMA vynvori_identity TO :"ledger_runtime";
 GRANT SELECT (id, issuer, subject) ON vynvori_identity.profiles TO :"ledger_runtime";
@@ -181,8 +193,11 @@ COMMIT;
 ```
 
 Why each column `UPDATE` exists: `SELECT ... FOR UPDATE` needs an `UPDATE` privilege on at least one column. `wallets (user_id)`,
-`ledger_packages (package_id)` and `refinement_slots (slot_id)` are lock-only identity columns that the update guards never let change
-(an attempt is `23000`). `credit_reservations (workflow_ref)` is the dispatch marker, written once `NULL → value` and then guarded.
+`ledger_packages (package_id)`, `credit_reservations (reservation_id)` and `refinement_slots (slot_id)` are lock-only identity columns that
+the update guards never let change (an attempt is `23000`; the S7 package and slot commands lock the final reservation FOR UPDATE under
+the caller's rights, which `UPDATE (workflow_ref)` used to cover). The runtime role has no `INSERT` on authorizations, packages or reservations and no `UPDATE (workflow_ref)`
+since S10: those rows and the dispatch marker are written by the command functions (step 4), and the database refuses them from anyone
+else even if a role is mis-granted (`ledger_commands_definer_kinds_guard`, `credit_reservations_workflow_ref_guard`).
 `promo_claims (state, event_seq)` is moved by the promo apply trigger, which is invoker-rights; its guard allows only the next recorded
 event. `vynvori_identity.profiles (id, issuer, subject)` is read by `claimPromo` and by the promo-claim insert trigger, which bind a
 claim to the verified issuer and subject.
@@ -192,7 +207,7 @@ claim to the verified issuer and subject.
 <!-- s9-sql:privileges -->
 ```sql
 BEGIN;
-GRANT USAGE ON SCHEMA vynvori_ledger TO :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_checker", :"ledger_reconciliation";
+GRANT USAGE ON SCHEMA vynvori_ledger TO :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_command_definer", :"ledger_system", :"ledger_checker", :"ledger_reconciliation";
 GRANT SELECT, UPDATE ON vynvori_ledger.wallets TO :"ledger_wallet_definer";
 GRANT SELECT ON vynvori_ledger.credit_reservations TO :"ledger_reservation_definer";
 GRANT UPDATE (state) ON vynvori_ledger.credit_reservations TO :"ledger_reservation_definer";
@@ -201,28 +216,53 @@ GRANT UPDATE (state) ON vynvori_ledger.ledger_packages TO :"ledger_package_defin
 GRANT INSERT ON vynvori_ledger.refinement_slots TO :"ledger_package_definer";
 GRANT SELECT ON vynvori_ledger.refinement_slots TO :"ledger_slot_definer";
 GRANT UPDATE (state, source_version_id, operation_id, delivered_version_id, closure_cause, closure_notice_version) ON vynvori_ledger.refinement_slots TO :"ledger_slot_definer";
+GRANT SELECT ON vynvori_ledger.wallets, vynvori_ledger.ledger_quotes, vynvori_ledger.ledger_quote_allocations TO :"ledger_command_definer";
+GRANT UPDATE (user_id) ON vynvori_ledger.wallets TO :"ledger_command_definer";
+GRANT SELECT, INSERT ON vynvori_ledger.ledger_commands, vynvori_ledger.ledger_authorizations, vynvori_ledger.ledger_packages, vynvori_ledger.credit_reservations TO :"ledger_command_definer";
+GRANT INSERT ON vynvori_ledger.ledger_entries TO :"ledger_command_definer";
+GRANT UPDATE (workflow_ref) ON vynvori_ledger.credit_reservations TO :"ledger_command_definer";
+GRANT SELECT ON vynvori_ledger.credit_reservations TO :"ledger_system";
+GRANT EXECUTE ON FUNCTION vynvori_ledger.ledger_command_authorize(uuid, text, text, boolean, text, uuid, timestamptz, text) TO :"ledger_runtime";
+GRANT EXECUTE ON FUNCTION vynvori_ledger.ledger_command_dispatch(uuid, text, uuid, text) TO :"ledger_system";
+GRANT EXECUTE ON FUNCTION vynvori_ledger.ledger_command_release(uuid, text, uuid, text, text, text) TO :"ledger_system";
+GRANT EXECUTE ON FUNCTION vynvori_ledger.ledger_command_settle(uuid, text, uuid, text, text, text, boolean, boolean) TO :"ledger_system";
+GRANT EXECUTE ON FUNCTION vynvori_ledger.ledger_command_hold(uuid, text, uuid, text, text, text, text) TO :"ledger_system";
 GRANT SELECT ON vynvori_ledger.wallets, vynvori_ledger.ledger_commands, vynvori_ledger.ledger_entries, vynvori_ledger.credit_reservations, vynvori_ledger.ledger_quotes, vynvori_ledger.ledger_quote_allocations, vynvori_ledger.ledger_authorizations, vynvori_ledger.ledger_packages, vynvori_ledger.ledger_grant_sources, vynvori_ledger.promo_claims, vynvori_ledger.promo_claim_events TO :"ledger_checker";
 GRANT SELECT, INSERT ON vynvori_ledger.vendor_cost_evidence TO :"ledger_reconciliation";
 COMMIT;
 ```
 
+The command definer's lists are derived by test like every other: `SELECT, INSERT` on the five tables the commands write, `SELECT` on the
+quote tables it re-derives units from and on `wallets`, `UPDATE (user_id)` on `wallets` and `UPDATE (workflow_ref)` on `credit_reservations`
+only because `SELECT ... FOR UPDATE` needs a column `UPDATE` privilege (the wallet lock, the reservation lock) and the dispatch marker is
+written by `ledger_command_dispatch`. The command definer holds no `UPDATE (state)`: reservation state still moves only through the
+reservation definer's trigger. The `EXECUTE` grants are the point of S10: one caller role per command, and the system role has
+`SELECT` on `credit_reservations` only so that its library read-back works.
+
 The wallet definer keeps table-level `UPDATE` on `wallets`, exactly as the S2 addendum wrote it. Column-level `UPDATE` on the five
 bucket columns would also suffice; the guard rejects every writer that is not the function owner, so the difference is not a hole, and
 this proposal does not change a reviewed list without a review.
 
-### Step 5: re-own the four definer functions (one transaction)
+### Step 5: re-own the definer, command and helper functions (one transaction)
 
 <!-- s9-sql:reown -->
 ```sql
 BEGIN;
-GRANT :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer" TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
-GRANT CREATE ON SCHEMA vynvori_ledger TO :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer";
+GRANT :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_command_definer" TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
+GRANT CREATE ON SCHEMA vynvori_ledger TO :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_command_definer";
 ALTER FUNCTION vynvori_ledger.ledger_entries_apply_to_wallet() OWNER TO :"ledger_wallet_definer";
 ALTER FUNCTION vynvori_ledger.ledger_entries_apply_to_reservation() OWNER TO :"ledger_reservation_definer";
 ALTER FUNCTION vynvori_ledger.ledger_package_events_apply() OWNER TO :"ledger_package_definer";
 ALTER FUNCTION vynvori_ledger.refinement_slot_events_apply() OWNER TO :"ledger_slot_definer";
-REVOKE CREATE ON SCHEMA vynvori_ledger FROM :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer";
-REVOKE :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer" FROM CURRENT_USER;
+ALTER FUNCTION vynvori_ledger.ledger_command_begin(uuid, text, text, text) OWNER TO :"ledger_command_definer";
+ALTER FUNCTION vynvori_ledger.ledger_command_record(uuid, uuid, text, text, text, text, text) OWNER TO :"ledger_command_definer";
+ALTER FUNCTION vynvori_ledger.ledger_command_authorize(uuid, text, text, boolean, text, uuid, timestamptz, text) OWNER TO :"ledger_command_definer";
+ALTER FUNCTION vynvori_ledger.ledger_command_dispatch(uuid, text, uuid, text) OWNER TO :"ledger_command_definer";
+ALTER FUNCTION vynvori_ledger.ledger_command_release(uuid, text, uuid, text, text, text) OWNER TO :"ledger_command_definer";
+ALTER FUNCTION vynvori_ledger.ledger_command_settle(uuid, text, uuid, text, text, text, boolean, boolean) OWNER TO :"ledger_command_definer";
+ALTER FUNCTION vynvori_ledger.ledger_command_hold(uuid, text, uuid, text, text, text, text) OWNER TO :"ledger_command_definer";
+REVOKE CREATE ON SCHEMA vynvori_ledger FROM :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_command_definer";
+REVOKE :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_command_definer" FROM CURRENT_USER;
 COMMIT;
 ```
 
@@ -234,31 +274,38 @@ This is the ADR-0021 S2 owner-change procedure, made precise and executable by a
 - The `REVOKE ... FROM CURRENT_USER` removes only the grant the executor just made. The `ADMIN OPTION` row that `CREATE ROLE` gave the
   executor stays (it has `INHERIT FALSE` and `SET FALSE`, so it is not usable membership; §8 limit 2).
 - The guards compare `current_user` to the **owner of their own apply function**, by name. After this step each guard's only legitimate
-  writer is its definer role, which has no members.
+  writer is its definer role, which has no members. The S10 guards work the same way: `ledger_commands_definer_kinds_guard` admits a
+  command row of one of the five kinds only when `current_user` owns the matching command function, and
+  `credit_reservations_workflow_ref_guard` admits a dispatch marker only when `current_user` owns `ledger_command_dispatch`. After this
+  step that is the command definer role, which has no members; before it, it is the migration owner (the old model).
+- The two helpers `ledger_command_begin` and `ledger_command_record` are invoker-rights and are called only from inside the command
+  functions, so they run as the command definer and need no `EXECUTE` grant to anyone; they are re-owned with the commands so that a
+  single role owns all seven.
 
 ### Step 6: end state (must return zero rows)
 
 <!-- s9-sql:end_state -->
 ```sql
-WITH ledger_roles(r) AS (VALUES (:'ledger_runtime'), (:'ledger_wallet_definer'), (:'ledger_reservation_definer'), (:'ledger_package_definer'), (:'ledger_slot_definer'), (:'ledger_checker'), (:'ledger_reconciliation')),
-definer_roles(r, fn) AS (VALUES (:'ledger_wallet_definer', 'ledger_entries_apply_to_wallet'), (:'ledger_reservation_definer', 'ledger_entries_apply_to_reservation'), (:'ledger_package_definer', 'ledger_package_events_apply'), (:'ledger_slot_definer', 'refinement_slot_events_apply')),
+WITH ledger_roles(r) AS (VALUES (:'ledger_runtime'), (:'ledger_system'), (:'ledger_wallet_definer'), (:'ledger_reservation_definer'), (:'ledger_package_definer'), (:'ledger_slot_definer'), (:'ledger_command_definer'), (:'ledger_checker'), (:'ledger_reconciliation')),
+definer_roles(r, fn) AS (VALUES (:'ledger_wallet_definer', 'ledger_entries_apply_to_wallet'), (:'ledger_reservation_definer', 'ledger_entries_apply_to_reservation'), (:'ledger_package_definer', 'ledger_package_events_apply'), (:'ledger_slot_definer', 'refinement_slot_events_apply'),
+  (:'ledger_command_definer', 'ledger_command_authorize'), (:'ledger_command_definer', 'ledger_command_dispatch'), (:'ledger_command_definer', 'ledger_command_release'), (:'ledger_command_definer', 'ledger_command_settle'), (:'ledger_command_definer', 'ledger_command_hold')),
+helper_fns(r, fn) AS (VALUES (:'ledger_command_definer', 'ledger_command_begin'), (:'ledger_command_definer', 'ledger_command_record')),
 expected(grantee, object, col, privilege) AS (VALUES
   (:'ledger_runtime', 'schema vynvori_ledger', '', 'USAGE'),
   (:'ledger_runtime', 'table vynvori_ledger.wallets', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.wallets', '', 'INSERT'),
   (:'ledger_runtime', 'table vynvori_ledger.wallets', 'user_id', 'UPDATE'),
   (:'ledger_runtime', 'table vynvori_ledger.ledger_commands', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.ledger_commands', '', 'INSERT'),
-  (:'ledger_runtime', 'table vynvori_ledger.ledger_entries', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.ledger_entries', '', 'INSERT'),
+  (:'ledger_runtime', 'table vynvori_ledger.ledger_entries', '', 'SELECT'),
   (:'ledger_runtime', 'table vynvori_ledger.ledger_quote_lineages', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.ledger_quote_lineages', '', 'INSERT'),
   (:'ledger_runtime', 'table vynvori_ledger.ledger_quotes', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.ledger_quotes', '', 'INSERT'),
   (:'ledger_runtime', 'table vynvori_ledger.ledger_quote_allocations', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.ledger_quote_allocations', '', 'INSERT'),
   (:'ledger_runtime', 'table vynvori_ledger.promo_claims', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.promo_claims', '', 'INSERT'),
   (:'ledger_runtime', 'table vynvori_ledger.promo_claims', 'state', 'UPDATE'), (:'ledger_runtime', 'table vynvori_ledger.promo_claims', 'event_seq', 'UPDATE'),
   (:'ledger_runtime', 'table vynvori_ledger.promo_claim_events', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.promo_claim_events', '', 'INSERT'),
-  (:'ledger_runtime', 'table vynvori_ledger.ledger_authorizations', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.ledger_authorizations', '', 'INSERT'),
-  (:'ledger_runtime', 'table vynvori_ledger.ledger_packages', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.ledger_packages', '', 'INSERT'),
-  (:'ledger_runtime', 'table vynvori_ledger.ledger_packages', 'package_id', 'UPDATE'),
-  (:'ledger_runtime', 'table vynvori_ledger.credit_reservations', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.credit_reservations', '', 'INSERT'),
-  (:'ledger_runtime', 'table vynvori_ledger.credit_reservations', 'workflow_ref', 'UPDATE'),
+  (:'ledger_runtime', 'table vynvori_ledger.ledger_authorizations', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.ledger_packages', '', 'SELECT'),
+  (:'ledger_runtime', 'table vynvori_ledger.ledger_packages', 'package_id', 'UPDATE'), (:'ledger_runtime', 'table vynvori_ledger.credit_reservations', '', 'SELECT'),
+  (:'ledger_runtime', 'table vynvori_ledger.credit_reservations', 'reservation_id', 'UPDATE'),
+  (:'ledger_runtime', 'function vynvori_ledger.ledger_command_authorize', '', 'EXECUTE'),
   (:'ledger_runtime', 'table vynvori_ledger.ledger_package_events', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.ledger_package_events', '', 'INSERT'),
   (:'ledger_runtime', 'table vynvori_ledger.refinement_slot_events', '', 'INSERT'),
   (:'ledger_runtime', 'table vynvori_ledger.refinement_slots', '', 'SELECT'), (:'ledger_runtime', 'table vynvori_ledger.refinement_slots', 'slot_id', 'UPDATE'),
@@ -276,6 +323,18 @@ expected(grantee, object, col, privilege) AS (VALUES
   (:'ledger_slot_definer', 'table vynvori_ledger.refinement_slots', 'state', 'UPDATE'), (:'ledger_slot_definer', 'table vynvori_ledger.refinement_slots', 'source_version_id', 'UPDATE'),
   (:'ledger_slot_definer', 'table vynvori_ledger.refinement_slots', 'operation_id', 'UPDATE'), (:'ledger_slot_definer', 'table vynvori_ledger.refinement_slots', 'delivered_version_id', 'UPDATE'),
   (:'ledger_slot_definer', 'table vynvori_ledger.refinement_slots', 'closure_cause', 'UPDATE'), (:'ledger_slot_definer', 'table vynvori_ledger.refinement_slots', 'closure_notice_version', 'UPDATE'),
+  (:'ledger_command_definer', 'schema vynvori_ledger', '', 'USAGE'),
+  (:'ledger_command_definer', 'table vynvori_ledger.wallets', '', 'SELECT'), (:'ledger_command_definer', 'table vynvori_ledger.wallets', 'user_id', 'UPDATE'),
+  (:'ledger_command_definer', 'table vynvori_ledger.ledger_quotes', '', 'SELECT'), (:'ledger_command_definer', 'table vynvori_ledger.ledger_quote_allocations', '', 'SELECT'),
+  (:'ledger_command_definer', 'table vynvori_ledger.ledger_commands', '', 'SELECT'), (:'ledger_command_definer', 'table vynvori_ledger.ledger_commands', '', 'INSERT'),
+  (:'ledger_command_definer', 'table vynvori_ledger.ledger_entries', '', 'INSERT'),
+  (:'ledger_command_definer', 'table vynvori_ledger.ledger_authorizations', '', 'SELECT'), (:'ledger_command_definer', 'table vynvori_ledger.ledger_authorizations', '', 'INSERT'),
+  (:'ledger_command_definer', 'table vynvori_ledger.ledger_packages', '', 'SELECT'), (:'ledger_command_definer', 'table vynvori_ledger.ledger_packages', '', 'INSERT'),
+  (:'ledger_command_definer', 'table vynvori_ledger.credit_reservations', '', 'SELECT'), (:'ledger_command_definer', 'table vynvori_ledger.credit_reservations', '', 'INSERT'),
+  (:'ledger_command_definer', 'table vynvori_ledger.credit_reservations', 'workflow_ref', 'UPDATE'),
+  (:'ledger_system', 'schema vynvori_ledger', '', 'USAGE'), (:'ledger_system', 'table vynvori_ledger.credit_reservations', '', 'SELECT'),
+  (:'ledger_system', 'function vynvori_ledger.ledger_command_dispatch', '', 'EXECUTE'), (:'ledger_system', 'function vynvori_ledger.ledger_command_release', '', 'EXECUTE'),
+  (:'ledger_system', 'function vynvori_ledger.ledger_command_settle', '', 'EXECUTE'), (:'ledger_system', 'function vynvori_ledger.ledger_command_hold', '', 'EXECUTE'),
   (:'ledger_checker', 'schema vynvori_ledger', '', 'USAGE'),
   (:'ledger_checker', 'table vynvori_ledger.wallets', '', 'SELECT'), (:'ledger_checker', 'table vynvori_ledger.ledger_commands', '', 'SELECT'),
   (:'ledger_checker', 'table vynvori_ledger.ledger_entries', '', 'SELECT'), (:'ledger_checker', 'table vynvori_ledger.credit_reservations', '', 'SELECT'),
@@ -290,9 +349,9 @@ expected(grantee, object, col, privilege) AS (VALUES
   ('PUBLIC', 'function vynvori_ledger.refinement_slot_edge_allowed', '', 'EXECUTE')
 ),
 ledger_logins(oid, rolname, ledger_role) AS (
-  -- every non-superuser role, other than the seven and the executor, that can act as the runtime, checker or reconciliation role,
+  -- every non-superuser role, other than the nine and the executor, that can act as the runtime, system, checker or reconciliation role,
   -- directly or through any chain, with INHERIT or SET
-  SELECT m.oid, m.rolname::text, g.r FROM pg_roles m, (VALUES (:'ledger_runtime'), (:'ledger_checker'), (:'ledger_reconciliation')) g(r)
+  SELECT m.oid, m.rolname::text, g.r FROM pg_roles m, (VALUES (:'ledger_runtime'), (:'ledger_system'), (:'ledger_checker'), (:'ledger_reconciliation')) g(r)
   WHERE m.rolname NOT IN (SELECT r FROM ledger_roles) AND m.rolname <> current_user AND NOT m.rolsuper
     AND (pg_has_role(m.oid, g.r, 'USAGE') OR pg_has_role(m.oid, g.r, 'SET'))
 ),
@@ -336,9 +395,11 @@ SELECT check_name, detail FROM (
     FROM pg_roles r, definer_roles d WHERE NOT r.rolsuper AND r.rolname <> d.r AND (pg_has_role(r.oid, d.r, 'USAGE') OR pg_has_role(r.oid, d.r, 'SET'))
   UNION ALL SELECT 'a definer function has the wrong owner', d.fn || ' owned by ' || coalesce(pg_get_userbyid(p.proowner)::text, 'missing')
     FROM definer_roles d LEFT JOIN pg_proc p ON p.pronamespace = 'vynvori_ledger'::regnamespace AND p.proname = d.fn AND p.prosecdef WHERE p.oid IS NULL OR pg_get_userbyid(p.proowner) <> d.r
-  UNION ALL SELECT 'a ledger function other than the four definers is not owned by the executor', p.proname
-    FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace AND p.proname NOT IN (SELECT fn FROM definer_roles) AND pg_get_userbyid(p.proowner) <> current_user
-  UNION ALL SELECT 'a SECURITY DEFINER function is not one of the four', p.proname
+  UNION ALL SELECT 'a command helper function has the wrong owner or is SECURITY DEFINER', h.fn || ' owned by ' || coalesce(pg_get_userbyid(p.proowner)::text, 'missing')
+    FROM helper_fns h LEFT JOIN pg_proc p ON p.pronamespace = 'vynvori_ledger'::regnamespace AND p.proname = h.fn WHERE p.oid IS NULL OR pg_get_userbyid(p.proowner) <> h.r OR p.prosecdef
+  UNION ALL SELECT 'a ledger function other than the nine definers and two helpers is not owned by the executor', p.proname
+    FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace AND p.proname NOT IN (SELECT fn FROM definer_roles) AND p.proname NOT IN (SELECT fn FROM helper_fns) AND pg_get_userbyid(p.proowner) <> current_user
+  UNION ALL SELECT 'a SECURITY DEFINER function is not one of the nine', p.proname
     FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace AND p.prosecdef AND p.proname NOT IN (SELECT fn FROM definer_roles)
   UNION ALL SELECT 'a ledger relation is not owned by the executor', c.relname
     FROM pg_class c WHERE c.relnamespace IN ('vynvori_ledger'::regnamespace, 'vynvori_ledger_migrations'::regnamespace) AND pg_get_userbyid(c.relowner) <> current_user
@@ -378,17 +439,19 @@ Run it again after step 7 and after any later change to roles.
 
 Create each login in the provider's console or with `CREATE ROLE ... LOGIN PASSWORD ...` typed directly into psql, with a password
 from your secret manager. Never put a password in a file, a variable on a shared machine, or this repository. Then, with the extra
-variables `ledger_runtime_login`, `ledger_checker_login` and `ledger_reconciliation_login`:
+variables `ledger_runtime_login`, `ledger_system_login`, `ledger_checker_login` and `ledger_reconciliation_login`:
 
 <!-- s9-sql:attach_logins -->
 ```sql
 GRANT :"ledger_runtime" TO :"ledger_runtime_login";
+GRANT :"ledger_system" TO :"ledger_system_login";
 GRANT :"ledger_checker" TO :"ledger_checker_login";
 GRANT :"ledger_reconciliation" TO :"ledger_reconciliation_login";
 ```
 
 Each login holds exactly one ledger role (the end-state check reports a login with two), is not the executor, is not a superuser, and
-holds no `CREATEROLE`, `CREATEDB`, `REPLICATION`, `BYPASSRLS`, `pg_write_all_data` or `pg_read_all_data`. Never grant a definer role
+holds no `CREATEROLE`, `CREATEDB`, `REPLICATION`, `BYPASSRLS`, `pg_write_all_data` or `pg_read_all_data`. The system login and the runtime login
+must be different logins (a service that holds both can authorize and settle: the split is the point). Never grant a definer role
 to anyone. Then run step 6 again, and run `checkWalletInvariants` as the checker login: the only acceptable report on a W1 database
 is `ok: true`.
 
@@ -401,23 +464,31 @@ membership as ownership), whereas the forward step needed `SET`. Both are transi
 <!-- s9-sql:reown_back -->
 ```sql
 BEGIN;
-GRANT :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer" TO CURRENT_USER WITH INHERIT TRUE, SET FALSE;
+GRANT :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_command_definer" TO CURRENT_USER WITH INHERIT TRUE, SET FALSE;
 ALTER FUNCTION vynvori_ledger.ledger_entries_apply_to_wallet() OWNER TO CURRENT_USER;
 ALTER FUNCTION vynvori_ledger.ledger_entries_apply_to_reservation() OWNER TO CURRENT_USER;
 ALTER FUNCTION vynvori_ledger.ledger_package_events_apply() OWNER TO CURRENT_USER;
 ALTER FUNCTION vynvori_ledger.refinement_slot_events_apply() OWNER TO CURRENT_USER;
-REVOKE :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer" FROM CURRENT_USER;
+ALTER FUNCTION vynvori_ledger.ledger_command_begin(uuid, text, text, text) OWNER TO CURRENT_USER;
+ALTER FUNCTION vynvori_ledger.ledger_command_record(uuid, uuid, text, text, text, text, text) OWNER TO CURRENT_USER;
+ALTER FUNCTION vynvori_ledger.ledger_command_authorize(uuid, text, text, boolean, text, uuid, timestamptz, text) OWNER TO CURRENT_USER;
+ALTER FUNCTION vynvori_ledger.ledger_command_dispatch(uuid, text, uuid, text) OWNER TO CURRENT_USER;
+ALTER FUNCTION vynvori_ledger.ledger_command_release(uuid, text, uuid, text, text, text) OWNER TO CURRENT_USER;
+ALTER FUNCTION vynvori_ledger.ledger_command_settle(uuid, text, uuid, text, text, text, boolean, boolean) OWNER TO CURRENT_USER;
+ALTER FUNCTION vynvori_ledger.ledger_command_hold(uuid, text, uuid, text, text, text, text) OWNER TO CURRENT_USER;
+REVOKE :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_command_definer" FROM CURRENT_USER;
 COMMIT;
 ```
 
 <!-- s9-sql:drop_roles -->
 ```sql
 BEGIN;
-REVOKE ALL ON ALL TABLES IN SCHEMA vynvori_ledger FROM :"ledger_runtime", :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_checker", :"ledger_reconciliation";
-REVOKE ALL ON SCHEMA vynvori_ledger FROM :"ledger_runtime", :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_checker", :"ledger_reconciliation";
+REVOKE ALL ON ALL TABLES IN SCHEMA vynvori_ledger FROM :"ledger_runtime", :"ledger_system", :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_command_definer", :"ledger_checker", :"ledger_reconciliation";
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA vynvori_ledger FROM :"ledger_runtime", :"ledger_system";
+REVOKE ALL ON SCHEMA vynvori_ledger FROM :"ledger_runtime", :"ledger_system", :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_command_definer", :"ledger_checker", :"ledger_reconciliation";
 REVOKE ALL ON vynvori_identity.profiles FROM :"ledger_runtime";
 REVOKE ALL ON SCHEMA vynvori_identity FROM :"ledger_runtime";
-DROP ROLE :"ledger_runtime", :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_checker", :"ledger_reconciliation";
+DROP ROLE :"ledger_runtime", :"ledger_system", :"ledger_wallet_definer", :"ledger_reservation_definer", :"ledger_package_definer", :"ledger_slot_definer", :"ledger_command_definer", :"ledger_checker", :"ledger_reconciliation";
 GRANT TEMPORARY ON DATABASE :"ledger_database" TO PUBLIC;
 COMMIT;
 ```

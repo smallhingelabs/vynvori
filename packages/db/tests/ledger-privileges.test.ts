@@ -109,6 +109,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
           // SELECT ... FOR UPDATE needs an UPDATE privilege on at least one column (as with GRANT UPDATE (user_id) ON wallets above). The
           // lock-only grants are on identity columns the update guards never let change: no state or field can move through them.
           await admin.query(`GRANT UPDATE (package_id) ON vynvori_ledger.ledger_packages TO ${q(role)}`);
+          await admin.query(`GRANT UPDATE (reservation_id) ON vynvori_ledger.credit_reservations TO ${q(role)}`); // S10: the S7 commands lock the final reservation FOR UPDATE as the caller
           await admin.query(`GRANT UPDATE (slot_id) ON vynvori_ledger.refinement_slots TO ${q(role)}`);
         }
         // a role with TABLE-level UPDATE on wallets that is NOT in pg_write_all_data: only the design (not missing privileges) can stop it
@@ -490,6 +491,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
         ]) await assert.rejects(rtPool.query(sql), code("42501"), sql);
         for (const [table, column, expected] of [["credit_reservations", "workflow_ref", false], ["credit_reservations", "state", false], ["credit_reservations", "hold_units", false], ["credit_reservations", "charge_units", false], ["ledger_packages", "state", false], ["ledger_authorizations", "quote_version_id", false]] as const)
           assert.equal((await admin.query("SELECT has_column_privilege($1, $2, $3, 'UPDATE') AS x", [rt, `vynvori_ledger.${table}`, column])).rows[0].x, expected, `${table}.${column}`);
+        await assert.rejects(rtPool.query("UPDATE vynvori_ledger.credit_reservations SET reservation_id = reservation_id WHERE reservation_id = $1", [dispatched.reservationId]), code("23000", /recorded once/), "the lock-only column grant moves nothing (reservation)");
         await assert.rejects(rtPool.query("UPDATE vynvori_ledger.credit_reservations SET workflow_ref = 'wf/forged' WHERE reservation_id = $1", [dispatched.reservationId]), code("42501"), "the runtime role cannot rewrite a recorded reference");
         await assert.rejects(rtPool.query("UPDATE vynvori_ledger.credit_reservations SET workflow_ref = 'wf/forged' WHERE reservation_id = $1", [fresh.reservationId]), code("42501"), "nor forge a dispatch on a fresh reservation");
         for (const table of ["ledger_authorizations", "ledger_packages", "credit_reservations"] as const)
