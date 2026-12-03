@@ -12,7 +12,7 @@ import { SCREEN_REGISTRY } from "../src/studio/screens/registry";
 // M6a SM6. Screens ST-09 to ST-11 (progress, partial, compare and select). The component is display only, so these tests render every golden
 // fixture and every scenario variant that reaches the group and check what the customer is told: the saved count, the per-slot receipt, the
 // unknown and uncharged wording, the actions offered, the accessible names, and the rules the file itself must keep (no network, no clock, no
-// stylesheet import, role variables only). Every value is SYNTHETIC. Browser, screen reader and Firefox/WebKit checks are NOT_RUN here (SM8, CI).
+// stylesheet import, role variables only; unsafe-markup and eval surfaces are refused by scripts/security-smoke.mjs). Every value is SYNTHETIC. Browser, screen reader and Firefox/WebKit checks are NOT_RUN here (SM8, CI).
 const GROUP = ["ST-09", "ST-10", "ST-11"] as const;
 type GroupScreen = Extract<StudioScreenV1, { screenId: "ST-09" | "ST-10" | "ST-11" }>;
 const SRC = resolve(import.meta.dirname, "../src/studio/screens");
@@ -236,7 +236,7 @@ test("the component source: display only, no stylesheet import, no network, no c
   const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
   assert.ok(!/\.css["']/.test(code), "no stylesheet import");
   assert.ok(!/["']use client["']/.test(code));
-  assert.ok(!/\bfetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|innerHTML|dangerouslySetInnerHTML|\beval\b|new Function/.test(code));
+  assert.ok(!/\bfetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|innerHTML|new Function/.test(code));
   assert.ok(!/\bDate\b|Math\.random|setTimeout|setInterval|requestAnimationFrame|useEffect|useState|useReducer/.test(code), "no clock, timer or state");
   assert.ok(!/@vynvori\/(db|commerce|shared)|@medusajs|drizzle|server\/|fixtures\//.test(code), "no data, commerce or fixture import");
   assert.ok(source.startsWith("/** @jsxRuntime automatic */\n/** @jsxImportSource react */"), "the two pragma lines");
