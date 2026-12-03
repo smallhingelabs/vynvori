@@ -86,7 +86,7 @@ export async function openCustomerCase(db: Pool, input: OpenCustomerCaseInput): 
 }
 
 const OpenSystemSchema = z.object({
-  ownerProfileId: ProfileIdSchema, storefrontId: SupportStorefrontIdV1Schema, kind: SupportCaseKindV1Schema, sourceKind: SupportSourceKindV1Schema, sourceRef: RefSchema,
+  ownerProfileId: ProfileIdSchema, storefrontId: SupportStorefrontIdV1Schema, kind: SupportCaseKindV1Schema, sourceKind: SupportSourceKindV1Schema.exclude(["customer_report"]), sourceRef: RefSchema,
   subjectRef: RefSchema, projectId: RefSchema.nullable().default(null), packageId: RefSchema.nullable().default(null), actor: ActorSchema,
 }).strict();
 export type OpenSystemCaseInput = z.input<typeof OpenSystemSchema>;
