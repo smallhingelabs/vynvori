@@ -54,7 +54,16 @@ export type CompositionConfig = Readonly<{
   scanLeaseMs: number | undefined;
   /** Download-grant lifetime (`M3_LIMIT_DOWNLOAD_GRANT_TTL_SECONDS`, ADR-0022 C6). `undefined` closes minting; there is no default. */
   downloadGrantTtlMs: number | undefined;
+  /**
+   * The storefront (brand id) this deploy serves, stamped on every composition it creates (ADR-0025). Information for QA visibility
+   * only: it is never read by an access check. The composition root supplies it from the registered brand of the deploy; this package
+   * cannot import the brand registry. Absent or `null` creates untagged rows (the ADR-0025 default for a writer that supplies none).
+   * A value that is not a lowercase brand-id shape throws `RangeError` when the service is built, not at the first write.
+   */
+  storefrontId?: string | null;
 }>;
+/** The brand-id shape (`apps/web/src/brands/schema.ts`; the same pattern the 0003 CHECK constraints and the store enforce). */
+const storefrontIdPattern = /^[a-z][a-z0-9-]{1,30}$/;
 
 /** What a caller is about to do, for rate limiting (ADR-0022 D1): the ten limited operations are these four kinds x guest/owner, plus the two global ones. */
 export type AdmissionKind = "write" | "assetUpload" | "downloadGrant" | "rescan";
@@ -76,6 +85,9 @@ export function advancePlaneD(from: PlaneDState, path: readonly PlaneDState[]): 
 
 export function compositionService(store: CompositionStore, storage: CompositionAssetStorage | null, config: CompositionConfig, now: () => Date = () => new Date(), profile: PrintProfileV1 = SYNTHETIC_PREVIEW_PROFILE) {
   const profileSha = profileDefinitionSha(profile);
+  // ADR-0025: fail at construction, not on the first guest or owner write, so a mis-wired deploy never half-works.
+  const storefrontId = config.storefrontId ?? null;
+  if (storefrontId !== null && (typeof storefrontId !== "string" || !storefrontIdPattern.test(storefrontId))) throw new RangeError("composition service: invalid storefront id");
   let profileReady: Promise<void> | undefined;
   const ready = () => (profileReady ??= store.ensurePrintProfile(profile, profileSha).catch(error => { profileReady = undefined; throw error; }));
 
@@ -232,7 +244,7 @@ export function compositionService(store: CompositionStore, storage: Composition
       await ready();
       const scene = EMPTY_SYNTHETIC_SCENE(), id = randomUUID(), capability = randomBytes(32).toString("base64url");
       const at = now(), expiresAt = new Date(at.getTime() + config.guestTtlMs);
-      const created = await store.createGuest({ id, capabilityHash: secretHash(capability), guestExpiresAt: expiresAt, scene, sceneSha256: sceneSha256(scene), state: "guest_draft", now: at, liveGuestDraftsMax: cap });
+      const created = await store.createGuest({ id, capabilityHash: secretHash(capability), guestExpiresAt: expiresAt, scene, sceneSha256: sceneSha256(scene), state: "guest_draft", now: at, liveGuestDraftsMax: cap, storefrontId });
       if (created.status === "cap_reached") throw new CompositionError("GUEST_CAPACITY");
       return { record: created.record, capability, expiresAt };
     },
@@ -240,7 +252,7 @@ export function compositionService(store: CompositionStore, storage: Composition
       await ready();
       const { scene, hash } = accept(rawScene ?? EMPTY_SYNTHETIC_SCENE());
       if (scene.pages.some(page => page.layers.some(layer => layer.kind === "image"))) throw new CompositionError("ASSET_NOT_OWNED"); // no assets exist yet
-      return store.createOwned({ id: randomUUID(), ownerUserId: userId, scene, sceneSha256: hash, state: "saved_owned" });
+      return store.createOwned({ id: randomUUID(), ownerUserId: userId, scene, sceneSha256: hash, state: "saved_owned", storefrontId });
     },
     get: (id: string, access: CompositionAccess) => required(id, access),
     async list(userId: string) { return store.listOwned(userId); },

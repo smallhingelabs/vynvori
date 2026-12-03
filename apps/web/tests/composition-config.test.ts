@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { LICENSED_FONTS, SYNTHETIC_PREVIEW_PROFILE } from "@vynvori/contracts";
 import { publicConfig } from "@vynvori/shared/public";
 import { unconfiguredScanPort, isScanPortConfigured } from "@vynvori/commerce/composition";
+import { activeBrand, resolveBrand } from "../src/brands";
 import { compositionSettings, editorCapabilities, scanPortFor, serviceConfigFor, uploadLimitsFor } from "../src/server/composition-runtime";
 
 test("licensed font registry pins the exact bundled Archivo file", () => {
@@ -113,4 +114,11 @@ test("M3-F2b: the structural port is wired only with M3_SCAN_ADAPTER=structural-
 test("M3-F2b: .env.example carries the new key name only, commented and without a value", () => {
   const lines = readFileSync(new URL("../../../.env.example", import.meta.url), "utf8").split("\n").filter(line => line.includes("M3_SCAN_ADAPTER") && !line.startsWith("# It also") && !line.startsWith("# M3 interim"));
   assert.deepEqual(lines, ["# M3_SCAN_ADAPTER="]);
+});
+
+test("storefront tag (ADR-0025): the service configuration carries the active brand id, an explicit brand id overrides it, and it is not a limit", () => {
+  assert.equal(serviceConfigFor({}, false).storefrontId, activeBrand().id, "the deploy's registered brand, resolved fail-closed by the brand registry");
+  for (const id of ["vynvori", "memeskins"]) assert.equal(serviceConfigFor({}, false, resolveBrand(id).id).storefrontId, id);
+  assert.equal(serviceConfigFor({ M3_LIMIT_JSON_MAX_BYTES: "11", M3_LIMIT_GUEST_TTL_SECONDS: "12" }, true).storefrontId, activeBrand().id, "present whatever the limits are, so a closed limit never leaves an untagged row");
+  assert.throws(() => resolveBrand("not-a-brand"), /Unknown BRAND/, "an unregistered brand never reaches the tag");
 });
