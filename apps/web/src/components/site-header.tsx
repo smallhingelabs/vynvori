@@ -8,7 +8,9 @@ import { Button } from "./ui/button";
 type NavItem = { readonly label: string; readonly href: string };
 // The brand name and the two link lists come from the active brand (src/brands). The server layout passes them in,
 // so this client component never imports brand modules or the content schema.
-export function SiteHeader({ brandName, links, tabs }: { brandName: string; links: readonly NavItem[]; tabs: readonly NavItem[] }) {
+// The look picks the header: the house look keeps the symbol, Menu button and phone tab bar; the "password catalogue"
+// look is a single ruled bar with the name set as a label, every link in one scrolling row and the bag on the right.
+export function SiteHeader({ brandName, look, links, tabs }: { brandName: string; look: "missing-piece" | "password-catalogue"; links: readonly NavItem[]; tabs: readonly NavItem[] }) {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);
@@ -16,6 +18,20 @@ export function SiteHeader({ brandName, links, tabs }: { brandName: string; link
     document.documentElement.dataset.theme = pathname.startsWith("/studio") ? "studio" : "storefront";
     return () => { delete document.documentElement.dataset.theme; };
   }, [pathname]);
+  if (look === "password-catalogue") {
+    const shop = links.filter(link => link.href !== "/account"), account = links.find(link => link.href === "/account");
+    return <>
+      <div className="preview-strip">{PREVIEW_STRIP.label} <span>{PREVIEW_STRIP.detail}</span></div>
+      <header className="site-header ms-hdr"><div className="ms-wrap ms-hdr-in">
+        <Link href="/" className="ms-wm" aria-label={`${brandName} home`}>{brandName}</Link>
+        <nav aria-label="Main navigation" className="ms-nav">{shop.map(({ label, href }) => <Link key={href} href={href} aria-current={pathname === href ? "page" : undefined}>{label}</Link>)}</nav>
+        <div className="ms-hdr-r">
+          {account ? <Link href={account.href} prefetch={false} aria-current={pathname === account.href ? "page" : undefined}>{account.label}</Link> : null}
+          <Link href="/cart" className="ms-bag" aria-current={pathname === "/cart" ? "page" : undefined}>Bag<span className="sr-only"> — unavailable</span></Link>
+        </div>
+      </div></header>
+    </>;
+  }
   return <header className="site-header">
     <div className="preview-strip">{PREVIEW_STRIP.label} <span>{PREVIEW_STRIP.detail}</span></div>
     <div className="navigation" onKeyDown={event => {

@@ -17,6 +17,10 @@ export const artKey = z.enum(ART_KEYS);
 /** Facts for llms.txt that carry a proof, QA or returns promise. Content may include one by name; it can never reword it. */
 export const SPEC_FACT_KEYS = ["qa-check", "returns", "design-privacy"] as const;
 
+/** The designed look a brand wears. Each look has its own stylesheet scope, header and footer, and section renderers. */
+export const LOOKS = ["missing-piece", "password-catalogue"] as const;
+export type Look = (typeof LOOKS)[number];
+
 export const PAGE_KEYS = ["home", "customize", "studio", "product", "gallery"] as const;
 export type PageKey = (typeof PAGE_KEYS)[number];
 
@@ -31,6 +35,19 @@ const hero = z.strictObject({
   lede: text,
   primary: link,
   secondary: link,
+});
+const image = z.strictObject({ src: assetPath, width: z.number().int().positive(), height: z.number().int().positive(), alt: text });
+// The "password" opener: one house print, half hidden under a strip the visitor peels off. The print is named in full
+// here (picture, part number, name and the one-line explainer shown once it is revealed).
+const passwordHero = z.strictObject({
+  type: z.literal("password-hero"),
+  eyebrow: lines(4),
+  headline: text,
+  lede: text,
+  primary: link,
+  secondary: link,
+  print: z.strictObject({ image, partNo: text, name: text, figure: text, explain: text }),
+  strip: z.strictObject({ title: text, hint: text, tab: text, label: text, sealedCaption: text }),
 });
 const howItWorks = z.strictObject({ type: z.literal("how-it-works") });
 const houseGrid = z.strictObject({
@@ -70,12 +87,18 @@ const studioBand = z.strictObject({
   cta: link,
 });
 const story = z.strictObject({ type: z.literal("story"), kicker: text, heading: text, body: text });
+/** The make-your-own band: a heading, one paragraph, one link and the label on the blank sticker. Its paid-state line is code. */
+const makeBand = z.strictObject({ type: z.literal("make-band"), heading: text, lede: text, cta: link, blankLabel: text });
 
-export const sectionSchema = z.discriminatedUnion("type", [hero, howItWorks, houseGrid, specTable, promise, studioBand, story]);
+export const sectionSchema = z.discriminatedUnion("type", [hero, passwordHero, howItWorks, houseGrid, specTable, promise, studioBand, story, makeBand]);
 export type Section = z.infer<typeof sectionSchema>;
 export type SectionType = Section["type"];
-export const SECTION_TYPES = ["hero", "how-it-works", "house-grid", "spec-table", "promise", "studio-band", "story"] as const satisfies readonly SectionType[];
+export const SECTION_TYPES = ["hero", "password-hero", "how-it-works", "house-grid", "spec-table", "promise", "studio-band", "story", "make-band"] as const satisfies readonly SectionType[];
 export type HeroSection = Extract<Section, { type: "hero" }>;
+export type PasswordHeroSection = Extract<Section, { type: "password-hero" }>;
+export type MakeBandSection = Extract<Section, { type: "make-band" }>;
+/** The section types that may open a home page. */
+export const OPENER_TYPES: readonly SectionType[] = ["hero", "password-hero"];
 export type HouseGridSection = Extract<Section, { type: "house-grid" }>;
 export type SpecTableSection = Extract<Section, { type: "spec-table" }>;
 export type StudioBandSection = Extract<Section, { type: "studio-band" }>;
@@ -117,6 +140,10 @@ export const brandSchema = z.strictObject({
   name: text,
   /** The title suffix, as in "VYNVORI — The piece nobody else has". */
   tagline: text,
+  /** Which designed look this brand wears (stylesheet scope, header, footer and section renderers). */
+  look: z.enum(LOOKS),
+  /** The engine credit shown in the footer of a satellite brand ("powered by ..."). null for the engine's own brand. */
+  poweredBy: z.strictObject({ name: text, wordmark: image }).nullable(),
   palette: z.strictObject({ ink: hex, mineral: hex, paper: hex, muted: hex, accent: hex }),
   seo: seoState,
   navigation: z.strictObject({ main: z.array(navItem).min(1).max(8), tabs: z.array(navItem).min(1).max(5), footer: z.array(navItem).min(1).max(8) }),
@@ -139,9 +166,11 @@ export function defineBrand(input: unknown): Brand {
   for (const key of PAGE_KEYS) {
     const allowed = ALLOWED_SECTIONS[key], types = brand.pages[key].sections.map(section => section.type);
     for (const type of types) if (!allowed.includes(type)) problems.push(`pages.${key}: section "${type}" is not allowed on this page`);
+    if (types.filter(type => OPENER_TYPES.includes(type)).length > 1) problems.push(`pages.${key}: only one opening section is allowed`);
     for (const type of new Set(types)) if (types.filter(other => other === type).length > 1) problems.push(`pages.${key}: section "${type}" appears more than once`);
   }
-  if (brand.pages.home.sections[0]?.type !== "hero") problems.push("pages.home: the first section must be the hero");
+  const opener = brand.pages.home.sections[0]?.type;
+  if (!opener || !OPENER_TYPES.includes(opener)) problems.push("pages.home: the first section must be the hero");
   for (const type of ["how-it-works", "promise"] as const) if (!brand.pages.home.sections.some(section => section.type === type)) problems.push(`pages.home: the "${type}" section carries a required disclosure and cannot be left out`);
   if (brand.pages.home.title !== null) problems.push("pages.home: the home page uses the site default title, so its title must be null");
   for (const key of PAGE_KEYS) if (key !== "home" && brand.pages[key].title === null) problems.push(`pages.${key}: a title is required`);

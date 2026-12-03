@@ -5,14 +5,15 @@
 // getContent(brand, page) is the only way components read marketing copy and designed sections. Today it reads
 // schema-validated modules in this folder. A CMS can later replace what sits behind it (a fetch at build or revalidation
 // time, parsed with the same pageSchema) without touching a component.
+import { memeskins } from "./memeskins";
 import { vynvori } from "./vynvori";
 import type { Brand, PageContent, PageKey } from "./schema";
 
-export type { Brand, HeroSection, HouseGridSection, PageContent, PageKey, Section, SectionType, SpecTableSection, StorySection, StudioBandSection } from "./schema";
+export type { Brand, HeroSection, HouseGridSection, Look, MakeBandSection, PageContent, PasswordHeroSection, PageKey, Section, SectionType, SpecTableSection, StorySection, StudioBandSection } from "./schema";
 export { PAGE_KEYS } from "./schema";
 
 /** Every brand this codebase can build. Keys must equal each brand's id (tests/brands.test.ts). */
-export const BRANDS: Readonly<Record<string, Brand>> = Object.freeze({ vynvori });
+export const BRANDS: Readonly<Record<string, Brand>> = Object.freeze({ vynvori, memeskins });
 export const DEFAULT_BRAND_ID = "vynvori";
 
 export function resolveBrand(raw: string | undefined, registry: Readonly<Record<string, Brand>> = BRANDS): Brand {

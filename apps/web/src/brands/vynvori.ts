@@ -9,6 +9,8 @@ export const vynvori = defineBrand({
   id: "vynvori",
   name: "VYNVORI",
   tagline: "The piece nobody else has",
+  look: "missing-piece",
+  poweredBy: null,
   palette: { ink: "#11110f", mineral: "#e8e6df", paper: "#f1efe9", muted: "#5c5a52", accent: "#ff4a1c" },
   // Every indexing switch ships closed. Only the founder changes these, in their own reviewed PR, together with the
   // X-Robots-Tag header in next.config.mjs (tests/seo.test.ts fails if the two disagree).
