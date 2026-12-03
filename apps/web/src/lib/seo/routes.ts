@@ -43,7 +43,7 @@ export const PUBLIC_ROUTES = publicRoutes(activeBrand());
  * Prefixes end in "/" where the bare path is public (for example /customize is public, /customize/<id> is not).
  */
 export const PRIVATE_PREFIXES = [
-  "/account", "/cart", "/checkout", "/customize/", "/studio/brief/", "/studio/projects/", "/api/", "/auth/",
+  "/account", "/cart", "/checkout", "/customize/", "/studio/brief/", "/studio/projects/", "/studio/guide", "/studio/free", "/studio/fixtures/", "/api/", "/auth/",
 ] as const;
 
 export function routeFor(path: PublicPath, routes: readonly PublicRoute[] = PUBLIC_ROUTES): PublicRoute {
