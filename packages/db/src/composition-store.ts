@@ -49,6 +49,17 @@ const isPositiveInteger = (value: unknown): value is number => typeof value === 
 /** Policy maxima that are compared in JavaScript (not cast to a PostgreSQL integer): any positive safe integer. Unset or zero is never "unlimited". */
 const isSafePositive = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 const isReason = (value: unknown): value is string => typeof value === "string" && value.length <= SCAN_TEXT_MAX && reasonCodePattern.test(value);
+/**
+ * Storefront tag (ADR-0025): the same shape the brand registry requires of a brand id and the 0003 CHECK constraints enforce.
+ * Information for QA visibility only. This helper decides nothing about access; whether the id names a REGISTERED brand is the
+ * caller's job (the registry lives in the web app). Omitted or `null` is an untagged row; any other shape is a programming error.
+ */
+const storefrontPattern = /^[a-z][a-z0-9-]{1,30}$/;
+function storefrontTag(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || !storefrontPattern.test(value)) invalid("storefront id");
+  return value;
+}
 /** Programming errors (malformed ids, unset or non-positive policy, a lease or expiry not after `now`) throw. Nothing defaults. */
 function invalid(what: string): never { throw new RangeError(`composition store: invalid ${what}`); }
 function assertScanResult(result: ScanResultEvent): void {
@@ -69,10 +80,11 @@ const record = (row: Row): CompositionRecord => ({
   sceneSha256: row.draft_scene_sha256, draftRevision: row.draft_revision, currentVersionId: row.current_version_id,
   currentVersionSceneSha256: row.current_version_scene_sha256 ?? null, printProfileId: row.print_profile_id, printProfileVersion: row.print_profile_version,
   createdAt: row.created_at, updatedAt: row.updated_at, guestExpiresAt: row.owner_user_id ? null : row.guest_expires_at ?? null,
+  storefrontId: row.storefront_id ?? null,
 });
 const asset = (row: Row): AssetRecord => {
   if (!isScanStatus(row.scan_status)) throw new Error("asset row read without its scan status"); // every asset query joins the status
-  return { id: row.id, compositionId: row.composition_id, sha256: row.sha256, mime: row.mime, byteSize: row.byte_size, widthPx: row.width_px, heightPx: row.height_px, objectKey: row.object_key, createdAt: row.created_at, scanStatus: row.scan_status };
+  return { id: row.id, compositionId: row.composition_id, sha256: row.sha256, mime: row.mime, byteSize: row.byte_size, widthPx: row.width_px, heightPx: row.height_px, objectKey: row.object_key, createdAt: row.created_at, scanStatus: row.scan_status, storefrontId: row.storefront_id ?? null };
 };
 const version = (row: Row): VersionRecord => ({
   id: row.id, compositionId: row.composition_id, versionNo: row.version_no, scene: CompositionSceneV1Schema.parse(row.scene), sceneSha256: row.scene_sha256,
@@ -208,19 +220,21 @@ export function compositionStore(pool: Pool): CompositionStore {
     async createGuest(input) {
       if (!isSafePositive(input?.liveGuestDraftsMax)) invalid("live guest cap");
       if (!isDate(input.now)) invalid("time");
+      const storefrontId = storefrontTag(input.storefrontId);
       return transaction(async client => {
         // Count, decision and both inserts under one global lock: concurrent creators serialise here, so the cap cannot be overshot.
         await lockLiveGuestCap(client);
         if (await liveGuestDrafts(client, input.now) >= input.liveGuestDraftsMax) return { status: "cap_reached" as const };
         await client.query(`INSERT INTO ${I}.guest_drafts(id,capability_hash,expires_at) VALUES($1,$2,$3)`, [input.id, input.capabilityHash, input.guestExpiresAt]);
-        await client.query(`INSERT INTO ${S}.compositions(id,guest_draft_id,product_family,print_profile_id,print_profile_version,lifecycle_state,draft_scene,draft_scene_sha256)
-          VALUES($1,$1,$2,$3,$4,$5,$6,$7)`, [input.id, input.scene.productFamily, input.scene.printProfileId, input.scene.printProfileVersion, input.state, JSON.stringify(input.scene), input.sceneSha256]);
+        await client.query(`INSERT INTO ${S}.compositions(id,guest_draft_id,product_family,print_profile_id,print_profile_version,lifecycle_state,draft_scene,draft_scene_sha256,storefront_id)
+          VALUES($1,$1,$2,$3,$4,$5,$6,$7,$8)`, [input.id, input.scene.productFamily, input.scene.printProfileId, input.scene.printProfileVersion, input.state, JSON.stringify(input.scene), input.sceneSha256, storefrontId]);
         return { status: "created" as const, record: (await read(client, input.id, { kind: "guest", capabilityHash: input.capabilityHash }, input.now))! };
       }) satisfies Promise<CreateGuestOutcome>;
     },
     async createOwned(input) {
-      await pool.query(`INSERT INTO ${S}.compositions(id,owner_user_id,product_family,print_profile_id,print_profile_version,lifecycle_state,draft_scene,draft_scene_sha256)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, [input.id, input.ownerUserId, input.scene.productFamily, input.scene.printProfileId, input.scene.printProfileVersion, input.state, JSON.stringify(input.scene), input.sceneSha256]);
+      const storefrontId = storefrontTag(input.storefrontId); // validated before any write
+      await pool.query(`INSERT INTO ${S}.compositions(id,owner_user_id,product_family,print_profile_id,print_profile_version,lifecycle_state,draft_scene,draft_scene_sha256,storefront_id)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [input.id, input.ownerUserId, input.scene.productFamily, input.scene.printProfileId, input.scene.printProfileVersion, input.state, JSON.stringify(input.scene), input.sceneSha256, storefrontId]);
       return (await read(pool, input.id, { kind: "owner", userId: input.ownerUserId }, new Date()))!;
     },
     get: (id, access, now) => read(pool, id, access, now),
@@ -259,8 +273,10 @@ export function compositionStore(pool: Pool): CompositionStore {
         const totals = (await tx.query(`SELECT count(*)::integer AS n, COALESCE(sum(byte_size), 0)::text AS bytes FROM ${S}.assets WHERE composition_id=$1`, [id])).rows[0];
         if (totals.n >= quota.maxAssets || Number(totals.bytes) + value.byteSize > quota.maxBytes) return { status: "quota_exceeded" as const };
         // A row this statement inserted has no scan event yet: its status is "pending" by definition (ADR-0022 D3).
-        const inserted = (await tx.query(`INSERT INTO ${S}.assets(id,composition_id,kind,object_key,sha256,mime,byte_size,width_px,height_px)
-          VALUES($1,$2,'customer_original',$3,$4,$5,$6,$7,$8) ON CONFLICT (composition_id, sha256) DO NOTHING RETURNING *, 'pending'::text AS scan_status`,
+        // The storefront tag is copied from the composition inside this statement (ADR-0025), never taken from the caller; the 0003 trigger re-verifies it.
+        const inserted = (await tx.query(`INSERT INTO ${S}.assets(id,composition_id,kind,object_key,sha256,mime,byte_size,width_px,height_px,storefront_id)
+          SELECT $1,$2,'customer_original',$3,$4,$5,$6,$7,$8,c.storefront_id FROM ${S}.compositions c WHERE c.id=$2
+          ON CONFLICT (composition_id, sha256) DO NOTHING RETURNING *, 'pending'::text AS scan_status`,
           [value.id, id, value.objectKey, value.sha256, value.mime, value.byteSize, value.widthPx, value.heightPx])).rows[0];
         if (inserted) return { status: "inserted" as const, asset: asset(inserted) };
         const raced = (await tx.query(`${ASSET} WHERE a.composition_id=$1 AND a.sha256=$2`, [id, value.sha256])).rows[0]; // a writer outside the lock won
