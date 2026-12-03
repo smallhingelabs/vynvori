@@ -618,7 +618,14 @@ This is **not** a new way to reach a verdict: every verdict still comes from `ru
 
 ### Security review (M3-F3a)
 
-SECURITY_REVIEW_PLACEHOLDER
+The `security-reviewer` pass on the diff found no CRITICAL, HIGH or MEDIUM issue. It checked the code, the 0002 triggers and the in-memory mirror, and ran the static scan tests (the database tests were not run by the reviewer). Findings and dispositions:
+
+- **Writes without access (checked, none).** A write needs an open attempt with the exact id on the exact (composition, asset). The id is a per-request `randomUUID`; grep of `packages/commerce/src` and `apps/web/src` finds it only in the service's scan path, and nothing returns, logs or serialises it. A closed or wrong id takes no lock and writes nothing.
+- **Locks and races (checked, sound).** Lock-free probe, then composition lock, then asset lock, then re-read under the lock, the same order as `expireScanAttempt`, `requestRescan`, `recordLateDetection`, grants and freeze. Whichever commits first wins and the other sees a closed attempt. One open attempt per asset (0002 unique index) and the 0002 trigger re-verify edge, `from_status`, sequence and `asset_sha256`. No new lock cycle.
+- **Wrong verdicts (none possible).** A late answer for an already-closed attempt is dropped and cannot overwrite a newer verdict.
+- **Accepted (LOW): a failure inside the recording transaction propagates** (database error, trigger refusal) instead of becoming `NOT_FOUND`. The attempt then stays open until its lease passes and the old two-step recovery applies, which is the pre-change behaviour. Only the former holder of the access sees the difference. Swallowing it would hide real database faults, so it is not caught.
+- **Noted (INFO): the static one-implementer test pins the method name, not its semantics.** The contract comment in `packages/contracts/src/composition-port.ts` is stale (shared lane, left to a coordinator PR).
+- **Noted (INFO): verdicts can land on rows nobody can reach** (expired guest draft). Any future garbage collection (M3-F3b) must handle the `ON DELETE RESTRICT` foreign keys on events and attempts, which is the existing append-only design.
 
 ### Rollback
 
