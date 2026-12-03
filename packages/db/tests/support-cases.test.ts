@@ -12,8 +12,8 @@ import {
 } from "@vynvori/contracts/support-internal";
 import { applySupportMigrations, supportMigrationPlan } from "../src/support-migrations";
 import {
-  CUSTOMER_CASE_MESSAGES, SUPPORT_CASE_CODES, addCustomerEvidence, addStaffEvidence, assignCase, getCaseForStaff, getCustomerCase, listCasesForStaff, listCustomerCases,
-  openCustomerCase, openSystemCase, projectCustomerCase, transitionCase,
+  CASE_ATTACHMENT_MAX_ENV_KEY, CASE_MESSAGE_MAX_ENV_KEY, CUSTOMER_CASE_MESSAGES, SUPPORT_CASE_CODES, parseCaseEvidenceLimits, addCustomerEvidence, addStaffEvidence, assignCase, getCaseForStaff, getCustomerCase, listCasesForStaff, listCustomerCases,
+  openCustomerCase, openSystemCase, projectCustomerCase, transitionCase, type SupportEvidenceLimits,
 } from "../src/support-cases";
 import { CASE_COMMANDS, CASE_TABLES, OTHER_STORE, STORE, TEST_LIMITS, dropCaseRoles, insertProfile, issueGrant, newCaseRoles, poolAsRole, prepareCaseRuntime, q, seedStaff } from "./support-cases-fixture";
 import { databaseFor, dropSupport, freshSupport, supportTarget } from "./support-fixture";
@@ -156,6 +156,16 @@ test("pure: malformed input is INVALID_REQUEST before any SQL; an email, an uppe
   assert.deepEqual(await getCaseForStaff(pool, { actorProfileId: randomUUID(), caseId: randomUUID(), storefrontId: STORE } as never), { ok: false, code: "INVALID_REQUEST" }, "includeEvidence is a required decision");
   assert.deepEqual(await listCasesForStaff(pool, { actorProfileId: randomUUID(), storefrontId: STORE, page: { limit: 1.5 } } as never), { ok: false, code: "INVALID_REQUEST" });
   assert.equal(calls.length, 0, "nothing malformed reaches the database");
+});
+
+test("pure: founder evidence limits come only from two named keys, as positive whole numbers; anything else leaves the capability closed", async () => {
+  assert.equal(CASE_MESSAGE_MAX_ENV_KEY, "M8A_CASE_MESSAGE_MAX_CHARS"); assert.equal(CASE_ATTACHMENT_MAX_ENV_KEY, "M8A_CASE_ATTACHMENT_MAX");
+  assert.deepEqual({ ...parseCaseEvidenceLimits({}) }, { messageMaxChars: undefined, attachmentMax: undefined }, "no default exists");
+  for (const bad of ["", "0", "-1", "1.5", "1e3", " 5", "5 ", "0x10", "abc", "2147483648", "٣٠"]) assert.deepEqual({ ...parseCaseEvidenceLimits({ [CASE_MESSAGE_MAX_ENV_KEY]: bad, [CASE_ATTACHMENT_MAX_ENV_KEY]: bad }) }, { messageMaxChars: undefined, attachmentMax: undefined }, JSON.stringify(bad));
+  assert.deepEqual({ ...parseCaseEvidenceLimits({ [CASE_MESSAGE_MAX_ENV_KEY]: "7", [CASE_ATTACHMENT_MAX_ENV_KEY]: "2147483647" }) }, { messageMaxChars: 7, attachmentMax: 2147483647 });
+  const { pool, calls } = fakePool(async () => ({ rows: [] }));
+  assert.deepEqual(await addCustomerEvidence(pool, { kind: "customer_message", ownerProfileId: randomUUID(), caseId: randomUUID(), body: "hi", commandKey: "k" }, parseCaseEvidenceLimits({})), { ok: false, code: "UNAVAILABLE" }, "an unset limit still reaches the database, which answers LIMITS_UNSET");
+  assert.equal(calls.length, 1); assert.deepEqual(calls[0]!.values.slice(-2), [null, null], "unset travels as null, never a number");
 });
 
 test("pure: database answers map to typed results; the raw driver error is dropped; 22023 is INVALID_REQUEST; a malformed row is UNAVAILABLE", async () => {
@@ -316,7 +326,7 @@ test("customer and staff case commands under dedicated non-superuser roles (Post
       const next = await openSystemCase(db, { ...input, sourceRef: sourceRef + "-2" });
       assert.ok(next.ok && next.caseId === first.caseId && next.deduplicated, "a new occurrence for the same open subject converges");
       assert.deepEqual(await openSystemCase(db, { ...input, kind: "quality_issue" }), { ok: false, code: "INVALID_REQUEST" }, "the fact must match the kind");
-      assert.deepEqual(await openSystemCase(db, { ...input, sourceKind: "customer_report" }), { ok: false, code: "INVALID_REQUEST" });
+      assert.deepEqual(await openSystemCase(db, { ...input, sourceKind: "customer_report" as never }), { ok: false, code: "INVALID_REQUEST" });
       const event = (await admin.query("SELECT actor_kind, actor_ref, reason_code, audit_id FROM vynvori_support.case_events WHERE case_id=$1", [first.caseId])).rows[0];
       assert.deepEqual(event, { actor_kind: "system", actor_ref: "ledger-observer", reason_code: "unknown_hold", audit_id: null }, "a system component attests; it decides nothing and has no grant");
       for (const [kind, sourceKind] of [["persistence_failure", "persistence_failure"], ["route_revoked", "route_revoked"], ["bundle_partial", "partial_bundle"], ["quarantine_review", "scan_timeout"]] as const) {
@@ -498,7 +508,7 @@ test("customer and staff case commands under dedicated non-superuser roles (Post
 
     await t.test("evidence: founder limits are unset by default (LIMITS_UNSET) and enforced when given; a reply on awaiting_customer reopens review; staff evidence is internal and needs case:read_evidence", async () => {
       const c = await open(customer, "op-evid-1");
-      const say = (body: string, limits = TEST_LIMITS, commandKey = key("msg")) => addCustomerEvidence(db, { kind: "customer_message", ownerProfileId: customer, caseId: c.caseId, body, commandKey }, limits);
+      const say = (body: string, limits: SupportEvidenceLimits = TEST_LIMITS, commandKey = key("msg")) => addCustomerEvidence(db, { kind: "customer_message", ownerProfileId: customer, caseId: c.caseId, body, commandKey }, limits);
       assert.deepEqual(await say("hello", {}), { ok: false, code: "LIMITS_UNSET" }, "free text stays closed until the founder sets a length");
       assert.deepEqual(await addCustomerEvidence(db, { kind: "customer_attachment_ref", ownerProfileId: customer, caseId: c.caseId, reference: "upload-1", commandKey: key("att") }, { messageMaxChars: 40 }), { ok: false, code: "LIMITS_UNSET" }, "attachments need their own limit");
       assert.deepEqual(await say("x".repeat(TEST_LIMITS.messageMaxChars + 1)), { ok: false, code: "LIMIT_EXCEEDED" });

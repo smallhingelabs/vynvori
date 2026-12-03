@@ -109,6 +109,14 @@ export async function openSystemCase(db: Pool, input: OpenSystemCaseInput): Prom
  * stay closed until the founder supplies a number. The database enforces the supplied number; this library invents none.
  */
 export interface SupportEvidenceLimits { readonly messageMaxChars?: number | undefined; readonly attachmentMax?: number | undefined }
+/** Founder value 9 comes only from these two keys (names proposed to the coordinator for `.env.example`; nothing reads them at import time). */
+export const CASE_MESSAGE_MAX_ENV_KEY = "M8A_CASE_MESSAGE_MAX_CHARS";
+export const CASE_ATTACHMENT_MAX_ENV_KEY = "M8A_CASE_ATTACHMENT_MAX";
+const parseWhole = (raw: string | undefined) => (raw !== undefined && /^[1-9][0-9]{0,9}$/.test(raw) && Number(raw) <= 2_147_483_647 ? Number(raw) : undefined);
+/** Pure: each limit is a positive whole number that fits a Postgres integer, else absent (which closes that capability). Never a default. */
+export function parseCaseEvidenceLimits(env: Readonly<Record<string, string | undefined>>): SupportEvidenceLimits {
+  return Object.freeze({ messageMaxChars: parseWhole(env[CASE_MESSAGE_MAX_ENV_KEY]), attachmentMax: parseWhole(env[CASE_ATTACHMENT_MAX_ENV_KEY]) });
+}
 const LimitsSchema = z.object({ messageMaxChars: PositiveIntSchema.optional(), attachmentMax: PositiveIntSchema.optional() }).strict();
 
 const CustomerEvidenceSchema = z.discriminatedUnion("kind", [
