@@ -85,11 +85,12 @@ test("catalogue: every print is a recorded placeholder file of the stated size",
   }
 });
 
-test("catalogue: the pages are preview-only, unindexed, and missing for a brand without a catalogue", () => {
+test("catalogue: the pages are preview-only, unindexed while their gate is closed, and missing for a brand without a catalogue", () => {
   const pages = ["src/app/catalogue/page.tsx", "src/app/drops/page.tsx", "src/app/skins/[id]/page.tsx"];
   for (const file of pages) {
     const source = read(file);
-    assert.match(source, /privatePageMetadata\(/, `${file} is not indexed`);
+    // Each page falls back to plain noindex metadata where it has no route, and its registered metadata is gated (tests/memeskins-seo.test.ts).
+    assert.match(source, /privatePageMetadata\(/, `${file} has a noindex fallback`);
     assert.match(source, /if \(!catalogue( \|\| !part)?\) notFound\(\)/, `${file} is a 404 without a catalogue`);
     assert.doesNotMatch(source, /[$£€৳]\s?\d/, `${file} states no price`);
   }

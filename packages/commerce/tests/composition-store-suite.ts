@@ -32,6 +32,8 @@ export type StoreHarness = Harness & {
   lateQuarantine(compositionId: string, assetId: string): Promise<void>;
   /** Rows in the rate-bucket table (the in-memory port: distinct buckets). Proves that callers without access never created one (C4). */
   bucketCount(): Promise<number>;
+  /** Sets the M1b guest draft's expiry to an exact time (M3-F3b: expired a known time ago, or still inside the grace period). */
+  setGuestExpiry(draftId: string, at: Date): Promise<void>;
 };
 
 export function storeConformance(label: string, factory: () => Promise<StoreHarness>, options: { skip?: boolean } = {}) {

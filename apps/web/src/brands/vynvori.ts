@@ -17,7 +17,7 @@ export const vynvori = defineBrand({
   // Every indexing switch ships closed. Only the founder changes these, in their own reviewed PR, together with the
   // X-Robots-Tag header in next.config.mjs (tests/seo.test.ts fails if the two disagree).
   // SLOT: origin. No public domain has been chosen, so there are no canonical URLs, sitemap entries or JSON-LD.
-  seo: { origin: null, launchApproved: false, verifiedOffer: false, galleryModerationLive: false, aiTraining: "block" },
+  seo: { origin: null, launchApproved: false, verifiedOffer: false, galleryModerationLive: false, cataloguePublic: false, aiTraining: "block" },
   navigation: {
     main: [
       { label: "Shop", href: PRODUCT }, { label: "AI Design Studio", href: "/studio" },

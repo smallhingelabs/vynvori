@@ -1,7 +1,7 @@
 // Per-page metadata built from the route registry, so titles, descriptions, canonicals and share cards agree.
 import type { Metadata, MetadataRoute } from "next";
 import { activeBrand, type Brand } from "../../brands";
-import { PRIVATE_PREFIXES, type PublicPath, publicRoutes, routeFor, routeIndexable } from "./routes";
+import { CATALOGUE_PATH, PRIVATE_PREFIXES, publicRoutes, routeFor, routeIndexable } from "./routes";
 import { absoluteUrl, indexingOpen, SEO_STATE, type SeoState, validOrigin } from "./site";
 
 /** The home page title and the suffix for every other page, from the brand. */
@@ -34,7 +34,7 @@ export function rootMetadata(state: SeoState = SEO_STATE, brand: Brand = activeB
 }
 
 /** Metadata for a public page. Canonical URLs only exist once a real origin is set. */
-export function publicPageMetadata(path: PublicPath, state: SeoState = SEO_STATE, brand: Brand = activeBrand()): Metadata {
+export function publicPageMetadata(path: string, state: SeoState = SEO_STATE, brand: Brand = activeBrand()): Metadata {
   const route = routeFor(path, publicRoutes(brand)), canonical = absoluteUrl(state, route.path), image = shareImage(brand);
   const shareTitle = route.title ? `${route.title} / ${brand.name}` : defaultTitle(brand);
   return {
@@ -47,6 +47,15 @@ export function publicPageMetadata(path: PublicPath, state: SeoState = SEO_STATE
     openGraph: { type: "website", siteName: brand.name, title: shareTitle, description: route.description, images: [image.og], ...(canonical ? { url: canonical } : {}) },
     twitter: { card: "summary_large_image", title: shareTitle, description: route.description, images: [image.twitter] },
   };
+}
+
+/**
+ * Metadata for the catalogue list. A view with a filter or a sort in the URL is a re-ordering of the same list, so it is
+ * never indexed and its canonical stays the bare list (publicPageMetadata sets that from the route, not from the query).
+ */
+export function cataloguePageMetadata(filtered: boolean, state: SeoState = SEO_STATE, brand: Brand = activeBrand()): Metadata {
+  const base = publicPageMetadata(CATALOGUE_PATH, state, brand);
+  return filtered ? { ...base, robots: { index: false, follow: indexingOpen(state) } } : base;
 }
 
 /** Metadata for owned or private screens: never indexed, never canonical, never in the sitemap. */
@@ -74,4 +83,4 @@ export function buildSitemap(state: SeoState, brand: Brand = activeBrand()): Met
   });
 }
 
-export function routeDescription(path: PublicPath, brand: Brand = activeBrand()): string { return routeFor(path, publicRoutes(brand)).description; }
+export function routeDescription(path: string, brand: Brand = activeBrand()): string { return routeFor(path, publicRoutes(brand)).description; }

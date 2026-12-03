@@ -1,8 +1,10 @@
 # M6a plan — mock Studio workflow and UX contracts (W2, gated)
 
-Status: **PROPOSED, revision 1. Not approved. A plan is not permission to implement.** The W2 gate in section 0 is not lifted: the founder decides that first, and no step starts without his explicit go (registry authority rule 2). Author: M6a plan thread (docs only), started by the coordinator. Base: `main` @ `b3239f8` (after #80). Date: 2026-12-03.
+Status: **PROPOSED, revision 2 (reconciled, see the record below). Not approved. A plan is not permission to implement.** The founder lifted the W2 gate for the M6a mock on 2026-12-03 (section 0); the lift does not approve this plan or any step, and no M1b, M3 or ACC row changes (registry authority rule 2). Author: M6a plan thread (docs only), started by the coordinator. Base: `main` @ `b3239f8` (after #80). Date: 2026-12-03.
 
-Authority: none granted yet. ADR-0025, the `.env.example` key and every file named below are **requested, not allocated** (section 12). This document changes no code, schema, flag, workflow, dependency, contract or protected file. It is a new file and nothing else.
+Authority: none granted yet. ADR-0026, the `.env.example` key and every file named below are **requested, not allocated** (section 12). This document changes no code, schema, flag, workflow, dependency, contract or protected file. It is a new file and nothing else.
+
+> **Reconciliation record (2026-12-03).** Revision 2 applies the M6a row of section 6 of [Plans-Reconciliation-2026-12.md](Plans-Reconciliation-2026-12.md) (merged in #93) and records the founder's gate decision. It changes: (1) the ADR number is **ADR-0026** (ADR-0025 is the storefront id tag; ADR-0027 is M8a), as allocated by the coordinator on 2026-12-03; the registry row is the coordinator's records PR, not this one; (2) the claim in section 12 that ledger `0008` is unallocated is removed: `0008` is M7 S10, `0009` S11, `0010` S12 and `0011` M8a SA6, and a storefront tag on ledger quotes and reservations is a later migration after `0011` (G-07); (3) advisory-lock key 9 is held for a later durable-studio journal, with 5 for M4, 6 for M5 and 8 for M8a; (4) SM4 to SM7 confirm at step start whether a UI needs a `fetch(` allowlist entry in `scripts/security-smoke.mjs`, and `scripts/browser-web.mjs` has one owner per wave, SM8 first (C-13); (5) the question ids map to the reconciliation: Q1 is Q-01 and Q3 is Q-13. **Left as written on purpose:** the SM0 table row, the SM0 file list and the SM0 brief still say "ADR-0025", because the SM0 thread works from them; read every "ADR-0025" in those three places as ADR-0026. Nothing here is approved, and the plan has had no independent review.
 
 > **CI names (2026-11-27, PR #42).** One `ci.yml` with jobs `changes`, `integrity`, `lint-typecheck`, `unit`, `build`, `security`, `db-integration`, `container` and `browser (chromium|firefox|webkit)`. M6a needs no database, so **`db-integration` is not an evidence source for this milestone**. Web tests under `apps/web/tests/*.test.ts` run in `unit` (root `test:m0` globs that folder, not recursively), contract tests in `unit`, and Firefox and WebKit results count only from the `browser` jobs.
 
@@ -18,7 +20,7 @@ Three documents say three different things. They are listed from loosest to stri
 
 **Plain reading.** Under the registry row, M6a cannot start until after launch, because M3 PASSED waits for stage-2 scanning. Under doc 15 alone it could start now. The plan below is built so that it does not need either prerequisite to be true: the mock Studio uses no identity provider, no database, no ledger, no Medusa, no provider, no storage and no cloud. It stands in a simulated identity and shows it as a simulation.
 
-**Founder decision needed (omor). Nothing in this plan starts until it is made.**
+**Founder decision (omor). Made on 2026-12-03: "Lift W2 for M6a mock and W3 for M8a, synthetic and closed", which is option A below, for M6a only.** The registry decisions-log row is the coordinator's records PR. The text below is kept as the question that was asked.
 
 | Option | Effect | Recommendation |
 |---|---|---|
@@ -26,7 +28,7 @@ Three documents say three different things. They are listed from loosest to stri
 | B. Keep W2 as written | M6a waits for M1b PASSED and M3 PASSED. No work | Safe, but the Studio UX contracts stay unexercised until after launch |
 | C. Lift for the fixture and UI steps only (SM0, SM4 to SM7) | Screens render from fixtures; no engine, no routes | A fair middle path if the founder wants the engine and routes held back |
 
-If A or C is chosen, the coordinator records the decision in the registry decisions log and the wave table in its own PR. What lifting does **not** do: it does not mark M1b, M3 or any ACC row passed, and it does not allow a real provider call, a real credit, a real identity claim or a deployment. Mock results can never be cited as evidence for ACC-03, ACC-22, ACC-14 or any M1b row.
+If A or C is chosen, the coordinator records the decision in the registry decisions log and the wave table in its own PR. **Recorded: option A, 2026-12-03.** The lift covers the mock only; M4 stays blocked, M6b stays blocked, and the mock switch stays closed in every deployment. What lifting does **not** do: it does not mark M1b, M3 or any ACC row passed, and it does not allow a real provider call, a real credit, a real identity claim or a deployment. Mock results can never be cited as evidence for ACC-03, ACC-22, ACC-14 or any M1b row.
 
 ## 1. Objective, scope and outcome
 
@@ -52,7 +54,7 @@ If A or C is chosen, the coordinator records the decision in the registry decisi
 7. **Public contracts stay byte-intact.** `packages/contracts/**` is not edited (a root PR may promote types later). Every outward projection is parsed with the existing strict schema (`StudioScreenV1Schema` and its members) and scanned with `findLeakedInternalFields`. No public field is added for the mock or for the brand. Types the canonical docs call "proposed contracts" and the package does not yet hold (a brief, a Director job, a refinement intent, final availability) are **app-local, versioned `mock-studio.*`** types in SM0 and SM1, marked as mock-only proposals.
 8. **Identity is simulated and kept apart.** The mock session is an opaque, random, HttpOnly capability id, with its own cookie name and value space. It is never accepted by any other route, and no other cookie is accepted here. It is not signed, so no secret or key is introduced. A visible "Sign in (simulation)" control inside the frame sets it. Real issuer-plus-subject identity, the central SSO round trip and per-domain redirects are M1b and are not touched. The mock never reads a verified session and never writes a profile.
 9. **Satellite scope on everything.** Every mock record, idempotency scope and quote id is keyed by `storefrontId` (section 5). A project made under one brand is `NOT_FOUND` under another.
-10. **Lanes.** Not granted: dependencies and `package-lock.json`, `packages/contracts/**`, `packages/shared/**`, `packages/db/**`, `packages/commerce/**`, `security/**`, `scripts/security/**`, `.github/workflows/**`, protected files (including `docs/technical/20-acceptance-matrix.md`), `MILESTONE-PROGRESS.md`, the registry, `docs/technical/00`–`25` and the reference contracts, and any migration journal or advisory-lock key. Granted on request (section 12): ADR-0025 and the commented key name `M6A_STUDIO_MOCK` in `.env.example` (SM0 only). Everything else lives under the paths each step lists inside `apps/web`, `scripts/browser-*.mjs` (SM8) and `docs/implementation`.
+10. **Lanes.** Not granted: dependencies and `package-lock.json`, `packages/contracts/**`, `packages/shared/**`, `packages/db/**`, `packages/commerce/**`, `security/**`, `scripts/security/**`, `.github/workflows/**`, protected files (including `docs/technical/20-acceptance-matrix.md`), `MILESTONE-PROGRESS.md`, the registry, `docs/technical/00`–`25` and the reference contracts, and any migration journal or advisory-lock key. Granted on request (section 12): ADR-0026 and the commented key name `M6A_STUDIO_MOCK` in `.env.example` (SM0 only). Everything else lives under the paths each step lists inside `apps/web`, `scripts/browser-*.mjs` (SM8) and `docs/implementation`.
 11. **Stop and escalate** (AGENTS.md): any need for a numeric business value; a new dependency; a contract change; a workflow or security-policy change; anything that would make a mock screen look like a live paid service; a rights, region, payment or print gate that the mock appears to decide; a conflict with a canonical chapter; a file outside the step's list.
 
 ## 3. Cloud-sandbox facts (verbatim block for every brief)
@@ -78,7 +80,7 @@ If A or C is chosen, the coordinator records the decision in the registry decisi
 | F10 | Serverless instances do not share memory. A store held in memory gives reconnect and idempotency inside one process only | M6a's evidence runs in one process (`unit` and `browser` jobs), which is enough for doc 15's "idempotent reconnect" at mock level. It is **not enough for a hosted demo**. The mock therefore stays off every deployment until a durable adapter exists (Q4) |
 | F11 | Existing styles: global `globals.css` and `missing-piece.css` hold `.studio-surface` and `.st-page`; a brand look is scoped by `data-brand` | Each UI step ships its own stylesheet and does not edit `globals.css` (section 6, file ownership) |
 
-## 5. Design decisions (proposed content of ADR-0025)
+## 5. Design decisions (proposed content of ADR-0026)
 
 **D1 Port and adapters.** The Studio is a `StudioPort` (typed commands in, `StudioScreenV1` out) with one adapter in this milestone, the mock engine. The UI and the routes depend only on the port, so M6b adds a real adapter without touching a screen. The doc-16 endpoint paths are used for the mock routes, so the client code is the client code of the real thing.
 
@@ -179,9 +181,9 @@ No step touches `packages/**`, `.github/**`, `security/**`, `scripts/security/**
 
 ## 7. Step briefs
 
-Each brief is pasted to a worker **together with sections 2 and 3**. The worker reads `AGENTS.md`, the registry, [doc 21](../technical/21-studio-ux-screen-contract.md), [22](../technical/22-canonical-state-machines.md), [18](../technical/18-ui-routes-and-state.md), the relevant rows of [16](../technical/16-api-contracts.md) and [25](../technical/25-route-api-event-domain-matrix.md), the contract files named in F1, `apps/web/src/brands/README.md`, and ADR-0025 once SM0 has merged.
+Each brief is pasted to a worker **together with sections 2 and 3**. The worker reads `AGENTS.md`, the registry, [doc 21](../technical/21-studio-ux-screen-contract.md), [22](../technical/22-canonical-state-machines.md), [18](../technical/18-ui-routes-and-state.md), the relevant rows of [16](../technical/16-api-contracts.md) and [25](../technical/25-route-api-event-domain-matrix.md), the contract files named in F1, `apps/web/src/brands/README.md`, and ADR-0026 once SM0 has merged.
 
-**Common exit criteria.** `npm ci`; `npm run lint`; `npm run typecheck`; `npm test`; `npm run security:audit`; `npm run smoke:security`; `npm run build:web` for any step that adds a route or page. The PR body: the ADR-0025 section, the file list against section 6, security notes, API examples for new routes (request, response, rejection), screenshots at 390 and 1440 for UI steps, flags unchanged, and an evidence table with an explicit **NOT RUN** column citing the CI job and test lines for what only CI shows. No test is skipped, filtered or loosened.
+**Common exit criteria.** `npm ci`; `npm run lint`; `npm run typecheck`; `npm test`; `npm run security:audit`; `npm run smoke:security`; `npm run build:web` for any step that adds a route or page. The PR body: the ADR-0026 section, the file list against section 6, security notes, API examples for new routes (request, response, rejection), screenshots at 390 and 1440 for UI steps, flags unchanged, and an evidence table with an explicit **NOT RUN** column citing the CI job and test lines for what only CI shows. No test is skipped, filtered or loosened.
 
 ### SM0 — Foundation
 **Goal.** Make the mock safe to build on: the decision record, the closure switch, the scope type, the golden fixtures and the isolation test.
@@ -267,7 +269,7 @@ Same boundary rules as SM3a for the remaining routes. Extra tests: authorize rep
 | No simulated paid operation disguised as production | frame on every screen; no currency; no "generated" wording on house art; closure switch tests; static isolation; noindex | `unit`, `browser` |
 | Mobile and screen-level coverage | SM4 to SM7 render tests per screen; SM8 widths, text zoom, keyboard, reduced motion, axe | `unit`, `browser` |
 
-**Case coverage.** In scope: `CF-01` to `CF-27`, `CF-29`, `CF-30`, `CF-32` and the six derived cases of doc 24. Out of scope here and left `NOT_RUN`: `CF-28` (staff RBAC, M8a) and `CF-31` (visual approval versus backend acceptance, a documentation statement SM9 repeats in the evidence record). From the recovery inventory: `PE6-01`, `02`, `08` to `13`, `17`, `19`, `21` and `23` are in scope; the customer half of `PE6-25` (no staff, refund or evidence fields in a customer projection) is in scope; `PE6-18`, `PE6-24` and the staff half of `PE6-25` need M8a; `PE6-03` to `07`, `14` to `16`, `20` and `22` belong to the editor, account and commerce milestones. SM0 writes the full table into ADR-0025 and SM9 turns it into status rows with CI evidence.
+**Case coverage.** In scope: `CF-01` to `CF-27`, `CF-29`, `CF-30`, `CF-32` and the six derived cases of doc 24. Out of scope here and left `NOT_RUN`: `CF-28` (staff RBAC, M8a) and `CF-31` (visual approval versus backend acceptance, a documentation statement SM9 repeats in the evidence record). From the recovery inventory: `PE6-01`, `02`, `08` to `13`, `17`, `19`, `21` and `23` are in scope; the customer half of `PE6-25` (no staff, refund or evidence fields in a customer projection) is in scope; `PE6-18`, `PE6-24` and the staff half of `PE6-25` need M8a; `PE6-03` to `07`, `14` to `16`, `20` and `22` belong to the editor, account and commerce milestones. SM0 writes the full table into ADR-0026 and SM9 turns it into status rows with CI evidence.
 
 **Cannot run in the sandbox.** Firefox and WebKit (CI only). Everything else runs locally and on CI; only the CI result counts as evidence for the record.
 
@@ -304,25 +306,26 @@ No row is claimed PASSED. The M1b and M3 rows do not move.
 
 | Resource | Requested | Notes |
 |---|---|---|
-| ADR number | **ADR-0025** (or the next free number) for "M6a mock Studio boundary" | One ADR, with a section per step (founder rule of 2026-11-28 for F2). Not allocated by this plan |
+| ADR number | **ADR-0026**, allocated by the coordinator on 2026-12-03 for "M6a mock Studio boundary" (the storefront id tag took ADR-0025 and M8a ADR-0027) | One ADR, with a section per step (founder rule of 2026-11-28 for F2). Recorded in the registry by the coordinator's records PR, not by this plan |
 | Migration journal | **none** | No migration in M6a |
-| Advisory-lock key | **none** | |
+| Advisory-lock key | **none** | Key 9 is held, not requested, for a later durable-studio journal (deferred item a); 5 is M4's commerce journal, 6 M5's production journal and 8 M8a's support journal |
 | `.env.example` | one **commented key name**, `M6A_STUDIO_MOCK`, no value (SM0, root grant) | Not a `VYNVORI_*` key |
 | `packages/contracts` | none | The promotion of mock types is a later root PR (M6b) |
 | `packages/shared` | none | `featureDefaults` unchanged |
 | Dependencies and lockfile | none | Uses `next`, `react`, `zod` and `node:test` already in the workspace |
-| CI workflow | none | `browser-web.mjs` calls sibling scripts; the server switch is set in the script's child environment, not in the workflow (pending Q3) |
+| CI workflow | none | `browser-web.mjs` calls sibling scripts; the server switch is set in the script's child environment, not in the workflow (pending Q3). The file has one owner per wave and SM8 is first (reconciliation C-13) |
+| Smoke-script allowlist | none expected | `scripts/security-smoke.mjs` limits `fetch(` in `.ts` and `.tsx` to listed files. SM4 to SM7 each confirm at step start whether the screen needs an entry; if so it is a root RESOURCE REQUEST (C-13) |
 | Worker slots | up to five at once after SM0; the engine chain and route chain are serial | Within the sliding window; the coordinator decides how many run |
 
-**Deferred and not requested now (so they are not lost).** (a) A durable Studio store for hosted walkthroughs: a new `packages/db/studio-migrations/` journal, `0001`, its advisory-lock key (5 is unassigned), an ADR, the identity canary, and `storefront_id` on projects, quotes, orders and QA items from the first migration. It needs the founder's go and the M1b gate. (b) A ledger migration number (`0008` is unallocated) if quotes and reservations must carry `storefront_id`; the satellite verdict's storefront-tag step. (c) The contracts PR for the app-local types. (d) The ADR-0012 amendment per new domain, at deployment of a second domain.
+**Deferred and not requested now (so they are not lost).** (a) A durable Studio store for hosted walkthroughs: a new `packages/db/studio-migrations/` journal, `0001`, its advisory-lock key (key 9 is held for it; 5, 6 and 8 belong to M4, M5 and M8a), an ADR, the identity canary, and `storefront_id` on projects, quotes, orders and QA items from the first migration. It needs the founder's go and the M1b gate. (b) A ledger migration if quotes and reservations must carry `storefront_id` (the satellite verdict's storefront-tag step): ledger `0008` is allocated to M7 S10, `0009` to S11, `0010` to S12 and `0011` to M8a SA6, so this one comes after `0011` (proposed `0012`, reconciliation G-07), as its own step. (c) The contracts PR for the app-local types. (d) The ADR-0012 amendment per new domain, at deployment of a second domain.
 
 ## 13. Open questions for the founder
 
 Defaults are what the plan assumes if the founder says nothing. Q1 blocks everything; Q3 blocks only SM8.
 
-- **Q1 (section 0). Lift W2 for M6a, mock only?** Options A, B, C above. **Recommend A.**
+- **Q1 (section 0; Q-01 in the reconciliation). Lift W2 for M6a, mock only?** Options A, B, C above. **Decided 2026-12-03: A, lifted (founder).**
 - **Q2. Sample numbers in quote screens.** The insufficient-funds, top-up and held-versus-settled cases need whole-unit numbers. **Default:** labelled "Sample amount", no currency, no rate, in one `SYNTHETIC_*` module. Alternative: placeholder slots only, as the catalogue does for prices, which weakens ACC-UXC-03 and ACC-UXC-02.
-- **Q3. Browser job with the mock switch on.** The 2026-11-03 ruling approved flags-OFF scenarios only. The mock needs no database or cloud, only a second server started by the script with a non-`VYNVORI_` switch. **Default:** allowed (no workflow change). If not, SM8 shrinks to render checks on fixtures and the journey runs only in `unit`.
+- **Q3 (Q-13 in the reconciliation). Browser job with the mock switch on.** The 2026-11-03 ruling approved flags-OFF scenarios only. The mock needs no database or cloud, only a second server started by the script with a non-`VYNVORI_` switch. **Default:** allowed (no workflow change). If not, SM8 shrinks to render checks on fixtures and the journey runs only in `unit`.
 - **Q4. Durable state and hosted walkthroughs.** **Default:** none; the mock stays local and CI only, and no deployment gets `M6A_STUDIO_MOCK`. A hosted walkthrough needs a durable adapter (deferred item a) or a founder-run local demo.
 - **Q5. Where do the new types live?** **Default:** app-local `mock-studio.*`; the coordinator promotes them to `packages/contracts` in a root PR when M6b starts.
 - **Q6. Shared-wallet wording.** The founder chose visibly linked brands and one wallet. **Default:** the mock wallet is a fixture and the Studio says nothing about cross-brand credits until the real wallet exists; the "powered by" credit stays as in `main`.
@@ -333,6 +336,8 @@ Defaults are what the plan assumes if the founder says nothing. Q1 blocks everyt
 
 ## 14. Plan review log
 
-**Revision 1 (this document).** First draft, docs only, written from `main` @ `b3239f8` by reading `AGENTS.md`, the registry, the progress ledger, docs 05, 15, 16, 17, 18, 21, 22, 24 and 25, the contracts package, the existing web code the mock touches (`app/studio`, `brands`, `lib/seo`, `server/composition-runtime.ts`), the M3 and M7 plans, and the project's satellite verdict and CMS decision. **No adversarial review, coordinator review or founder review has happened yet.** The coordinator should run an independent plan review (the M7 plan's revisions 2 and 4 are the model) before the founder is asked to approve. Findings from it are appended here as revision 2.
+**Revision 1 (this document).** First draft, docs only, written from `main` @ `b3239f8` by reading `AGENTS.md`, the registry, the progress ledger, docs 05, 15, 16, 17, 18, 21, 22, 24 and 25, the contracts package, the existing web code the mock touches (`app/studio`, `brands`, `lib/seo`, `server/composition-runtime.ts`), the M3 and M7 plans, and the project's satellite verdict and CMS decision. **No adversarial review, coordinator review or founder review has happened yet.** The coordinator should run an independent plan review (the M7 plan's revisions 2 and 4 are the model) before the founder is asked to approve. Findings from it are appended here as a later revision.
+
+**Revision 2 (2026-12-03).** Applied the M6a row of section 6 of Plans-Reconciliation-2026-12.md and recorded the founder's gate decision (see the record at the top). Docs only; the SM0 text was left untouched on purpose. No review was run.
 
 _Founder review outcome: pending._
