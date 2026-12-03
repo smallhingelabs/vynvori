@@ -153,9 +153,9 @@ export function compositionService(store: CompositionStore, storage: Composition
    * concurrent request gets `busy` and never calls the scanner. `busy` with a lease that has passed (both clocks, checked by the store)
    * is closed as `unknown(lease_expired)` only when `expireIfLapsed` is set, i.e. on an explicit rescan request, never automatically;
    * that request does NOT also start a new call. If access is lost while the scanner runs (the guest draft expired or was claimed),
-   * the result cannot be recorded through that access: it is dropped, the attempt stays open until its lease passes, the asset stays
-   * `pending` (fail-closed) and the caller gets NOT_FOUND. The new owner recovers with two explicit requests after the lease: one
-   * closes the attempt as `unknown`, the next starts a new, rate-limited scan.
+   * the caller gets NOT_FOUND, but the store still records the answer against the attempt this request reserved (ADR-0022, "Access
+   * lost during a scan", M3-F3a), so the call that was paid for is not repeated. An answer for an attempt that has since been closed
+   * is dropped.
    */
   async function scanPending(id: string, asset: AssetRecord, access: CompositionAccess, supplied: Uint8Array | undefined, expireIfLapsed: boolean): Promise<ArtifactScanStatus> {
     const { timeoutMs, leaseMs } = scanLimits(), port = config.scanPort;

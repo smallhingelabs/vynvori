@@ -49,6 +49,17 @@ const isPositiveInteger = (value: unknown): value is number => typeof value === 
 /** Policy maxima that are compared in JavaScript (not cast to a PostgreSQL integer): any positive safe integer. Unset or zero is never "unlimited". */
 const isSafePositive = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 const isReason = (value: unknown): value is string => typeof value === "string" && value.length <= SCAN_TEXT_MAX && reasonCodePattern.test(value);
+/**
+ * Storefront tag (ADR-0025): the same shape the brand registry requires of a brand id and the 0003 CHECK constraints enforce.
+ * Information for QA visibility only. This helper decides nothing about access; whether the id names a REGISTERED brand is the
+ * caller's job (the registry lives in the web app). Omitted or `null` is an untagged row; any other shape is a programming error.
+ */
+const storefrontPattern = /^[a-z][a-z0-9-]{1,30}$/;
+function storefrontTag(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || !storefrontPattern.test(value)) invalid("storefront id");
+  return value;
+}
 /** Programming errors (malformed ids, unset or non-positive policy, a lease or expiry not after `now`) throw. Nothing defaults. */
 function invalid(what: string): never { throw new RangeError(`composition store: invalid ${what}`); }
 function assertScanResult(result: ScanResultEvent): void {
@@ -69,10 +80,11 @@ const record = (row: Row): CompositionRecord => ({
   sceneSha256: row.draft_scene_sha256, draftRevision: row.draft_revision, currentVersionId: row.current_version_id,
   currentVersionSceneSha256: row.current_version_scene_sha256 ?? null, printProfileId: row.print_profile_id, printProfileVersion: row.print_profile_version,
   createdAt: row.created_at, updatedAt: row.updated_at, guestExpiresAt: row.owner_user_id ? null : row.guest_expires_at ?? null,
+  storefrontId: row.storefront_id ?? null,
 });
 const asset = (row: Row): AssetRecord => {
   if (!isScanStatus(row.scan_status)) throw new Error("asset row read without its scan status"); // every asset query joins the status
-  return { id: row.id, compositionId: row.composition_id, sha256: row.sha256, mime: row.mime, byteSize: row.byte_size, widthPx: row.width_px, heightPx: row.height_px, objectKey: row.object_key, createdAt: row.created_at, scanStatus: row.scan_status };
+  return { id: row.id, compositionId: row.composition_id, sha256: row.sha256, mime: row.mime, byteSize: row.byte_size, widthPx: row.width_px, heightPx: row.height_px, objectKey: row.object_key, createdAt: row.created_at, scanStatus: row.scan_status, storefrontId: row.storefront_id ?? null };
 };
 const version = (row: Row): VersionRecord => ({
   id: row.id, compositionId: row.composition_id, versionNo: row.version_no, scene: CompositionSceneV1Schema.parse(row.scene), sceneSha256: row.scene_sha256,
@@ -181,6 +193,35 @@ export function compositionStore(pool: Pool): CompositionStore {
       event.scannerId ?? null, event.engineVersion ?? null, event.definitionsVersion ?? null, event.evidenceRef ?? null, event.reasonCode ?? null, now]);
     return scanEvent(inserted.rows[0]);
   }
+  /** Closes `attemptId` (which must be open) and appends its result event. `row` was read under the asset lock the caller holds. */
+  async function closeAttemptWithResult(tx: CompositionTx, row: Row, now: Date, attemptId: string, result: ScanResultEvent): Promise<ScanTransitionOutcome> {
+    if (!(await openAttempt(tx, row.composition_id, row.id, attemptId))) return rejected("attempt_not_open", row);
+    if (!SCAN_EDGES[row.scan_status as ArtifactScanStatus].includes(result.toStatus)) return rejected("illegal_transition", row);
+    await tx.query(`UPDATE ${S}.asset_scan_attempts SET finished_at=$2, outcome='completed' WHERE attempt_id=$1 AND finished_at IS NULL`, [attemptId, now]);
+    const event = result.toStatus === "unknown"
+      ? await appendEvent(tx, row, now, { toStatus: "unknown", attemptId, scannerId: result.scannerId ?? null, reasonCode: result.reasonCode })
+      : await appendEvent(tx, row, now, { toStatus: result.toStatus, attemptId, scannerId: result.scannerId, engineVersion: result.engineVersion, definitionsVersion: result.definitionsVersion, evidenceRef: result.evidenceRef, reasonCode: result.reasonCode ?? null });
+    return { status: "recorded", event };
+  }
+  /**
+   * The scanner's answer for an attempt whose caller has since lost access (guest expired or claimed mid-scan; ADR-0022 "Access lost
+   * during a scan"). Authority is the OPEN attempt itself: `openScanAttempt` created it only for a caller that passed the access
+   * predicate, and its id is a server-generated random UUID that no response, event or history exposes while the attempt is open. So
+   * an id that names no open attempt on this exact (composition, asset) writes nothing and takes no lock. Whatever happens here, the
+   * outcome is `not_found`: the caller whose access is gone learns neither the result nor that anything was recorded.
+   */
+  async function recordAfterAccessLoss(compositionId: string, assetId: string, now: Date, attemptId: string, result: ScanResultEvent): Promise<{ status: "not_found" }> {
+    if (!isId(compositionId) || !isId(assetId)) return { status: "not_found" };
+    await transaction(async tx => {
+      if (!(await openAttempt(tx, compositionId, assetId, attemptId))) return; // unknown, foreign or already-closed attempt: nothing to record, no lock taken
+      await lockAsset(tx, compositionId, assetId);
+      const row = (await tx.query(`${ASSET} WHERE a.composition_id=$1 AND a.id=$2`, [compositionId, assetId])).rows[0];
+      if (!row) return;
+      // The same checks as the access path, re-read under the lock: the attempt must still be open and the edge legal.
+      await closeAttemptWithResult(tx, row, now, attemptId, result);
+    });
+    return { status: "not_found" };
+  }
   const rejected = (reason: "attempt_not_open" | "lease_active" | "illegal_transition", row: Row): ScanTransitionOutcome => ({ status: "rejected", reason, scanStatus: row.scan_status });
   /** Every redeem condition, shared verbatim by validate (SELECT) and consume (UPDATE ... WHERE). Aliases: g grant, a asset, c composition. */
   function grantConditions(compositionId: string, assetId: string, access: CompositionAccess, now: Date, tokenHash: string, params: unknown[]): string {
@@ -208,19 +249,21 @@ export function compositionStore(pool: Pool): CompositionStore {
     async createGuest(input) {
       if (!isSafePositive(input?.liveGuestDraftsMax)) invalid("live guest cap");
       if (!isDate(input.now)) invalid("time");
+      const storefrontId = storefrontTag(input.storefrontId);
       return transaction(async client => {
         // Count, decision and both inserts under one global lock: concurrent creators serialise here, so the cap cannot be overshot.
         await lockLiveGuestCap(client);
         if (await liveGuestDrafts(client, input.now) >= input.liveGuestDraftsMax) return { status: "cap_reached" as const };
         await client.query(`INSERT INTO ${I}.guest_drafts(id,capability_hash,expires_at) VALUES($1,$2,$3)`, [input.id, input.capabilityHash, input.guestExpiresAt]);
-        await client.query(`INSERT INTO ${S}.compositions(id,guest_draft_id,product_family,print_profile_id,print_profile_version,lifecycle_state,draft_scene,draft_scene_sha256)
-          VALUES($1,$1,$2,$3,$4,$5,$6,$7)`, [input.id, input.scene.productFamily, input.scene.printProfileId, input.scene.printProfileVersion, input.state, JSON.stringify(input.scene), input.sceneSha256]);
+        await client.query(`INSERT INTO ${S}.compositions(id,guest_draft_id,product_family,print_profile_id,print_profile_version,lifecycle_state,draft_scene,draft_scene_sha256,storefront_id)
+          VALUES($1,$1,$2,$3,$4,$5,$6,$7,$8)`, [input.id, input.scene.productFamily, input.scene.printProfileId, input.scene.printProfileVersion, input.state, JSON.stringify(input.scene), input.sceneSha256, storefrontId]);
         return { status: "created" as const, record: (await read(client, input.id, { kind: "guest", capabilityHash: input.capabilityHash }, input.now))! };
       }) satisfies Promise<CreateGuestOutcome>;
     },
     async createOwned(input) {
-      await pool.query(`INSERT INTO ${S}.compositions(id,owner_user_id,product_family,print_profile_id,print_profile_version,lifecycle_state,draft_scene,draft_scene_sha256)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, [input.id, input.ownerUserId, input.scene.productFamily, input.scene.printProfileId, input.scene.printProfileVersion, input.state, JSON.stringify(input.scene), input.sceneSha256]);
+      const storefrontId = storefrontTag(input.storefrontId); // validated before any write
+      await pool.query(`INSERT INTO ${S}.compositions(id,owner_user_id,product_family,print_profile_id,print_profile_version,lifecycle_state,draft_scene,draft_scene_sha256,storefront_id)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [input.id, input.ownerUserId, input.scene.productFamily, input.scene.printProfileId, input.scene.printProfileVersion, input.state, JSON.stringify(input.scene), input.sceneSha256, storefrontId]);
       return (await read(pool, input.id, { kind: "owner", userId: input.ownerUserId }, new Date()))!;
     },
     get: (id, access, now) => read(pool, id, access, now),
@@ -259,8 +302,10 @@ export function compositionStore(pool: Pool): CompositionStore {
         const totals = (await tx.query(`SELECT count(*)::integer AS n, COALESCE(sum(byte_size), 0)::text AS bytes FROM ${S}.assets WHERE composition_id=$1`, [id])).rows[0];
         if (totals.n >= quota.maxAssets || Number(totals.bytes) + value.byteSize > quota.maxBytes) return { status: "quota_exceeded" as const };
         // A row this statement inserted has no scan event yet: its status is "pending" by definition (ADR-0022 D3).
-        const inserted = (await tx.query(`INSERT INTO ${S}.assets(id,composition_id,kind,object_key,sha256,mime,byte_size,width_px,height_px)
-          VALUES($1,$2,'customer_original',$3,$4,$5,$6,$7,$8) ON CONFLICT (composition_id, sha256) DO NOTHING RETURNING *, 'pending'::text AS scan_status`,
+        // The storefront tag is copied from the composition inside this statement (ADR-0025), never taken from the caller; the 0003 trigger re-verifies it.
+        const inserted = (await tx.query(`INSERT INTO ${S}.assets(id,composition_id,kind,object_key,sha256,mime,byte_size,width_px,height_px,storefront_id)
+          SELECT $1,$2,'customer_original',$3,$4,$5,$6,$7,$8,c.storefront_id FROM ${S}.compositions c WHERE c.id=$2
+          ON CONFLICT (composition_id, sha256) DO NOTHING RETURNING *, 'pending'::text AS scan_status`,
           [value.id, id, value.objectKey, value.sha256, value.mime, value.byteSize, value.widthPx, value.heightPx])).rows[0];
         if (inserted) return { status: "inserted" as const, asset: asset(inserted) };
         const raced = (await tx.query(`${ASSET} WHERE a.composition_id=$1 AND a.sha256=$2`, [id, value.sha256])).rows[0]; // a writer outside the lock won
@@ -337,16 +382,12 @@ export function compositionStore(pool: Pool): CompositionStore {
       if (!isId(input?.attemptId)) invalid("attempt id");
       if (!isDate(now)) invalid("time");
       assertScanResult(input.result);
-      return underAssetLock(compositionId, assetId, access, now, async (tx, row) => {
-        if (!(await openAttempt(tx, compositionId, assetId, input.attemptId))) return rejected("attempt_not_open", row);
-        const result = input.result;
-        if (!SCAN_EDGES[row.scan_status as ArtifactScanStatus].includes(result.toStatus)) return rejected("illegal_transition", row);
-        await tx.query(`UPDATE ${S}.asset_scan_attempts SET finished_at=$2, outcome='completed' WHERE attempt_id=$1 AND finished_at IS NULL`, [input.attemptId, now]);
-        const event = result.toStatus === "unknown"
-          ? await appendEvent(tx, row, now, { toStatus: "unknown", attemptId: input.attemptId, scannerId: result.scannerId ?? null, reasonCode: result.reasonCode })
-          : await appendEvent(tx, row, now, { toStatus: result.toStatus, attemptId: input.attemptId, scannerId: result.scannerId, engineVersion: result.engineVersion, definitionsVersion: result.definitionsVersion, evidenceRef: result.evidenceRef, reasonCode: result.reasonCode ?? null });
-        return { status: "recorded" as const, event };
-      });
+      const outcome = await underAssetLock(compositionId, assetId, access, now, (tx, row) => closeAttemptWithResult(tx, row, now, input.attemptId, input.result));
+      if (outcome.status !== "not_found") return outcome;
+      // ADR-0022 "Access lost during a scan": the caller no longer passes the access predicate (guest expired or claimed while the
+      // scanner ran). The scanner was already called, so its answer is recorded under the attempt this request reserved, then the
+      // caller still gets `not_found` and learns nothing. Without this, the next explicit request would call the scanner again.
+      return recordAfterAccessLoss(compositionId, assetId, now, input.attemptId, input.result);
     },
     async expireScanAttempt(compositionId, assetId, access, now, input) {
       if (!isId(input?.attemptId)) invalid("attempt id");

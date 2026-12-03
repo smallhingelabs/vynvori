@@ -73,7 +73,7 @@ export interface FindOrphanedReservationsOptions {
   readonly olderThan: Date;
 }
 
-// ---- trigger manifest: the exact set of triggers migrations 0002-0007 leave on vynvori_ledger tables -------------------------
+// ---- trigger manifest: the exact set of triggers migrations 0002-0008 leave on vynvori_ledger tables -------------------------
 
 /** Compact trigger shape: B|A (before/after), then the events I U D T. T is a statement trigger; everything else is per row. */
 type Shape = "BI" | "BU" | "BD" | "BT" | "BUD" | "AI";
@@ -107,6 +107,8 @@ const EXPECTED_TRIGGERS: readonly TriggerSpec[] = [
   trg("refinement_slots", "refinement_slots_no_delete", "reject_mutation", "BD"), trg("refinement_slots", "refinement_slots_no_truncate", "reject_mutation", "BT"),
   own("refinement_slots", "insert_guard", "BI"), own("refinement_slots", "update_guard", "BU"),
   ...immutable("refinement_slot_events"), own("refinement_slot_events", "bind", "BI"), own("refinement_slot_events", "apply", "AI"), own("refinement_slot_events", "check_complete", "AI", true),
+  // 0008
+  own("ledger_commands", "definer_kinds_guard", "BI"), own("credit_reservations", "workflow_ref_guard", "BU"),
 ];
 /** pg_trigger.tgtype bits: ROW 1, BEFORE 2, INSERT 4, DELETE 8, UPDATE 16, TRUNCATE 32. */
 function tgtypeOf(shape: Shape): number {
@@ -114,12 +116,20 @@ function tgtypeOf(shape: Shape): number {
   return (events.includes("T") ? 0 : 1) | (shape[0] === "B" ? 2 : 0) | (events.includes("I") ? 4 : 0) | (events.includes("D") ? 8 : 0) | (events.includes("U") ? 16 : 0) | (events.includes("T") ? 32 : 0);
 }
 /** The only definer-rights functions the migrations create (privilege model B); every other function is invoker-rights. */
-const EXPECTED_DEFINERS: ReadonlySet<string> = new Set(["ledger_entries_apply_to_wallet", "ledger_entries_apply_to_reservation", "ledger_package_events_apply", "refinement_slot_events_apply"]);
+const EXPECTED_DEFINERS: ReadonlySet<string> = new Set([
+  "ledger_entries_apply_to_wallet", "ledger_entries_apply_to_reservation", "ledger_package_events_apply", "refinement_slot_events_apply",
+  // 0008: the five command functions (ADR-0021 S10). ledger_command_begin and ledger_command_record are invoker-rights helpers, not definers.
+  "ledger_command_authorize", "ledger_command_dispatch", "ledger_command_release", "ledger_command_settle", "ledger_command_hold",
+]);
 
-/** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0007 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
+/** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0008 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
 const EXPECTED_FUNCTION_BODIES: Readonly<Record<string, string>> = {
   credit_reservations_check_insert: "ecbee574c173b2ca418c5d84eb289f94", credit_reservations_check_not_pending: "1e598dfe39d4ca05d30aff23133f9842",
-  credit_reservations_update_guard: "e8a0d49c95c51e1a0a11661de2cee5d6", ledger_authorizations_check_complete: "44d0abc587332e5ee082cdcb69fd707c",
+  credit_reservations_update_guard: "e8a0d49c95c51e1a0a11661de2cee5d6", credit_reservations_workflow_ref_guard: "37ad2e59429949088231106ef11e02d3",
+  ledger_command_authorize: "ce5da2eb2edaf99b934cf48770df464b", ledger_command_begin: "6ea54609ab9116dbb47559132eb1e931",
+  ledger_command_dispatch: "b9a885aa5ad4255a5ee5e1ff65e157c1", ledger_command_hold: "640898cb691dc4651f29b9d6164c896e",
+  ledger_command_record: "bb0ba2e317824f463a7454c2626fcde9", ledger_command_release: "49f6e3dbcca9191cc78c06b6b90ffb1b",
+  ledger_command_settle: "8d1a8ec46aa16097ae70f060dd99d7a2", ledger_commands_definer_kinds_guard: "93bc34cf560d195ca6b9246ba62913f7", ledger_authorizations_check_complete: "44d0abc587332e5ee082cdcb69fd707c",
   ledger_authorizations_check_insert: "6f73686ea8cc955bb906a80abded30fd", ledger_entries_apply_to_reservation: "d56fd7686b9f70e9cd52ad7d2c907db8",
   ledger_entries_apply_to_wallet: "17d47ba36c2232b5eff071ee7ade091d", ledger_entries_bind_reservation: "af64b78049cb923e3c18d45f8402744e",
   ledger_entries_check_command: "e9443d4703633220c760dbc2e55b7996", ledger_package_edge_allowed: "f52967761a6ea8a34b273de81937294d",
