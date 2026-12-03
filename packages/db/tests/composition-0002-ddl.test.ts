@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { Client } from "pg";
+import { Client, Pool } from "pg";
 import { EMPTY_SYNTHETIC_SCENE, SYNTHETIC_PREVIEW_PROFILE } from "@vynvori/contracts";
 import { applyCompositionMigrations, compositionMigrationPlan, CompositionMigrationError } from "../src/composition-migrations";
 import { compositionStore } from "../src/composition-store";
@@ -81,7 +81,7 @@ test("M3 0002 DDL: lifecycle, immutability, rate buckets, locks and rollback in 
   try {
     await t.test("0002 is pinned and replay applies nothing; journal drift on 0002 is rejected", async () => {
       const plan = compositionMigrationPlan();
-      assert.equal(plan.migrations.length, 3);
+      assert.equal(plan.migrations.length, 4);
       assert.equal(plan.migrations[1]!.file, "0002_asset_access_and_limits.sql");
       const expected = { database: databaseFor("ddl"), role: "synthetic", planSha256: plan.digest };
       assert.equal((await applyCompositionMigrations(client, expected)).applied, 0);
@@ -302,7 +302,7 @@ test("M3 0002 DDL: lifecycle, immutability, rate buckets, locks and rollback in 
 
     await t.test("0003 is pinned third, its SQL is additive-only, and existing rows are neither backfilled nor given a default", async () => {
       const plan = compositionMigrationPlan();
-      assert.equal(plan.migrations.length, 3);
+      assert.equal(plan.migrations.length, 4);
       assert.equal(plan.migrations[2]!.file, "0003_storefront_tag.sql");
       const stripped = readFileSync(new URL("../composition-migrations/0003_storefront_tag.sql", import.meta.url), "utf8").replace(/--.*$/gm, "");
       assert.doesNotMatch(stripped, /\b(GRANT|REVOKE|DROP|TRUNCATE|DELETE\s+FROM|INSERT\s+INTO|DEFAULT|NOT\s+NULL)\b/i, "additive only: no grants, drops, truncates, writes, defaults or NOT NULL");
@@ -428,16 +428,19 @@ test("M3 0002 DDL: lifecycle, immutability, rate buckets, locks and rollback in 
     await t.test("rollback: 0002 up -> down -> up works; 0002 down refuses with data in each guarded table", async () => {
       const down0002 = readFileSync(new URL("../composition-migrations/rollback/0002_asset_access_and_limits.down.sql", import.meta.url), "utf8");
       const down0003 = readFileSync(new URL("../composition-migrations/rollback/0003_storefront_tag.down.sql", import.meta.url), "utf8");
+      const down0004 = readFileSync(new URL("../composition-migrations/rollback/0004_guest_object_removals.down.sql", import.meta.url), "utf8");
       const plan = compositionMigrationPlan();
       const expected = { database: databaseFor("ddl"), role: "synthetic", planSha256: plan.digest };
 
       assert.equal((await q("SELECT to_regclass('vynvori_composition.asset_scan_events') AS r")).rows[0].r, "vynvori_composition.asset_scan_events");
       await assert.rejects(q(down0002), /a later migration is still applied/, "0002 cannot be rolled back while 0003 is applied");
+      await assert.rejects(q(down0003), /a later migration is still applied/, "0003 cannot be rolled back while 0004 is applied");
+      await q(down0004);
       await q(down0003);
       await q(down0002);
       assert.equal((await q("SELECT to_regclass('vynvori_composition.asset_scan_events') AS r")).rows[0].r, null);
       assert.equal((await q("SELECT 1 FROM vynvori_composition_migrations.applied WHERE file=$1", ["0002_asset_access_and_limits.sql"])).rows.length, 0);
-      assert.equal((await applyCompositionMigrations(client, expected)).applied, 2, "0002 and 0003 re-apply");
+      assert.equal((await applyCompositionMigrations(client, expected)).applied, 3, "0002, 0003 and 0004 re-apply");
       assert.equal((await q("SELECT to_regclass('vynvori_composition.asset_scan_events') AS r")).rows[0].r, "vynvori_composition.asset_scan_events");
 
       for (const seed of ["events", "attempts", "grants"] as const) {
@@ -452,6 +455,7 @@ test("M3 0002 DDL: lifecycle, immutability, rate buckets, locks and rollback in 
             [randomUUID(), hashOf(seed + ":token"), assetId, compositionId, hashOf(seed + ":principal")],
           );
         }
+        await q(down0004);
         await q(down0003); // out-of-order rollback is refused by its own guard; this loop proves the data guard
         await assert.rejects(q(down0002), /refusing rollback: scan events, scan attempts or download grants exist/);
       }
@@ -463,17 +467,19 @@ test("M3 0002 DDL: lifecycle, immutability, rate buckets, locks and rollback in 
       const down0001 = readFileSync(new URL("../composition-migrations/rollback/0001_composition_scene.down.sql", import.meta.url), "utf8");
       const down0002 = readFileSync(new URL("../composition-migrations/rollback/0002_asset_access_and_limits.down.sql", import.meta.url), "utf8");
       const down0003 = readFileSync(new URL("../composition-migrations/rollback/0003_storefront_tag.down.sql", import.meta.url), "utf8");
+      const down0004 = readFileSync(new URL("../composition-migrations/rollback/0004_guest_object_removals.down.sql", import.meta.url), "utf8");
       const plan = compositionMigrationPlan();
       const expected = { database: databaseFor("ddl"), role: "synthetic", planSha256: plan.digest };
 
       await assert.rejects(q(down0001), /a later migration is still applied/);
 
+      await q(down0004);
       await q(down0003);
       await q(down0002);
       await q(down0001);
       assert.equal((await q("SELECT to_regnamespace('vynvori_composition') AS ns")).rows[0].ns, null);
       assert.equal((await q("SELECT to_regnamespace('vynvori_composition_migrations') AS ns")).rows[0].ns, null);
-      assert.equal((await applyCompositionMigrations(client, expected)).applied, 3);
+      assert.equal((await applyCompositionMigrations(client, expected)).applied, 4);
       assert.equal((await q("SELECT to_regclass('vynvori_composition.asset_scan_events') AS r")).rows[0].r, "vynvori_composition.asset_scan_events");
     });
 
@@ -482,8 +488,10 @@ test("M3 0002 DDL: lifecycle, immutability, rate buckets, locks and rollback in 
       client = await freshCompositionDatabase("ddl");
       const down0002 = readFileSync(new URL("../composition-migrations/rollback/0002_asset_access_and_limits.down.sql", import.meta.url), "utf8");
       const down0003 = readFileSync(new URL("../composition-migrations/rollback/0003_storefront_tag.down.sql", import.meta.url), "utf8");
+      const down0004 = readFileSync(new URL("../composition-migrations/rollback/0004_guest_object_removals.down.sql", import.meta.url), "utf8");
       const plan = compositionMigrationPlan();
       const expected = { database: databaseFor("ddl"), role: "synthetic", planSha256: plan.digest };
+      await q(down0004);
       await q(down0003);
       await q(down0002); // leaves only 0001 applied
 
@@ -508,16 +516,18 @@ test("M3 0002 DDL: lifecycle, immutability, rate buckets, locks and rollback in 
       await client.end().catch(() => {});
       client = await freshCompositionDatabase("ddl");
       const down0001 = readFileSync(new URL("../composition-migrations/rollback/0001_composition_scene.down.sql", import.meta.url), "utf8");
+      await q(down0004);
       await q(down0003);
       await q(down0002);
       await q(down0001); // the repaired script also drops the now-empty journal schema
-      assert.equal((await applyCompositionMigrations(client, expected)).applied, 3);
+      assert.equal((await applyCompositionMigrations(client, expected)).applied, 4);
     });
 
     await t.test("rollback: 0003 is non-destructive (untagged data survives), refuses while tags exist unless exported, is session-scoped, and stays re-appliable", async () => {
       await client.end().catch(() => {});
       client = await freshCompositionDatabase("ddl");
       const down0003 = readFileSync(new URL("../composition-migrations/rollback/0003_storefront_tag.down.sql", import.meta.url), "utf8");
+      const down0004 = readFileSync(new URL("../composition-migrations/rollback/0004_guest_object_removals.down.sql", import.meta.url), "utf8");
       const plan = compositionMigrationPlan();
       const expected = { database: databaseFor("ddl"), role: "synthetic", planSha256: plan.digest };
       const count = async (table: string) => Number((await q(`SELECT count(*) AS n FROM vynvori_composition.${table}`)).rows[0].n);
@@ -527,6 +537,8 @@ test("M3 0002 DDL: lifecycle, immutability, rate buckets, locks and rollback in 
       // 1. Untagged data (as every row is before any writer supplies a tag): the rollback needs no confirmation and keeps every row.
       const plain = await makeAsset("rollback-0003-plain");
       assert.equal(await hasColumn(), 2);
+      await assert.rejects(q(down0003), /a later migration is still applied/, "0003 cannot be rolled back while 0004 is applied");
+      await q(down0004);
       await q(down0003);
       assert.equal(await hasColumn(), 0);
       assert.deepEqual(await triggers(), []);
@@ -536,12 +548,13 @@ test("M3 0002 DDL: lifecycle, immutability, rate buckets, locks and rollback in 
       assert.equal((await q("SELECT 1 FROM vynvori_composition.assets WHERE id=$1 AND composition_id=$2", [plain.assetId, plain.compositionId])).rows.length, 1, "the asset row is intact");
       assert.deepEqual((await q("SELECT file FROM vynvori_composition_migrations.applied ORDER BY file")).rows.map(r => r.file), ["0001_composition_scene.sql", "0002_asset_access_and_limits.sql"]);
       await assert.rejects(q(down0003), /0003_storefront_tag\.sql is not applied/, "a second run refuses cleanly");
-      assert.equal((await applyCompositionMigrations(client, expected)).applied, 1, "0003 re-applies");
+      assert.equal((await applyCompositionMigrations(client, expected)).applied, 2, "0003 and 0004 re-apply");
       assert.equal(await hasColumn(), 2);
 
       // 2. Tagged data: refused, with nothing dropped, until the operator states in this session that the tags were exported.
       const tagged = await compositionWith("rollback-0003-tagged", "memeskins");
       await assetWith(tagged, "rollback-0003-tagged", "memeskins");
+      await q(down0004); // 0004 first, so the 0003 guards below are the ones under test
       await assert.rejects(q(down0003), /refusing rollback: tagged rows exist/);
       await assert.rejects(q("SET vynvori.confirm_storefront_tag_drop = 'yes'; " + down0003), /refusing rollback: tagged rows exist/, "only the exact word 'exported' counts");
       assert.equal(await hasColumn(), 2, "a refused rollback drops nothing");
@@ -554,15 +567,127 @@ test("M3 0002 DDL: lifecycle, immutability, rate buckets, locks and rollback in 
       assert.equal(await count("compositions"), 2, "the rows are still there; only the tag column went");
       assert.equal(await count("assets"), 2);
       await q("RESET vynvori.confirm_storefront_tag_drop");
-      assert.equal((await applyCompositionMigrations(client, expected)).applied, 1, "0003 re-applies after a confirmed rollback");
+      assert.equal((await applyCompositionMigrations(client, expected)).applied, 2, "0003 and 0004 re-apply after a confirmed rollback");
       assert.equal((await q("SELECT count(*) AS n FROM vynvori_composition.compositions WHERE storefront_id IS NOT NULL")).rows[0].n, "0", "re-applied tags start untagged; the exported values are the operator's record");
 
       // 3. The confirmation is per session and does not leak: a new session without it is refused again.
+      await q(down0004);
       await q("SET vynvori.confirm_storefront_tag_drop = 'exported'");
       await compositionWith("rollback-0003-tagged-2", "vynvori");
       const other = extraClient(); await other.connect();
       try { await assert.rejects(other.query(down0003), /refusing rollback: tagged rows exist/); } finally { await other.end().catch(() => {}); }
       await q("RESET vynvori.confirm_storefront_tag_drop");
+    });
+
+    // ---- 0004 guest object removal markers (M3-F3b). Append-only evidence that an object was handled; no access decision reads it. ----
+    await t.test("0004 is pinned fourth, its SQL is additive-only (one new table, no grants, no writes), and replay applies nothing", async () => {
+      await client.end().catch(() => {});
+      client = await freshCompositionDatabase("ddl");
+      const plan = compositionMigrationPlan();
+      assert.equal(plan.migrations.length, 4);
+      assert.equal(plan.migrations[3]!.file, "0004_guest_object_removals.sql");
+      const expected = { database: databaseFor("ddl"), role: "synthetic", planSha256: plan.digest };
+      assert.equal((await applyCompositionMigrations(client, expected)).applied, 0);
+      const stripped = readFileSync(new URL("../composition-migrations/0004_guest_object_removals.sql", import.meta.url), "utf8").replace(/--.*$/gm, "");
+      assert.doesNotMatch(stripped, /\b(GRANT|REVOKE|DROP|TRUNCATE\s+vynvori|DELETE\s+FROM|INSERT\s+INTO|ALTER\s+TABLE|UPDATE\s+vynvori)\b/i, "additive only: no grants, drops, alterations or writes");
+      assert.equal((stripped.match(/CREATE\s+TABLE/gi) ?? []).length, 1);
+      assert.equal((stripped.match(/CREATE\s+TABLE\s+vynvori_composition\.asset_object_removals\b/gi) ?? []).length, 1);
+      assert.deepEqual((await q("SELECT file FROM vynvori_composition_migrations.applied ORDER BY file")).rows.map(r => r.file).slice(-1), ["0004_guest_object_removals.sql"]);
+    });
+
+    await t.test("0004 markers: outcome is one of three, an asset has at most one marker, the pair must name a real asset, and a marker is append-only", async () => {
+      const a = await makeAsset("removal-marker-a"), b = await makeAsset("removal-marker-b");
+      const mark = (assetId: string, compositionId: string, outcome: string) =>
+        q("INSERT INTO vynvori_composition.asset_object_removals(asset_id, composition_id, outcome, recorded_at) VALUES ($1,$2,$3,now())", [assetId, compositionId, outcome]);
+      await assert.rejects(mark(a.assetId, a.compositionId, "gone"), /violates check constraint/, "an unknown outcome is rejected");
+      await assert.rejects(mark(a.assetId, a.compositionId, ""), /violates check constraint/);
+      await assert.rejects(mark(a.assetId, b.compositionId, "deleted"), /foreign key/, "the (composition, asset) pair must be a real asset row");
+      await assert.rejects(mark(randomUUID(), randomUUID(), "deleted"), /foreign key/);
+      for (const outcome of ["deleted", "absent", "refused"]) {
+        const x = await makeAsset("removal-marker-" + outcome);
+        await mark(x.assetId, x.compositionId, outcome);
+      }
+      await mark(a.assetId, a.compositionId, "deleted");
+      await assert.rejects(mark(a.assetId, a.compositionId, "absent"), /duplicate key|unique/i, "one marker per asset");
+      await assert.rejects(q("UPDATE vynvori_composition.asset_object_removals SET outcome='absent' WHERE asset_id=$1", [a.assetId]));
+      await assert.rejects(q("DELETE FROM vynvori_composition.asset_object_removals WHERE asset_id=$1", [a.assetId]));
+      await assert.rejects(q("TRUNCATE vynvori_composition.asset_object_removals"));
+      assert.equal((await q("SELECT outcome FROM vynvori_composition.asset_object_removals WHERE asset_id=$1", [a.assetId])).rows[0].outcome, "deleted", "nothing changed");
+      // The asset row a marker points at stays protected: assets are immutable and a marked asset cannot be deleted from under its marker.
+      await assert.rejects(q("DELETE FROM vynvori_composition.assets WHERE id=$1", [a.assetId]));
+    });
+
+    await t.test("0004 store: the collector lists only expired unowned unclaimed guest assets without a marker, and the marker is written only while the asset is still in that population", async () => {
+      const url = new URL(connectionString!); url.pathname = "/" + databaseFor("ddl");
+      const pool = new Pool({ connectionString: url.toString(), max: 2 });
+      try {
+        const store = compositionStore(pool);
+        const now = new Date(), cutoff = new Date(now.getTime() - 3600_000);
+        const expiredAt = (draftId: string, when: Date) => q("UPDATE vynvori_identity.guest_drafts SET expires_at=$2 WHERE id=$1", [draftId, when]);
+        const old = await makeAsset("gc-old"), fresh = await makeAsset("gc-fresh"), live = await makeAsset("gc-live"), claimed = await makeAsset("gc-claimed");
+        await expiredAt(old.compositionId, new Date(now.getTime() - 7200_000));     // expired before the cut-off: eligible
+        await expiredAt(fresh.compositionId, new Date(now.getTime() - 60_000));     // expired but inside the grace period
+        await expiredAt(claimed.compositionId, new Date(now.getTime() - 7200_000)); // expired, then claimed in M1b
+        const user = randomUUID();
+        await q("INSERT INTO vynvori_identity.profiles(id,issuer,subject) VALUES($1,'https://issuer.test',$2)", [user, user]);
+        await q("UPDATE vynvori_identity.guest_drafts SET owner_id=$2, claimed_at=now() WHERE id=$1", [claimed.compositionId, user]);
+        const listed = await store.listExpiredGuestAssets({ now, expiredBefore: cutoff, limit: 10 });
+        assert.deepEqual(listed.map(r => r.assetId), [old.assetId]);
+        assert.equal(listed[0]!.objectKey, `private/composition/v1/${old.compositionId}/${old.hash}`);
+        for (const bad of [{ now, expiredBefore: now }, { now, expiredBefore: new Date(now.getTime() + 1) }, { now, expiredBefore: new Date(Number.NaN) }])
+          await assert.rejects(store.listExpiredGuestAssets({ ...bad, limit: 10 }), RangeError, "a cut-off at or after now is refused: it could reach live drafts");
+        for (const bad of [0, -1, 1.5, Number.NaN]) await assert.rejects(store.listExpiredGuestAssets({ now, expiredBefore: cutoff, limit: bad }), RangeError);
+        assert.deepEqual(await store.listExpiredGuestAssets({ now, expiredBefore: new Date("0000-06-01T00:00:00Z"), limit: 10 }), [], "a cut-off before year 1 matches nothing and never reaches the database");
+        // Marker: refused for every asset outside the population, with nothing written.
+        for (const target of [fresh, live, claimed])
+          assert.equal(await store.recordObjectRemoval({ assetId: target.assetId, compositionId: target.compositionId, outcome: "deleted", now, expiredBefore: cutoff }), "not_eligible");
+        assert.equal(await store.recordObjectRemoval({ assetId: old.assetId, compositionId: live.compositionId, outcome: "deleted", now, expiredBefore: cutoff }), "not_eligible", "a mismatched pair is not eligible");
+        assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_composition.asset_object_removals WHERE asset_id = ANY($1::uuid[])", [[old, fresh, live, claimed].map(x => x.assetId)])).rows[0].n, 0, "nothing was written for any of them");
+        await assert.rejects(store.recordObjectRemoval({ assetId: old.assetId, compositionId: old.compositionId, outcome: "gone" as never, now, expiredBefore: cutoff }), RangeError);
+        assert.equal(await store.recordObjectRemoval({ assetId: old.assetId, compositionId: old.compositionId, outcome: "deleted", now, expiredBefore: cutoff }), "recorded");
+        assert.equal(await store.recordObjectRemoval({ assetId: old.assetId, compositionId: old.compositionId, outcome: "absent", now, expiredBefore: cutoff }), "existing", "a second marker is success, and the first outcome stands");
+        assert.equal((await q("SELECT outcome FROM vynvori_composition.asset_object_removals WHERE asset_id=$1", [old.assetId])).rows[0].outcome, "deleted");
+        assert.deepEqual(await store.listExpiredGuestAssets({ now, expiredBefore: cutoff, limit: 10 }), [], "a marked asset is not listed again");
+      } finally { await pool.end(); }
+    });
+
+    await t.test("rollback: 0004 is non-destructive to assets, refuses while markers exist unless exported, is session-scoped, and stays re-appliable", async () => {
+      await client.end().catch(() => {});
+      client = await freshCompositionDatabase("ddl");
+      const down0004 = readFileSync(new URL("../composition-migrations/rollback/0004_guest_object_removals.down.sql", import.meta.url), "utf8");
+      const plan = compositionMigrationPlan();
+      const expected = { database: databaseFor("ddl"), role: "synthetic", planSha256: plan.digest };
+      const tableThere = async () => (await q("SELECT to_regclass('vynvori_composition.asset_object_removals') AS r")).rows[0].r as string | null;
+      const journal = async () => (await q("SELECT file FROM vynvori_composition_migrations.applied ORDER BY file")).rows.map(r => r.file);
+
+      // 1. Empty table: no confirmation needed; assets are untouched; a second run refuses cleanly; 0004 re-applies.
+      const kept = await makeAsset("rollback-0004-plain");
+      await q(down0004);
+      assert.equal(await tableThere(), null);
+      assert.deepEqual((await journal()).slice(-1), ["0003_storefront_tag.sql"]);
+      assert.equal((await q("SELECT 1 FROM vynvori_composition.assets WHERE id=$1", [kept.assetId])).rows.length, 1, "the asset row is intact");
+      await assert.rejects(q(down0004), /0004_guest_object_removals\.sql is not applied/);
+      assert.equal((await applyCompositionMigrations(client, expected)).applied, 1, "0004 re-applies");
+
+      // 2. With a marker: refused until exported, only the exact word counts, and a refused rollback drops nothing.
+      await q("INSERT INTO vynvori_composition.asset_object_removals(asset_id, composition_id, outcome, recorded_at) VALUES ($1,$2,'deleted',now())", [kept.assetId, kept.compositionId]);
+      await assert.rejects(q(down0004), /refusing rollback: removal markers exist/);
+      await assert.rejects(q("SET vynvori.confirm_object_removal_drop = 'yes'; " + down0004), /refusing rollback: removal markers exist/);
+      assert.notEqual(await tableThere(), null, "a refused rollback drops nothing");
+      await q("SET vynvori.confirm_object_removal_drop = 'exported'");
+      await q(down0004);
+      assert.equal(await tableThere(), null);
+      assert.equal((await q("SELECT 1 FROM vynvori_composition.assets WHERE id=$1", [kept.assetId])).rows.length, 1, "the asset row survives a confirmed rollback");
+      await q("RESET vynvori.confirm_object_removal_drop");
+      assert.equal((await applyCompositionMigrations(client, expected)).applied, 1, "0004 re-applies after a confirmed rollback");
+      assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_composition.asset_object_removals")).rows[0].n, 0, "a re-applied table starts empty");
+
+      // 3. The confirmation is per session and does not leak.
+      await q("INSERT INTO vynvori_composition.asset_object_removals(asset_id, composition_id, outcome, recorded_at) VALUES ($1,$2,'absent',now())", [kept.assetId, kept.compositionId]);
+      await q("SET vynvori.confirm_object_removal_drop = 'exported'");
+      const other = extraClient(); await other.connect();
+      try { await assert.rejects(other.query(down0004), /refusing rollback: removal markers exist/); } finally { await other.end().catch(() => {}); }
+      await q("RESET vynvori.confirm_object_removal_drop");
     });
   } finally {
     await client.end().catch(() => {});
