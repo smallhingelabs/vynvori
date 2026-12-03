@@ -674,7 +674,7 @@ Invariant relied on: **a guest draft's expiry is never extended and a claim need
 ### Order of work for one asset
 
 1. The collector derives the expected key from the row's own ids and hash and refuses (marks `refused`, never calls storage) if the stored `object_key` differs.
-2. `remove(key, sha256, byteSize)`: the adapter checks the key pattern and that it ends in the hash, sends a `HEAD`, and refuses unless the object's `sha256` and `kind=customer_original` metadata and its size match the row. HEAD 404 is `absent`. Only then it sends the object removal; a 404 there is `absent` too.
+2. `remove(key, sha256, byteSize)`: the adapter checks the key pattern and that it ends in the hash, sends a `HEAD` (after the collector has checked the bucket answers with `ready()`), and refuses unless the object's `sha256` and `kind=customer_original` metadata and its size match the row. HEAD 404 is `absent`. Only then it sends the object removal; a 404 there is `absent` too.
 3. Only after step 2 returns (or refuses) is the marker written. A crash between the two leaves an unmarked asset; the next run finds it again, the object is absent, and it is marked. Marker first would lose the object forever and is never done.
 
 ### Failure classes
@@ -714,6 +714,19 @@ The batch size (`maxObjects`) is a required call argument of the future job, not
 - **Owned and claimed compositions are never collected**, however old. A separate retention policy for abandoned owned drafts is a founder decision, not this step.
 - **Scan history stays.** `asset_scan_events` and `asset_scan_attempts` for collected assets remain; nothing reads them for an expired guest.
 - **`refused` rows need a human.** There is no tooling to list them beyond the marker table (`outcome = 'refused'`).
+
+### Security review (M3-F3b)
+
+The `security-reviewer` pass on the diff (code, SQL, migration and rollback read; the in-memory suites run; the database suites were not run by the reviewer) found **no CRITICAL or HIGH issue**. It found no path that removes the object of a live, claimed, owned or in-grace composition, and none that removes a foreign object (the collector re-derives the key from the row, the adapter re-checks the key pattern, hash suffix, `sha256` and `kind` metadata and size, and only a 404 means absent). Findings and dispositions:
+
+- **MEDIUM, fixed: a wrong bucket would mark every asset `absent` for good** (HEAD answers 404 for every key). The collector now calls `ready()` (a `HeadBucket` on the configured bucket) before any removal or marker when the batch is not empty, and the run throws if it fails. A wrong bucket that exists and passes the `vynvori-staging-*` check remains a deployment-configuration risk; the pinned account and jurisdiction checks of `r2Target` are the control.
+- **MEDIUM, fixed: the store trusted the caller's clock.** The predicate now also requires `gd.expires_at < now()` (the database clock), so a host whose clock runs ahead cannot list a draft that is still live by the database's clock. The grace period remains the only margin for skew in the other direction and for in-flight claims, and has no minimum in code (no invented number); the founder sets it well above clock skew and the longest request.
+- **LOW, accepted: no eligibility re-check immediately before removal.** The marker re-checks after the fact and `ineligibleAfterRemoval` reports it. Nothing in the repository writes `guest_drafts.expires_at` after insert and a claim needs an unexpired draft, so the window cannot reopen; a pre-removal re-check would narrow it further and is a candidate if the invariant ever changes.
+- **LOW, accepted: head-of-line blocking** while every asset fails (for example a credential without removal permission): the same oldest assets are listed each run, `drained` stays false and the report shows `failed`. Safe; the operator reads the report.
+- **LOW, accepted: `maxObjects` has no ceiling.** It is the future job's required argument; a ceiling would be an invented policy number.
+- **LOW, noted: the 0004 rollback does not take the runner's advisory lock and is not one transaction**, exactly like the 0003 rollback; it is an operator-run script and the collector is not scheduled.
+- **LOW, noted: the removal capability shares the `@vynvori/commerce/composition` barrel with the request path.** The static test greps `apps/web`, `apps/medusa`, `services`, `scripts` and the rest of `commerce/src`; a separate package entry point would be stronger and is a candidate for the scheduler step. The marker `INSERT` grant goes to a dedicated collector role, not the web role.
+- **LOW, noted: `refused` and `absent` markers are final** (safe direction for removal, costs retention if a refusal came from a transient cause). The collector writes no log; the caller must persist the report.
 
 ### Rollback
 

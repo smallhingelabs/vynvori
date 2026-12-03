@@ -182,6 +182,16 @@ export function gcConformance(label: string, factory: () => Promise<StoreHarness
     assert.equal(storage.objects.has(a.key), false); assert.equal(storage.objects.has(b.key), true);
   });
 
+  t("a bucket that does not answer stops the run before anything is removed or marked, and a later run with storage back does the work", async () => {
+    const { h, storage, remover, upload, run } = await setup();
+    const a = await upload(111); await h.setGuestExpiry(a.id, ago(2 * SYNTHETIC_GC_GRACE_MS));
+    remover.notReady = true;
+    await assert.rejects(run(), /injected bucket failure/);
+    assert.deepEqual(remover.calls, []); assert.equal(storage.objects.has(a.key), true);
+    remover.notReady = false;
+    assert.equal(ran(await run()).deleted, 1, "nothing had been marked, so the asset is still listed");
+  });
+
   t("the report names asset ids only: no object key, no capability and no composition id", async () => {
     const { h, upload, run } = await setup();
     const a = await upload(91); await h.setGuestExpiry(a.id, ago(2 * SYNTHETIC_GC_GRACE_MS));

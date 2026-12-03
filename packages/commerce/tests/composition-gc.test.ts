@@ -42,6 +42,13 @@ test("remover: an object that is already gone is 'absent' (HEAD 404 or DELETE 40
   assert.equal(await compositionAssetRemover(env, raced.sender).remove(keyFor(hash), hash, bytes.length), "absent");
 });
 
+test("remover: ready() is a HeadBucket on the configured bucket and rejects when the bucket does not answer", async () => {
+  const good = fakeS3(() => ({}));
+  await compositionAssetRemover(env, good.sender).ready();
+  assert.deepEqual(good.calls.map(c => [c.name, c.input.Bucket]), [["HeadBucketCommand", "vynvori-staging-test"]]);
+  await assert.rejects(compositionAssetRemover(env, fakeS3(() => { throw http(404); }).sender).ready());
+});
+
 test("remover: AccessDenied, server errors and timeouts are errors, never 'absent', and are not retried", async () => {
   for (const failure of [http(403), http(500), http(503), new Error("timeout")]) {
     const onHead = fakeS3(() => { throw failure; });
@@ -79,7 +86,7 @@ test("remover: a stored object that is not the asset's original is refused and n
 test("the request-path storage has no delete: removal exists only on the separate remover", () => {
   const storage = compositionAssetStorage(env, fakeS3(() => ({})).sender);
   assert.equal("remove" in storage, false); assert.equal("delete" in storage, false); assert.equal("presign" in storage, false);
-  assert.deepEqual(Object.keys(compositionAssetRemover(env, fakeS3(() => ({})).sender)).sort(), ["close", "remove"]);
+  assert.deepEqual(Object.keys(compositionAssetRemover(env, fakeS3(() => ({})).sender)).sort(), ["close", "ready", "remove"]);
 });
 
 const walk = (dir: string): string[] => readdirSync(dir).flatMap(name => { const path = join(dir, name); return statSync(path).isDirectory() ? (name === "node_modules" || name === ".next" ? [] : walk(path)) : /\.(ts|tsx|mjs)$/.test(name) ? [path] : []; });

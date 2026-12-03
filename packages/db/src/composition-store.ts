@@ -134,7 +134,7 @@ async function liveGuestDrafts(runner: Pick<Pool, "query">, now: Date): Promise<
  * M3-F3b: the population whose objects the collector may remove. Aliases: c composition, gd guest draft; $1 the cut-off (the draft
  * expired at or before it), $2 `now` (and strictly before it). Owned compositions, claimed drafts and live or in-grace drafts never match.
  */
-const EXPIRED_GUEST_DRAFT = `c.owner_user_id IS NULL AND c.guest_draft_id IS NOT NULL AND gd.owner_id IS NULL AND gd.claimed_at IS NULL AND gd.expires_at <= $1 AND gd.expires_at < $2`;
+const EXPIRED_GUEST_DRAFT = `c.owner_user_id IS NULL AND c.guest_draft_id IS NOT NULL AND gd.owner_id IS NULL AND gd.claimed_at IS NULL AND gd.expires_at <= $1 AND gd.expires_at < $2 AND gd.expires_at < now()`;
 const OBJECT_REMOVAL_OUTCOMES: readonly string[] = ["deleted", "absent", "refused"];
 /** PostgreSQL's `timestamptz` starts at 4713 BC; no guest draft expired before year 1, so an earlier cut-off simply matches nothing. */
 const EARLIEST_CUTOFF_MS = new Date("0001-01-01T00:00:00Z").getTime();

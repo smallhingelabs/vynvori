@@ -43,9 +43,10 @@ export function memoryStorage(): CompositionAssetStorage & { objects: Map<string
  * generic (transient) error once, `refuseNext` throws `AssetRemovalRefused` once. Like the adapter it answers `absent` for a
  * missing object and refuses a key that does not end in the expected hash.
  */
-export function memoryRemover(storage: { objects: Map<string, unknown> }): CompositionAssetRemover & { calls: string[]; failNext: boolean; refuseNext: boolean } {
+export function memoryRemover(storage: { objects: Map<string, unknown> }): CompositionAssetRemover & { calls: string[]; failNext: boolean; refuseNext: boolean; notReady: boolean } {
   const remover = {
-    calls: [] as string[], failNext: false, refuseNext: false,
+    calls: [] as string[], failNext: false, refuseNext: false, notReady: false,
+    async ready() { if (remover.notReady) throw new Error("injected bucket failure"); },
     async remove(key: string, hash: string, _bytes: number) {
       remover.calls.push(key);
       if (remover.failNext) { remover.failNext = false; throw new Error("injected storage failure"); }

@@ -74,6 +74,9 @@ export async function collectExpiredGuestObjects(deps: GuestObjectGcDeps, input:
   if (!Number.isFinite(now.getTime()) || !Number.isFinite(expiredBefore.getTime())) invalid("clock");
 
   const batch = await deps.store.listExpiredGuestAssets({ now, expiredBefore, limit: input.maxObjects });
+  // A wrong or missing bucket answers 404 for every key, which would mark every asset 'absent' forever. Storage must answer first;
+  // if it does not, the run throws before anything is marked.
+  if (batch.length > 0) await deps.storage.ready();
   let deleted = 0, absent = 0, aborted = false;
   const refused: string[] = [], failed: string[] = [], ineligibleAfterRemoval: string[] = [];
   for (const asset of batch) {

@@ -1,6 +1,6 @@
 import "server-only";
 import { createHash } from "node:crypto";
-import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
+import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, HeadBucketCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { required, type InfraEnv } from "@vynvori/shared/infrastructure";
 import { r2Target } from "./storage";
 
@@ -69,6 +69,8 @@ export function compositionAssetStorage(env: InfraEnv, sender?: Sender): Composi
 /** A removal the adapter refuses for a reason retrying cannot change (a bad key, or a stored object that is not the asset's original). Never carries the key. */
 export class AssetRemovalRefused extends Error { constructor(message: string) { super(message); this.name = "AssetRemovalRefused"; } }
 export interface CompositionAssetRemover {
+  /** Resolves only when the configured bucket answers; rejects otherwise. The collector calls it before any removal, so a wrong or missing bucket is an error, never a run of 'absent' markers. */
+  ready(): Promise<void>;
   remove(key: string, expectedSha256: string, expectedBytes: number): Promise<"deleted" | "absent">;
 }
 export function compositionAssetRemover(env: InfraEnv, sender?: Sender): CompositionAssetRemover & { close(): void } {
@@ -78,6 +80,7 @@ export function compositionAssetRemover(env: InfraEnv, sender?: Sender): Composi
     credentials: { accessKeyId: required(env, "M2_R2_ACCESS_KEY_ID"), secretAccessKey: required(env, "M2_R2_SECRET_ACCESS_KEY") },
   });
   return {
+    async ready() { await client.send(new HeadBucketCommand({ Bucket: bucket }), { abortSignal: AbortSignal.timeout(5000) }); },
     async remove(key, expectedSha256, expectedBytes) {
       if (!keyPattern.test(key) || !/^[a-f0-9]{64}$/.test(expectedSha256) || !key.endsWith("/" + expectedSha256) || !Number.isSafeInteger(expectedBytes) || expectedBytes <= 0) throw new AssetRemovalRefused("Invalid asset removal");
       try {
