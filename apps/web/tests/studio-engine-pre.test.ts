@@ -519,9 +519,10 @@ test("request boundary: an unknown field, a malformed key, a client-sent storefr
 
 test("request boundary: commands that belong to later steps are refused plainly and change nothing", async () => {
   const { engine } = engineFor(), actor = actorFor(), flow = await approved(engine, actor), shown = good(await quoted(engine, actor, flow), "quote");
-  const quoteId = at(shown.screen, "quote.quoteId") as string;
-  const result = bad(await engine.execute(actor, { projectId: flow.projectId }, { kind: "authorize_bundle", idempotencyKey: key(), expectedRevision: shown.revision, quoteId, consentId: "consent-1" }), "WRONG_STAGE", "authorize_bundle before SM2a");
+  // authorize_bundle and select_version are SM2a (studio-engine-concepts.test.ts); the refinement and final commands still belong to SM2b.
+  const result = bad(await engine.execute(actor, { projectId: flow.projectId }, { kind: "quote_final", idempotencyKey: key(), expectedRevision: shown.revision, sourceVersionId: "mock-version-concept-1", tier: "standard" }), "WRONG_STAGE", "quote_final before SM2b");
   assert.equal(result.revision, shown.revision);
+  bad(await engine.execute(actor, { projectId: flow.projectId }, { kind: "skip_refinement", idempotencyKey: key(), expectedRevision: shown.revision, slot: 1 }), "WRONG_STAGE", "skip_refinement before SM2b");
   assert.equal(customerCodeFor("WRONG_STAGE"), null); assert.equal(customerCodeFor("PLAN_STALE"), "PLAN_STALE"); assert.equal(customerCodeFor("PROMO_ALREADY_USED"), "PROMO_ALREADY_USED");
 });
 
