@@ -121,9 +121,9 @@ test("frame: every golden screen and scenario variant renders inside the simulat
     assert.ok(heading < 0 || frame < heading, `${screen.screenId}: the frame comes before the first heading`);
     assert.ok(html.includes(STUDIO_MOCK_FRAME.statement), "the fixed statement is shown");
     assert.ok(!/<button|<a\s|role="dialog"|aria-hidden|hidden|onclick|aria-expanded/i.test(html.slice(frame, frame + 600)), "no close or hide control in the frame");
-    // SM0 to SM4-7 transition: each UI step replaces one group stub with its built screen, which marks itself with its own screen id. A screen must still
-    // render exactly one of the two for ITS id, so a screen that renders nothing, or another screen's markup, fails.
-    assert.ok(/data-st-stub="(entry|planning|concepts|finish)"/.test(html) || html.includes(`data-screen="${screen.screenId}"`), `${screen.screenId} renders its group stub or its built screen`);
+    // SM0 to SM4-7 transition: each UI step replaces one group stub with its built screen, whose group root carries data-st-screen="ST-NN". A screen must
+    // still render exactly one of the two for ITS OWN id, so a screen that renders nothing, or another screen's markup, fails.
+    assert.ok(/data-st-stub="(entry|planning|concepts|finish)"/.test(html) || html.includes(`data-st-screen="${screen.screenId}"`), `${screen.screenId} renders its group stub or its built screen`);
   }
 });
 
