@@ -2,6 +2,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { compositionHttpHandlers, compositionService, compositionAssetStorage, isScanPortConfigured, parseCompositionLimits, type CompositionConfig, resolveApiLimits, resolveDownloadGrantTtlMs, resolveGuestCreateLimits, resolveLiveGuestDraftsMax, resolveRatePolicies, resolveScanLimits, resolveUploadLimits, structuralInspectScanPort, STRUCTURAL_ADAPTER_NAME, unconfiguredScanPort } from "@vynvori/commerce/composition";
 import { compositionStore } from "@vynvori/db/composition";
+import { activeBrand } from "../brands";
 import { getIdentityRuntime } from "./auth-runtime";
 import { identitySettings } from "./identity-settings";
 
@@ -58,9 +59,10 @@ export function editorCapabilities(env: Env): Readonly<{ artworkUpload: boolean;
 /**
  * The service configuration, from the SAME parsed `M3_LIMIT_*` values that configure the HTTP boundary (ADR-0022 D1). Every value is
  * `undefined` or absent unless it is fully configured and valid; each missing piece closes only the capability that needs it
- * (`COMPOSITION_LIMITS_NOT_CONFIGURED`). There is no default for any of them.
+ * (`COMPOSITION_LIMITS_NOT_CONFIGURED`). There is no default for any of them. `storefrontId` is the active brand's id (ADR-0025):
+ * the composition root is the one place that may read the web-app brand registry, so it supplies the tag the service stamps.
  */
-export function serviceConfigFor(env: Env, uploadsEnabled: boolean): CompositionConfig {
+export function serviceConfigFor(env: Env, uploadsEnabled: boolean, storefrontId: string = activeBrand().id): CompositionConfig {
   const parsed = parseCompositionLimits(env), guest = resolveGuestCreateLimits(parsed), uploads = resolveUploadLimits(parsed), scan = resolveScanLimits(parsed);
   return Object.freeze({
     uploadsEnabled, guestTtlMs: guest ? guest.guestTtlSeconds * 1000 : undefined, imageLimits: uploads?.imageLimits,
@@ -68,6 +70,8 @@ export function serviceConfigFor(env: Env, uploadsEnabled: boolean): Composition
     rate: resolveRatePolicies(parsed), liveGuestDraftsMax: resolveLiveGuestDraftsMax(parsed),
     scanPort: scanPortFor(env), scanTimeoutMs: scan?.timeoutMs, scanLeaseMs: scan?.leaseMs,
     downloadGrantTtlMs: resolveDownloadGrantTtlMs(parsed),
+    // ADR-0025: the registered brand of this deploy (BRAND, resolved fail-closed by the brand registry). A QA label, not an access input.
+    storefrontId,
   });
 }
 

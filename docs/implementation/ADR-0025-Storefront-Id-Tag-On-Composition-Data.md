@@ -62,3 +62,13 @@ Chain tested: up, 0003 down, 0002 down, 0001 down, up (3 migrations applied).
 ## Evidence
 
 Run locally against a throwaway PostgreSQL 16 (feedback only; **database results count only from the CI `db-integration` job**, so they are NOT_RUN for the gate until CI shows them): `composition.test.ts`, `composition-0002-ddl.test.ts` (25 subtests including the new 0003 cases), `composition-0002-concurrency.test.ts` and `packages/commerce/tests/composition*.test.ts` (320 tests, 0 failed).
+
+## Addendum 2026-12-03 — phase 2: the brand id is wired through the composition service (no migration)
+
+Stacked on phase 1 (PR #85). No migration, no new lock key, no contract change beyond what phase 1 already added.
+
+- **Where the id enters.** `CompositionConfig` (the typed service configuration in `packages/commerce/src/composition.ts`) gains an optional `storefrontId?: string | null`. The composition root, `apps/web/src/server/composition-runtime.ts`, supplies `activeBrand().id` through `serviceConfigFor(env, uploadsEnabled, storefrontId = activeBrand().id)`. This keeps the registry in `apps/web` (`packages/commerce` and `packages/db` still never import it) and leaves `packages/db/src/composition-store.ts` untouched.
+- **What the service does with it.** `createGuest` and `createOwned` pass it to the store as `storefrontId`; assets inherit it from their composition in SQL exactly as phase 1 decided. Reads, saves, freezes, claims and every access predicate are unchanged. The tag stays information, not an access boundary.
+- **Fail closed on shape.** The service validates the id (brand-id shape) when it is constructed and throws `RangeError`, so a mis-wired deploy fails at start-up (the route answers `COMPOSITION_UNAVAILABLE`) instead of half-working. A brand id that is not registered cannot reach it: `activeBrand()` resolves `BRAND` against the registry and throws on an unknown value.
+- **Absent means untagged.** A service built without `storefrontId` (test fakes, a future caller) still writes `NULL`, which is the phase 1 default; the deployed composition root always supplies one. The column stays nullable and no backfill is made: rows created before this change stay `NULL`.
+- **Not covered here.** Quotes, orders, QA items, the ledger and the Medusa sales-channel binding are still later steps (see "Out of scope" above). `NOT NULL` on the column remains a later founder decision.
