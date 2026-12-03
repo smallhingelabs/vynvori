@@ -11,7 +11,7 @@
 // every mock page calls notFound() and every mock route answers the same uniform 404.
 //
 // Pure and deterministic: no clock, no randomness, no network, no import of identity, database, commerce or provider code.
-// It is not a VYNVORI_* flag: packages/shared rejects unknown VYNVORI_* keys and requires the real flags to equal false.
+// It is not one of the project's feature flags: packages/shared rejects unknown keys of the flag prefix and requires the real flags to equal false.
 import { isStorefrontId } from "./scope";
 
 type Env = Readonly<Record<string, string | undefined>>;

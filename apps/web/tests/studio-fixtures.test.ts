@@ -196,7 +196,7 @@ test("mock-studio commands: one strict schema per doc-16 endpoint, each with an 
       assert.equal(MockStudioCommandSchema.safeParse({ ...command, [authority]: "x" }).success, false, `${kind} refuses a client-sent ${authority}`);
     }
     if ("expectedRevision" in sample) {
-      const { expectedRevision: _r, ...withoutRevision } = command;
+      const { expectedRevision: _r, ...withoutRevision } = command as typeof command & { expectedRevision?: unknown };
       assert.equal(MockStudioCommandSchema.safeParse(withoutRevision).success, false, `${kind} requires expectedRevision`);
       assert.equal(MockStudioCommandSchema.safeParse({ ...command, expectedRevision: -1 }).success, false);
       assert.equal(MockStudioCommandSchema.safeParse({ ...command, expectedRevision: 1.5 }).success, false);

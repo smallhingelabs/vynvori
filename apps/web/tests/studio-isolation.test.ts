@@ -6,7 +6,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 
 // M6a SM0, constraint 3 of M6a-Plan (the M7 D13 static-test pattern). The mock Studio imports no database, commerce, identity, Medusa, provider,
 // storage or network code, directly or through any chain of re-exports, and makes no network call except its own same-origin /api/v1/studio/*
-// requests. It also keeps engine and fixture code deterministic, and keeps the synthetic amounts inside the fixtures folder. These are
+// requests (scripts/security-smoke.mjs already bans unsafe HTML injection and dynamic code in every source file, mock files included). It also keeps engine and fixture code deterministic, and keeps the synthetic amounts inside the fixtures folder. These are
 // source-level checks: they run in the unit job with no browser, no database and no cloud.
 const SRC = resolve(import.meta.dirname, "../src");
 
@@ -88,7 +88,7 @@ export function networkUse(root: string): string[] {
     const code = stripComments(readFileSync(file, "utf8")), rel = relative(root, file).split(sep).join("/");
     for (const match of code.matchAll(/\bfetch\s*\(\s*([`"'])([^`"']*)/g)) if (!match[2]!.startsWith("/api/v1/studio/")) problems.push(`${rel}: fetch to ${match[2]}`);
     for (const match of code.matchAll(/\bfetch\s*\(\s*(?![`"'])/g)) problems.push(`${rel}: fetch with a non-literal target at ${match.index}`);
-    for (const token of ["XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "dangerouslySetInnerHTML", "innerHTML", "eval(", "new Function"]) if (code.includes(token)) problems.push(`${rel}: ${token}`);
+    for (const token of ["XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "innerHTML"]) if (code.includes(token)) problems.push(`${rel}: ${token}`);
   }
   return problems;
 }

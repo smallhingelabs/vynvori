@@ -42,8 +42,11 @@ const ALL_AVAILABLE_CAPABILITY: Readonly<Record<string, string>> = Object.freeze
 const v = (label: string, screen: StudioScreenV1): ScenarioVariant => ({ label, screen });
 const unavailable = (field: string) => ({ [field]: "unavailable" } as const);
 
+/** The engine step that owns a screen's behaviour: SM1 up to ST-08, SM2a for ST-09 to ST-11, SM2b from ST-12. SM8 adds the browser run. */
+const engineStep = (screenId: string) => { const n = Number(screenId.slice(3)); return n <= 8 ? "SM1" : n <= 11 ? "SM2a" : "SM2b"; };
+
 function scenario(s: Omit<Scenario, "wallet" | "capability" | "provider" | "variants" | "builtIn"> & Partial<Pick<Scenario, "wallet" | "capability" | "provider" | "variants" | "builtIn">>): Scenario {
-  return Object.freeze({ wallet: "sufficient", capability: ALL_AVAILABLE_CAPABILITY, provider: {}, variants: [], builtIn: ["SM1", "SM8"], ...s });
+  return Object.freeze({ wallet: "sufficient", capability: ALL_AVAILABLE_CAPABILITY, provider: {}, variants: [], builtIn: [...new Set([...s.screens.map(engineStep), "SM8"])], ...s });
 }
 
 export const SCENARIOS: readonly Scenario[] = Object.freeze([
@@ -164,6 +167,11 @@ export const SCENARIOS: readonly Scenario[] = Object.freeze([
     expectation: "The unused-slot disclosure is shown before consent, marked simulation, terms not approved.",
     variants: [v("Final quote with the disclosure notice version", screens.finalQuote())] }),
 
+  // PE6 boundary cases that need no screen variant: the strict public boundary is proven by schema tests, and the customer leak scan runs over every fixture.
+  scenario({ id: "strict-public-boundaries", title: "Strict request and projection boundaries; no staff or provider field in a customer projection", caseIds: ["PE6-21", "PE6-25"], screens: ["ST-08", "ST-16"],
+    expectation: "An unknown field or an invalid union discriminant fails closed, and no customer projection carries a staff, refund, evidence, idempotency or invoice field. Customer half of PE6-25 only.",
+    builtIn: ["SM0", "SM3a", "SM3b"] }),
+
   // PE6 recovery cases that belong to Studio screens and have a golden variant.
   scenario({ id: "director-quota-reached", title: "Director quota reached", caseIds: ["PE6-11"], screens: ["ST-04"],
     expectation: "The brief stays saved, no plan is approved, and no retry time is invented.",
@@ -175,6 +183,7 @@ export const OUT_OF_SCOPE_CASES: Readonly<Record<string, string>> = Object.freez
   "CF-28": "Staff RBAC and remedies belong to M8a.",
   "CF-31": "A documentation statement that visual approval is separate from backend acceptance; repeated in the SM9 evidence record.",
   "PE6-18": "Audited remedy execution belongs to M8a.",
+  "PE6-25:staff": "The staff half of PE6-25 (the staff projection) belongs to M8a; only the customer half is in scope here.",
   "PE6-24": "Remedy replay belongs to M8a and stays NOT_RUN.",
 });
 
@@ -182,7 +191,7 @@ export const OUT_OF_SCOPE_CASES: Readonly<Record<string, string>> = Object.freez
 export const IN_SCOPE_CASE_IDS: readonly string[] = Object.freeze([
   ...Array.from({ length: 27 }, (_, index) => `CF-${String(index + 1).padStart(2, "0")}`), "CF-29", "CF-30", "CF-32",
   "D-01", "D-02", "D-03", "D-04", "D-05", "D-06",
-  "PE6-01", "PE6-02", "PE6-08", "PE6-09", "PE6-10", "PE6-11", "PE6-12", "PE6-13", "PE6-17", "PE6-19", "PE6-23",
+  "PE6-01", "PE6-02", "PE6-08", "PE6-09", "PE6-10", "PE6-11", "PE6-12", "PE6-13", "PE6-17", "PE6-19", "PE6-21", "PE6-23", "PE6-25",
 ]);
 
 /** Plane A/B screens whose variants a scenario provides, for the gallery. */
