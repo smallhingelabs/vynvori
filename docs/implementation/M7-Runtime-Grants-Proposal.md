@@ -672,6 +672,13 @@ There is no code bypass and none is added. After step 5:
    procedure is faithfully exercised; `SET ROLE` checks the *session* user, so the "a login cannot `SET ROLE` to a definer" assertion
    is made with a real `LOGIN` role (random password generated in the test process, never stored, dropped at the end) connecting on
    its own. Only CI's `db-integration` job on PostgreSQL 17.6 counts as evidence; local PostgreSQL 16 runs are feedback only.
+9. **S13 limits of the promo commands.** `p_user_id` of `ledger_command_promo_claim` is caller-chosen: a holder of `EXECUTE` (the runtime
+   role) can claim for any user id, can lock that user's wallet row `FOR UPDATE` for the length of its own transaction, and can append
+   persisted `PROMO_ALREADY_USED` rejections to that user's command history under fresh keys, so rate limits and body caps belong to the
+   caller until the session is bound to the call (M6b/M8a). The `reconciled_*` evidence kinds are caller-asserted from the system path.
+   The runtime and system roles hold table-level `SELECT` on `promo_claims`, which includes the claimant's issuer and subject (the
+   library reads five other columns): a known over-grant, to be narrowed to column grants in a later step with the S9 test extended. See
+   the ADR-0021 S13 addendum.
 8. **Step 1 does not compare every catalog object.** It pins the journal by sha256 and checks owners, privileges and `SECURITY DEFINER`
    functions. Step 6 adds disabled triggers, rules, policies and row security. A changed trigger body, a dropped `CHECK` or an extra
    trigger is the S8 check's job: run `checkWalletInvariants` as the checker before step 2 and after step 6.
@@ -683,7 +690,7 @@ There is no code bypass and none is added. After step 5:
 - a unit test (runs everywhere) parses the nine `s9-sql:*` blocks, refuses `$$` and unknown variables, and checks that step 1's
   journal list equals `plan.json` and that every definer function and table named here exists in the migrations;
 - the `S9-B*` and `S9-G*` database subtests apply the blocks verbatim as the non-superuser executor on a fresh database, then: step 6 returns zero
-  rows; the real library runs every runtime command kind as the runtime role and the four system commands as the system role, the checker report is clean as the checker role, and
+  rows; the real library runs every runtime command kind as the runtime role and the six system commands as the system role, the checker report is clean as the checker role, and
   vendor-cost evidence is recorded as the reconciliation role; each privilege removed one at a time makes its path fail with `42501`;
   no role can act as a definer (catalog and a real `LOGIN` that tries `SET ROLE`, also with `pg_write_all_data`); the re-own was done
   without a superuser; a down that replaces a re-owned definer is refused and changes nothing, a down that only drops succeeds, step 6 reports what an up leaves ungranted, and the full down/up/proposal cycle works after `reown_back`; and `drop_roles` returns the
