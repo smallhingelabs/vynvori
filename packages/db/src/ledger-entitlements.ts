@@ -6,7 +6,7 @@ import {
 } from "@vynvori/contracts";
 import { IdempotencyKeySchema } from "@vynvori/contracts/ledger-internal";
 import {
-  LedgerBusinessRejection, LedgerError, canonicalRequestHash, runLedgerCommand,
+  LedgerBusinessRejection, LedgerError, canonicalRequestHash, runDefinerCommand, runLedgerCommand,
   type LedgerDb, type LedgerQueryable, type LedgerTx,
 } from "./ledger-core";
 
@@ -164,13 +164,13 @@ async function insertSlotEvent(tx: LedgerTx, slot: SlotRow, to: SlotState, field
     [randomUUID(), tx.userId, slot.slot_id, slot.package_id, tx.commandId, slot.state, to, fields.sourceVersionId ?? null, fields.operationId ?? null, fields.deliveredVersionId ?? null,
       fields.evidenceRef ?? null, fields.closureCause ?? null, fields.closureNoticeVersion ?? null]);
 }
-interface PackageEventFields { artifactCount?: number; evidenceRef?: string; beginReason?: string; finalReservationId?: string; closureCause?: string; closureNoticeVersion?: string }
+interface PackageEventFields { artifactCount?: number; evidenceRef?: string; beginReason?: string; finalReservationId?: string; closureCause?: string; closureNoticeVersion?: string; closeRequestEvidenceId?: string }
 async function insertPackageEvent(tx: LedgerTx, packageId: string, from: PlaneCBundleState, to: PlaneCBundleState, fields: PackageEventFields = {}): Promise<void> {
   await tx.query(
-    `INSERT INTO ${S}.ledger_package_events(package_event_id, user_id, package_id, command_id, from_state, to_state, artifact_count, evidence_ref, begin_reason, final_reservation_id, closure_cause, closure_notice_version)
-     VALUES($1,$2,$3,$4,$5,$6,$7::smallint,$8,$9,$10,$11,$12)`,
+    `INSERT INTO ${S}.ledger_package_events(package_event_id, user_id, package_id, command_id, from_state, to_state, artifact_count, evidence_ref, begin_reason, final_reservation_id, closure_cause, closure_notice_version, close_request_evidence_id)
+     VALUES($1,$2,$3,$4,$5,$6,$7::smallint,$8,$9,$10,$11,$12,$13)`,
     [randomUUID(), tx.userId, packageId, tx.commandId, from, to, fields.artifactCount ?? null, fields.evidenceRef ?? null, fields.beginReason ?? null,
-      fields.finalReservationId ?? null, fields.closureCause ?? null, fields.closureNoticeVersion ?? null]);
+      fields.finalReservationId ?? null, fields.closureCause ?? null, fields.closureNoticeVersion ?? null, fields.closeRequestEvidenceId ?? null]);
 }
 const requireOpen = (state: PlaneCBundleState) => { if (state !== "open_for_refinements") throw new LedgerBusinessRejection("INVALID_TRANSITION"); };
 
@@ -273,24 +273,100 @@ function requireEdge(from: PlaneCBundleState, to: PlaneCBundleState, reopen?: Bu
   if (!canTransitionPlaneCBundle(from, to, reopen)) throw new LedgerBusinessRejection("INVALID_TRANSITION");
 }
 
-export interface RecordBundleDeliveryInput extends BundleCommandInput {
-  /** Count of durable, rights-permitted artifacts of the bundle (0..3). Caller-asserted (M6b / Plane B seam). */
-  readonly artifactCount: number;
-  readonly evidenceRef: string;
+// ---- append-only evidence: close requests and delivery events (0009, ADR-0021 S11 addendum) -----------------------------------
+
+const ISSUER_SUBJECT = /^[ -~]{1,2048}$/;
+function assertActorText(value: unknown): string { if (typeof value !== "string" || !ISSUER_SUBJECT.test(value)) throw new LedgerError("INVALID_INPUT"); return value; }
+type EvidenceRow = {
+  evidence_id: string; evidence_kind: string; package_id: string; actor_kind: string; actor_issuer: string | null; actor_subject: string | null;
+  actor_component: string | null; source_event_id: string; artifact_ref: string | null; recorded_at: Date;
+};
+const EVIDENCE_COLUMNS = "evidence_id, evidence_kind, package_id, actor_kind, actor_issuer, actor_subject, actor_component, source_event_id, artifact_ref, recorded_at";
+/** One append-only evidence row, as stored. `recordedAt` is the database clock; nothing here is caller-chosen except the source event id and the opaque artifact. */
+export interface EvidenceRecord {
+  readonly evidenceId: string; readonly kind: "explicit_close_request" | "delivery_event"; readonly packageId: string;
+  /** `customer`: the verified issuer + subject of the person who asked. `system`: the named component that reported the delivery. */
+  readonly actor: { readonly kind: "customer"; readonly issuer: string; readonly subject: string } | { readonly kind: "system"; readonly component: string };
+  readonly sourceEventId: string; readonly artifactRef: string | null; readonly recordedAt: Date;
+}
+function toEvidenceRecord(row: EvidenceRow): EvidenceRecord {
+  const kind = row.evidence_kind;
+  if (kind !== "explicit_close_request" && kind !== "delivery_event") throw new LedgerError("DATABASE_ERROR");
+  const actor = row.actor_kind === "customer" && row.actor_issuer !== null && row.actor_subject !== null ? { kind: "customer" as const, issuer: row.actor_issuer, subject: row.actor_subject }
+    : row.actor_kind === "system" && row.actor_component !== null ? { kind: "system" as const, component: row.actor_component } : undefined;
+  if (!actor) throw new LedgerError("DATABASE_ERROR"); // a stored row that cannot project is corruption: fail closed
+  return { evidenceId: row.evidence_id, kind, packageId: row.package_id, actor, sourceEventId: row.source_event_id, artifactRef: row.artifact_ref, recordedAt: row.recorded_at };
+}
+/** Owner-scoped read of a package's evidence, oldest first. An absent and a foreign package are both the empty list (D11). */
+export async function listBundleEvidence(db: LedgerQueryable, userId: string, packageId: string): Promise<readonly EvidenceRecord[]> {
+  const uid = assertUuid(userId), pid = assertUuid(packageId);
+  try { return ((await db.query(`SELECT ${EVIDENCE_COLUMNS} FROM ${S}.ledger_evidence_records WHERE package_id = $1 AND user_id = $2 ORDER BY recorded_at, evidence_id`, [pid, uid])).rows as unknown as EvidenceRow[]).map(toEvidenceRecord);
+  } catch (error) { if (error instanceof LedgerError) throw error; throw new LedgerError("TRANSIENT"); }
+}
+async function readEvidenceByCommand(db: LedgerDb, userId: string, commandId: string): Promise<EvidenceRecord> {
+  return readAfterCommit(db, async q => {
+    const row = (await q.query(`SELECT ${EVIDENCE_COLUMNS} FROM ${S}.ledger_evidence_records WHERE command_id = $1 AND user_id = $2`, [commandId, userId])).rows[0] as unknown as EvidenceRow | undefined;
+    if (!row) throw new LedgerError("DATABASE_ERROR"); // the command committed, so its evidence row must exist
+    return toEvidenceRecord(row);
+  });
+}
+
+export interface RecordCloseRequestInput {
+  readonly userId: string; readonly packageId: string; readonly idempotencyKey: string;
+  /** The verified central identity of the customer who asked (issuer + subject, never an email). The database requires it to own `userId`. */
+  readonly actor: { readonly issuer: string; readonly subject: string };
+  /** The id of the source event that carried the request (an opaque reference to the application's own record). One source event counts once, ever. */
+  readonly sourceEventId: string;
 }
 /**
- * System command `bundle_record_delivery`. Exactly 3 durable, rights-permitted artifacts reach `delivered_3_of_3`
- * (from `authorized` or `partial`); 0, 1 or 2 only ever reach `partial` (from `authorized`), never complete automatically.
+ * Customer-path command `bundle_close_request`: records, as append-only evidence, that the verified customer asked to close the bundle
+ * while it is open for refinements. It does NOT close or begin closing anything: a system command then begins closure CITING the
+ * returned `evidenceId` (`beginBundleClosure`), so an explicit close request is a row, never an argument. ONE call to the definer
+ * function through runDefinerCommand: this process needs EXECUTE on it and no INSERT on the evidence table or on ledger_commands.
+ */
+export async function recordCloseRequest(db: LedgerDb, input: RecordCloseRequestInput): Promise<EvidenceRecord> {
+  const userId = assertUuid(input.userId), packageId = assertUuid(input.packageId), idempotencyKey = assertIdempotencyKey(input.idempotencyKey);
+  if (typeof input.actor !== "object" || input.actor === null) throw new LedgerError("INVALID_INPUT");
+  const issuer = assertActorText(input.actor.issuer), subject = assertActorText(input.actor.subject), sourceEventId = assertOpaqueId(input.sourceEventId);
+  const { commandId } = await runDefinerCommand(db, "ledger_command_record_close_request", [userId, idempotencyKey, packageId, issuer, subject, sourceEventId]);
+  return readEvidenceByCommand(db, userId, commandId);
+}
+
+export interface RecordDeliveryEventInput {
+  readonly userId: string; readonly component: string; readonly packageId: string; readonly idempotencyKey: string;
+  /** The id of the system delivery event (an opaque reference to the delivery side's own record). One source event counts once, ever; a replay under any key is an applied replay. */
+  readonly sourceEventId: string;
+  /** The durable artifact the event delivered (opaque). One artifact counts once per package. */
+  readonly artifactRef: string;
+}
+/**
+ * System-path command `bundle_delivery_event`: records one system delivery event for a bundle that is `authorized` or `partial`. The
+ * delivery COUNT of the bundle is the number of these rows (at most three), read by `recordBundleDelivery`; no caller asserts a count.
+ * Whether the event is TRUE stays with the delivery side (M6b/M8a): the named component and the source event id are the audit hooks.
+ */
+export async function recordDeliveryEvent(db: LedgerDb, input: RecordDeliveryEventInput): Promise<EvidenceRecord> {
+  const userId = assertUuid(input.userId), component = assertComponent(input.component), packageId = assertUuid(input.packageId), idempotencyKey = assertIdempotencyKey(input.idempotencyKey);
+  const sourceEventId = assertOpaqueId(input.sourceEventId), artifactRef = assertOpaqueId(input.artifactRef);
+  const { commandId } = await runDefinerCommand(db, "ledger_command_record_delivery", [userId, idempotencyKey, packageId, component, sourceEventId, artifactRef]);
+  return readEvidenceByCommand(db, userId, commandId);
+}
+
+export type RecordBundleDeliveryInput = BundleCommandInput;
+/**
+ * System command `bundle_record_delivery`. The artifact count is READ from the append-only delivery evidence of the package (the
+ * number of distinct recorded delivery events), never taken from the caller: exactly 3 reach `delivered_3_of_3` (from `authorized`
+ * or `partial`); 0, 1 or 2 only ever reach `partial` (from `authorized`), never complete automatically. The database repeats the check
+ * (0009 binds the event's count to the evidence rows), so a raw event with another count is refused too.
  */
 export async function recordBundleDelivery(db: LedgerDb, input: RecordBundleDeliveryInput): Promise<BundleRecord> {
   const { userId, component, packageId, idempotencyKey } = bundleInput(input);
-  if (typeof input.artifactCount !== "number" || !Number.isInteger(input.artifactCount) || input.artifactCount < 0 || input.artifactCount > 3) throw new LedgerError("INVALID_INPUT");
-  const artifactCount = input.artifactCount, evidenceRef = assertEvidenceRef(input.evidenceRef);
-  return runBundleCommand(db, { userId, packageId, actor: { kind: "system", component }, commandKind: "bundle_record_delivery", idempotencyKey, payload: { packageId, artifactCount, evidenceRef } }, async tx => {
+  return runBundleCommand(db, { userId, packageId, actor: { kind: "system", component }, commandKind: "bundle_record_delivery", idempotencyKey, payload: { packageId } }, async tx => {
     const bundle = await lockBundle(tx, packageId);
+    const artifactCount = Number((await tx.query(`SELECT count(*)::int AS n FROM ${S}.ledger_evidence_records WHERE evidence_kind = 'delivery_event' AND package_id = $1 AND user_id = $2`, [packageId, userId])).rows[0]?.["n"]);
+    if (!Number.isInteger(artifactCount) || artifactCount < 0 || artifactCount > 3) throw new LedgerError("DATABASE_ERROR");
     const target: PlaneCBundleState = artifactCount === 3 ? "delivered_3_of_3" : "partial";
     requireEdge(bundle.state, target);
-    await insertPackageEvent(tx, packageId, bundle.state, target, { artifactCount, evidenceRef });
+    await insertPackageEvent(tx, packageId, bundle.state, target, { artifactCount, evidenceRef: `delivery-events:${artifactCount}` });
   });
 }
 
@@ -305,7 +381,8 @@ export async function openRefinements(db: LedgerDb, input: BundleCommandInput): 
 }
 
 export type BeginClosureTrigger =
-  | { readonly kind: "explicit_close_request" }
+  /** The customer's explicit close request, as the append-only evidence row `recordCloseRequest` returned. Verified in the database: same user, same package, kind close request, used at most once. */
+  | { readonly kind: "explicit_close_request"; readonly closeRequestEvidenceId: string }
   /** A first final of this package was authorized (reserved) while the package was open. Verified against the stored reservation. */
   | { readonly kind: "final_authorized"; readonly finalReservationId: string };
 /**
@@ -317,7 +394,8 @@ export async function beginBundleClosure(db: LedgerDb, input: BundleCommandInput
   const trigger = input.trigger;
   if (typeof trigger !== "object" || trigger === null || (trigger.kind !== "final_authorized" && trigger.kind !== "explicit_close_request")) throw new LedgerError("INVALID_INPUT");
   const finalReservationId = trigger.kind === "final_authorized" ? assertUuid(trigger.finalReservationId) : null;
-  return runBundleCommand(db, { userId, packageId, actor: { kind: "system", component }, commandKind: "bundle_begin_closure", idempotencyKey, payload: { packageId, trigger: finalReservationId === null ? { kind: trigger.kind } : { kind: trigger.kind, finalReservationId } } }, async tx => {
+  const closeRequestEvidenceId = trigger.kind === "explicit_close_request" ? assertUuid(trigger.closeRequestEvidenceId) : null;
+  return runBundleCommand(db, { userId, packageId, actor: { kind: "system", component }, commandKind: "bundle_begin_closure", idempotencyKey, payload: { packageId, trigger: finalReservationId !== null ? { kind: trigger.kind, finalReservationId } : { kind: trigger.kind, closeRequestEvidenceId } } }, async tx => {
     const bundle = await lockBundle(tx, packageId); const slots = await lockSlots(tx, packageId);
     requireEdge(bundle.state, "closure_pending");
     if (slots.some(s => s.state === "pending" || s.state === "unknown")) throw new LedgerBusinessRejection("INVALID_TRANSITION"); // pending|unknown are locked
@@ -326,7 +404,12 @@ export async function beginBundleClosure(db: LedgerDb, input: BundleCommandInput
       if (!r) throw new LedgerError("NOT_FOUND");
       if (r.state !== "reserved" || r.pre_attempt_package_state !== "open_for_refinements") throw new LedgerBusinessRejection("INVALID_TRANSITION");
     }
-    await insertPackageEvent(tx, packageId, bundle.state, "closure_pending", { beginReason: trigger.kind, ...(finalReservationId === null ? {} : { finalReservationId }) });
+    if (closeRequestEvidenceId !== null) {
+      // The request is a recorded fact of THIS package and user (absent or foreign: NOT_FOUND, D11) that has not started a closure yet.
+      if (!(await tx.query(`SELECT 1 FROM ${S}.ledger_evidence_records WHERE evidence_id = $1 AND user_id = $2 AND package_id = $3 AND evidence_kind = 'explicit_close_request'`, [closeRequestEvidenceId, userId, packageId])).rows.length) throw new LedgerError("NOT_FOUND");
+      if ((await tx.query(`SELECT 1 FROM ${S}.ledger_package_events WHERE close_request_evidence_id = $1`, [closeRequestEvidenceId])).rows.length) throw new LedgerBusinessRejection("INVALID_TRANSITION");
+    }
+    await insertPackageEvent(tx, packageId, bundle.state, "closure_pending", { beginReason: trigger.kind, ...(finalReservationId === null ? {} : { finalReservationId }), ...(closeRequestEvidenceId === null ? {} : { closeRequestEvidenceId }) });
   });
 }
 

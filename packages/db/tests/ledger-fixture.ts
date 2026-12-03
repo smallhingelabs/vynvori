@@ -5,7 +5,7 @@ import { appendGrantEntry, ensureWallet, runLedgerCommand, type LedgerDb } from 
 import { applyLedgerMigrations, ledgerMigrationPlan, LEDGER_TEST_DATABASE } from "../src/ledger-migrations";
 
 /** Fixture allow-list (ADR-0021 D15). Later steps append their file's name here. */
-export const LEDGER_TEST_NAMES = ["migrations", "fixture", "concurrency", "core", "privileges", "quotes", "promo", "isolation", "reservations", "settlement", "entitlements", "invariants", "acceptance", "commands"] as const;
+export const LEDGER_TEST_NAMES = ["migrations", "fixture", "concurrency", "core", "privileges", "quotes", "promo", "isolation", "reservations", "settlement", "entitlements", "invariants", "acceptance", "commands", "closure"] as const;
 export type LedgerTestName = (typeof LEDGER_TEST_NAMES)[number];
 export const databaseFor = (name: LedgerTestName) => `vynvori_m7_${name}_test`;
 
@@ -144,6 +144,8 @@ export async function registerSyntheticGrantSource(client: { query(text: string,
   return grantSourceId;
 }
 /** Inserts a synthetic verified profile (issuer + subject) and its empty wallet. Returns the lowercase profile id. */
+/** The verified identity (issuer + subject) of a profile that `syntheticProfileWithWallet` created: what a customer-path caller would pass as the actor of a close request. */
+export const syntheticActor = (profileId: string) => ({ issuer: "https://synthetic.invalid", subject: "synthetic-" + profileId });
 export async function syntheticProfileWithWallet(client: Client) {
   const profileId = randomUUID(), subject = "synthetic-" + profileId;
   await client.query("INSERT INTO vynvori_identity.profiles(id, issuer, subject) VALUES($1, 'https://synthetic.invalid', $2)", [profileId, subject]);

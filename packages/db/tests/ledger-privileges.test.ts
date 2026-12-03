@@ -9,7 +9,7 @@ import { ledgerMigrationPlan } from "../src/ledger-migrations";
 import { databaseFor, dropLedger, freshEmptyDatabase, grantSyntheticCredits, ledgerPoolAs, ledgerTarget, registerSyntheticGrantSource } from "./ledger-fixture";
 import { assessQuoteForAuthorization, getQuote, issueQuote, renewQuote } from "../src/ledger-quotes";
 import { authorizeQuote, getReservation, recordWorkflowRef, releaseReservation } from "../src/ledger-reservations";
-import { getBundleState, openRefinements, recordBundleDelivery, skipRefinementSlot } from "../src/ledger-entitlements";
+import { getBundleState, openRefinements, recordBundleDelivery, recordDeliveryEvent, skipRefinementSlot } from "../src/ledger-entitlements";
 import { holdReservation, settleReservation } from "../src/ledger-settlement";
 import { recordVendorCostEvidence } from "../src/ledger-evidence";
 import { SYNTHETIC_BUNDLE_HOLD, SYNTHETIC_CHARGES, SYNTHETIC_FINAL_HOLD, SYNTHETIC_HOLDS, consent, currentPricePolicy, eligibilityPort, issueTestQuote, releaseEvidence } from "./ledger-reservation-fixture";
@@ -50,11 +50,14 @@ const APPLY_RESERVATION = "vynvori_ledger.ledger_entries_apply_to_reservation()"
 /** The five S10 (0008) definer command functions, as callable signatures. */
 const S10_COMMANDS = ["vynvori_ledger.ledger_command_authorize(uuid, text, text, boolean, text, uuid, timestamptz, text)", "vynvori_ledger.ledger_command_dispatch(uuid, text, uuid, text)",
   "vynvori_ledger.ledger_command_release(uuid, text, uuid, text, text, text)", "vynvori_ledger.ledger_command_settle(uuid, text, uuid, text, text, text, boolean, boolean)",
-  "vynvori_ledger.ledger_command_hold(uuid, text, uuid, text, text, text, text)"];
+  "vynvori_ledger.ledger_command_hold(uuid, text, uuid, text, text, text, text)",
+  // S11 (0009): the two append-only evidence commands, granted like the S10 commands.
+  "vynvori_ledger.ledger_command_record_close_request(uuid, text, uuid, text, text, text)", "vynvori_ledger.ledger_command_record_delivery(uuid, text, uuid, text, text, text)"];
 /** Every S5 (0005) trigger function, with a timing at which it can be attached to a TEMP table for the context-check probe. */
 const S5_FUNCTIONS = ["ledger_authorizations_check_insert", "ledger_packages_check_insert", "credit_reservations_check_insert", "credit_reservations_update_guard",
   "credit_reservations_check_not_pending", "ledger_authorizations_check_complete", "ledger_entries_bind_reservation", "ledger_entries_apply_to_reservation",
-  "ledger_quotes_refuse_authorized_lineage", "ledger_commands_definer_kinds_guard", "credit_reservations_workflow_ref_guard"].map(name => `vynvori_ledger.${name}()`);
+  "ledger_quotes_refuse_authorized_lineage", "ledger_commands_definer_kinds_guard", "credit_reservations_workflow_ref_guard",
+  "ledger_evidence_records_guard", "ledger_commands_evidence_kinds_guard", "ledger_package_events_evidence_bind"].map(name => `vynvori_ledger.${name}()`);
 
 test("privilege model B: a non-superuser runtime role cannot move wallet balances, mint credits or alter the ledger", { skip: ledgerTarget.skip }, async t => {
   assert.ok(ledgerTarget.url, "CI_REQUIRE_PG_TESTS=1 requires M7_TEST_POSTGRES_URL or M2_CREATIVE_DATABASE_URL");
@@ -83,7 +86,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
       await admin.query(`GRANT USAGE ON SCHEMA vynvori_identity TO ${q(owner)}`);
       await admin.query(`GRANT REFERENCES ON vynvori_identity.profiles TO ${q(owner)}`);
 
-      await t.test("the migration applies as a plain non-superuser owner; exactly nine definer functions (the four trigger-side writers and the five S10 commands), owned by the owner; the trigger-side writers are not executable by the runtime role, the commands only through an explicit EXECUTE grant", async () => {
+      await t.test("the migration applies as a plain non-superuser owner; exactly eleven definer functions (the four trigger-side writers, the five S10 commands and the two S11 evidence commands), owned by the owner; the trigger-side writers are not executable by the runtime role, the commands only through an explicit EXECUTE grant", async () => {
         await admin.query(`SET ROLE ${q(owner)}`);
         try { for (const sql of migrationSql()) await admin.query(sql); } finally { await admin.query("RESET ROLE"); }
         // runtime grants as the S9 proposal will shape them (test only; the migration grants nothing)
@@ -106,6 +109,8 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
           // S7 (ADR-0021 S7 addendum): SELECT, INSERT on the two insert-only event tables and SELECT on the slots; NO UPDATE on packages or slots.
           await admin.query(`GRANT SELECT, INSERT ON vynvori_ledger.ledger_package_events, vynvori_ledger.refinement_slot_events TO ${q(role)}`);
           await admin.query(`GRANT SELECT ON vynvori_ledger.refinement_slots TO ${q(role)}`);
+          // S11 (ADR-0021 S11 addendum): the evidence rows are READ by the S7 commands and the package-event bind trigger; they are written only by the two evidence commands.
+          await admin.query(`GRANT SELECT ON vynvori_ledger.ledger_evidence_records TO ${q(role)}`);
           // SELECT ... FOR UPDATE needs an UPDATE privilege on at least one column (as with GRANT UPDATE (user_id) ON wallets above). The
           // lock-only grants are on identity columns the update guards never let change: no state or field can move through them.
           await admin.query(`GRANT UPDATE (package_id) ON vynvori_ledger.ledger_packages TO ${q(role)}`);
@@ -117,7 +122,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
         await admin.query(`GRANT SELECT, UPDATE ON vynvori_ledger.wallets TO ${q(rtt)}`);
         assert.equal((await admin.query(`SELECT has_function_privilege($1, '${APPLY}', 'EXECUTE') AS x`, [rt])).rows[0].x, false);
         const definers = (await admin.query("SELECT p.proname, pg_get_userbyid(p.proowner) AS owner FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace AND p.prosecdef")).rows;
-        assert.deepEqual(definers.sort((a, b) => a.proname.localeCompare(b.proname)), [...["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_hold", "ledger_command_release", "ledger_command_settle", "ledger_entries_apply_to_reservation", "ledger_entries_apply_to_wallet", "ledger_package_events_apply", "refinement_slot_events_apply"].map(proname => ({ proname, owner }))], "exactly nine definers: S2's wallet writer, S5's reservation writer, S7's package and slot writers and S10's five command functions");
+        assert.deepEqual(definers.sort((a, b) => a.proname.localeCompare(b.proname)), [...["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_hold", "ledger_command_release", "ledger_command_settle", "ledger_entries_apply_to_reservation", "ledger_entries_apply_to_wallet", "ledger_package_events_apply", "ledger_command_record_close_request", "ledger_command_record_delivery", "refinement_slot_events_apply"].sort((a, b) => a.localeCompare(b)).map(proname => ({ proname, owner }))], "exactly eleven definers: S2's wallet writer, S5's reservation writer, S7's package and slot writers, S10's five command functions");
         for (const fn of S10_COMMANDS) {
           assert.equal((await admin.query("SELECT has_function_privilege($1, $2, 'EXECUTE') AS x", [rt, fn])).rows[0].x, true, `${fn}: granted explicitly above`);
           assert.equal((await admin.query("SELECT has_function_privilege($1, $2, 'EXECUTE') AS x", [rtt, fn])).rows[0].x, false, `${fn}: no EXECUTE through PUBLIC`);
@@ -606,13 +611,17 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
       });
 
       let s7Funds = 0;
+      /** n system delivery events through the S11 definer command (the only way a delivery count exists). */
+      const deliverEvents = async (db: Pool, base: { userId: string; component: string; packageId: string }, n: number, tag: string) => {
+        for (let i = 1; i <= n; i++) await recordDeliveryEvent(db, { ...base, idempotencyKey: `${tag}-evt-key-${i}-0000001`, sourceEventId: `${tag}-evt-${i}`, artifactRef: `${tag}-art-${i}` });
+      };
       /** A user with a funded wallet and one authorized bundle, advanced to `stage` through the REAL commands as the restricted runtime role. */
       const s7Bundle = async (stage: "authorized" | "delivered" | "open") => {
         const user = await profile(); await ensureWallet(rtPool, user);
         await grantSyntheticCredits(rtPool, { userId: user, grantSourceId: source, sourceRef: `s7-funds-${++s7Funds}`, units: SYNTHETIC_BUNDLE_HOLD });
         const bundle = await s5Authorize(rtPool, user, await issueTestQuote(rtPool, user, "bundle", `priv-s7-bundle-${s7Funds}`));
         const base = { userId: user, component: "priv", packageId: bundle.packageId! };
-        if (stage !== "authorized") await recordBundleDelivery(rtPool, { ...base, artifactCount: 3, evidenceRef: "priv/delivery", idempotencyKey: `priv-s7-delivery-${s7Funds}-0001` });
+        if (stage !== "authorized") { await deliverEvents(rtPool, base, 3, `priv-s7-${s7Funds}`); await recordBundleDelivery(rtPool, { ...base, idempotencyKey: `priv-s7-delivery-${s7Funds}-0001` }); }
         if (stage === "open") await openRefinements(rtPool, { ...base, idempotencyKey: `priv-s7-open-${s7Funds}-00001` });
         return { ...base, idempotencyKey: `priv-s7-next-${s7Funds}-000001` };
       };
@@ -692,7 +701,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
         assert.equal((await admin.query("SELECT has_table_privilege($1, 'vynvori_ledger.refinement_slots', 'INSERT') AS x", [slotdef])).rows[0].x, false, "the slot definer cannot create slots");
         assert.equal((await admin.query("SELECT has_column_privilege($1, 'vynvori_ledger.refinement_slots', 'ordinal', 'UPDATE') AS x", [slotdef])).rows[0].x, false, "nor change a slot's identity columns");
         const run = (command: Priv[4], b: Awaited<ReturnType<typeof s7Bundle>>) =>
-          command === "delivery" ? recordBundleDelivery(rtPool, { ...b, artifactCount: 3, evidenceRef: "priv/delivery-2" })
+          command === "delivery" ? deliverEvents(rtPool, b, 3, "priv-s7-run-" + b.packageId).then(() => recordBundleDelivery(rtPool, b))
             : command === "open" ? openRefinements(rtPool, b) : skipRefinementSlot(rtPool, { userId: b.userId, packageId: b.packageId, ordinal: 2, idempotencyKey: b.idempotencyKey });
         for (const [label, grant, revoke, stage, command] of [...pkgPrivs, ...slotPrivs]) {
           const b = await s7Bundle(stage); // advanced with ALL privileges still in place: the exact lists are enough
