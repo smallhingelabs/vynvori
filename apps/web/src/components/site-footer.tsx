@@ -1,8 +1,11 @@
 import Link from "next/link";
+import { activeBrand } from "@/brands";
+import { FOOTER_NOTES } from "@/lib/spec-copy";
 import { BrandSymbol } from "./home/symbol";
 export function SiteFooter() {
-  return <footer className="site-footer"><div className="ftr-label"><BrandSymbol className="ftr-symbol" accentDiamond /><p className="ftr-word">VYNVORI</p><p className="meta">Made in Dhaka</p><p className="meta muted">Black oversized tee · your art · checked by hand</p></div>
-    <nav aria-label="Footer navigation"><Link href="/customize">Start designing</Link><Link href="/studio">AI Design Studio</Link><Link href="/products/black-oversized-tshirt">The shirt</Link><Link href="/gallery">Community</Link><Link href="/account" prefetch={false}>Account</Link></nav>
-    <div className="footer-note"><p>Private preview. Illustrative reference art; commercial rights and product details await verification. No purchases, uploads or generation.</p><p>Later, not yet: a loyalty programme and a marketplace for artists.</p></div>
+  const brand = activeBrand();
+  return <footer className="site-footer"><div className="ftr-label"><BrandSymbol className="ftr-symbol" accentDiamond /><p className="ftr-word">{brand.name}</p><p className="meta">{brand.footer.place}</p><p className="meta muted">{brand.footer.descriptor}</p></div>
+    <nav aria-label="Footer navigation">{brand.navigation.footer.map(({ label, href }) => <Link key={href} href={href} {...(href === "/account" ? { prefetch: false } : {})}>{label}</Link>)}</nav>
+    <div className="footer-note">{FOOTER_NOTES.map(note => <p key={note}>{note}</p>)}</div>
   </footer>;
 }

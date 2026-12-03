@@ -25,7 +25,7 @@ async function sessionStatus(): Promise<Status> {
     return response.status === 401 ? "signed-out" : "unavailable";
   } catch { return "unavailable"; }
 }
-export function AuthPanel() {
+export function AuthPanel({ brandName }: { brandName: string }) {
   const [status, setStatus] = useState<Status>("checking"), [busy, setBusy] = useState(false), [notice, setNotice] = useState("");
   const mounted = useRef(false), checking = useRef(false), operation = useRef(false), revision = useRef(0);
   const sessionExpired = useCallback(() => { revision.current++; setStatus("signed-out"); setNotice("Your session needs to be renewed. Please sign in again."); }, []);
@@ -68,12 +68,12 @@ export function AuthPanel() {
       const response = await authPost("/api/auth/logout", {}), result = await response.json();
       if (!response.ok || result?.localRevoked !== true) throw new Error();
       setStatus("signed-out");
-      setNotice(result.upstream === "confirmed" ? "Signed out of VYNVORI." : "You are signed out here. Some connected access may take longer to close.");
+      setNotice(result.upstream === "confirmed" ? `Signed out of ${brandName}.` : "You are signed out here. Some connected access may take longer to close.");
     } catch { setNotice("We could not confirm sign-out. Please try again."); }
     finally { setBusy(false); operation.current = false; }
   }
   return <div aria-busy={status === "checking" || busy}>
-    <p className="lede" role="status" aria-live="polite">{status === "checking" ? "Checking your session…" : status === "signed-in" ? "You are signed in to VYNVORI." : status === "signed-out" ? "Sign in with your TCM account to continue." : "Account services are temporarily unavailable."}</p>
+    <p className="lede" role="status" aria-live="polite">{status === "checking" ? "Checking your session…" : status === "signed-in" ? `You are signed in to ${brandName}.` : status === "signed-out" ? "Sign in with your TCM account to continue." : "Account services are temporarily unavailable."}</p>
     {notice && <p role="status" aria-live="polite">{notice}</p>}
     {status === "signed-in" && !busy && <AccountDetails post={authPost} onSessionExpired={sessionExpired} />}
     {status === "signed-in" ? <Button variant="outline" disabled={busy} onClick={() => void signOut()}>{busy ? "Signing out…" : "Sign out"}</Button>
