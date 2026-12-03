@@ -20,7 +20,6 @@ import { getReservation, type ReservationRecord } from "./ledger-reservations";
  * function re-checks its shape and binds its operationId to the reservation's own operation read from the database, and the entry
  * stores its kind and reference. See the S6 and S10 addenda's honest limits for what this cannot prove in W1.
  */
-const S = "vynvori_ledger";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const COMPONENT = /^[a-z][a-z0-9_-]*$/;
 /** Technical bound shared with the database CHECK in the binding trigger; not a business value (private, never exported). */
