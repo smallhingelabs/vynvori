@@ -65,7 +65,7 @@ export function authorizePromo(ctx: EngineContext, record: ProjectRecord, comman
 }
 
 /** The Plane B statuses an operation passes through to show a public state, in order. Each hop is checked against the graph. */
-function planeBHops(publicState: string, outcome: ProviderOutcome): PlaneBStatus[] {
+export function planeBHops(publicState: string, outcome: ProviderOutcome): PlaneBStatus[] {
   switch (publicState) {
     case "running": return ["running"];
     case "artifact_persisting": return ["result_received", "artifact_persisting"];

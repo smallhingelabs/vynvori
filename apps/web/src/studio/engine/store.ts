@@ -7,7 +7,9 @@
 //
 // Types here are JSON-serializable on purpose: a durable adapter (deferred, Q4) would store them as they are. SM2a and SM2b APPEND fields
 // and union members to these types; they do not rewrite them.
-import { canTransitionPlaneA, type PlaneAStage, type PlaneBStatus, type PlaneCPromoState, type StudioScreenV1 } from "@vynvori/contracts";
+import {
+  canTransitionPlaneA, type PlaneAStage, type PlaneBStatus, type PlaneCBundleState, type PlaneCCommandState, type PlaneCPromoState, type StudioScreenV1,
+} from "@vynvori/contracts";
 import type { StudioScope } from "../scope";
 import type { NormalizedBrief } from "../types";
 import type { ProviderOutcome, Scenario } from "../fixtures/scenarios";
@@ -42,12 +44,27 @@ export type StoredQuote = Readonly<{
 
 export type PromoOffer = Readonly<{ chosenDirectionId: string | null; quote: StoredQuote | null; claimId: string | null; operationId: string | null; versionId: string | null }>;
 
-/** One scripted operation. SM2a adds the concept kinds; the promo is the only provider-shaped operation before authorization. */
+/** One scripted operation: the promo (before authorization) or one of the three concept slots (SM2a). */
 export type OperationRecord = Readonly<{
-  operationId: string; kind: "promo"; outcome: ProviderOutcome; step: number;
+  operationId: string; kind: "promo" | "concept"; outcome: ProviderOutcome; step: number;
   /** Plane B status, moved only through canTransitionPlaneB. */
   planeB: PlaneBStatus; publicState: string; caseId: string | null; persistedVersionId: string | null; claimId: string | null;
+  /** SM2a, concept operations only: the slot (1 to 3) and the Plane C command state of its hold (moved only through canTransitionPlaneCCommand). */
+  slot?: 1 | 2 | 3; ledger?: PlaneCCommandState;
 }>;
+
+/**
+ * SM2a: the authorized 3+2 package. Exactly one slot per approved direction, allocated atomically on authorization. `state` is the internal
+ * Plane C bundle state (`open_for_refinements`, never the customer name); the projection maps it through toCustomerPackageState.
+ */
+export type PackageRecord = Readonly<{
+  packageId: string; quoteId: string; planVersionId: string; state: PlaneCBundleState;
+  /** Slot 1 to 3, in order: the direction each slot serves and the operation that runs it. */
+  slots: readonly [PackageSlot, PackageSlot, PackageSlot];
+  /** A delivered concept version the customer prefers. A non-financial preference: it changes no receipt, slot or package state. */
+  selectedVersionId: string | null;
+}>;
+export type PackageSlot = Readonly<{ slot: 1 | 2 | 3; directionId: string; operationId: string }>;
 
 export type CaseRecord = Readonly<{
   caseId: string; kind: "financial_reconciliation" | "quality_issue" | "lost_capability" | "partial_bundle"; state: "open" | "under_review" | "remedy_pending" | "resolved";
@@ -68,6 +85,8 @@ export type ProjectRecord = Readonly<{
   promo: PromoOffer; bundleQuote: StoredQuote | null;
   operations: Readonly<Record<string, OperationRecord>>; cases: readonly CaseRecord[];
   simulation: SimulationPatch;
+  /** SM2a: the authorized package, or null until a bundle is authorized. */
+  bundle: PackageRecord | null;
 }>;
 
 /** One identity-bound promo entitlement claim (Plane C promo machine). A claim in `verified_uncharged_failure` is dead and does not count. */
@@ -145,5 +164,5 @@ const NO_SIMULATION: SimulationPatch = Object.freeze({ capability: Object.freeze
 export const newProjectRecord = (projectId: string, scenarioId: string | null): ProjectRecord => ({
   schemaVersion: 1, projectId, revision: 0, scenarioId, stage: "brief_draft", brief: null, director: null, draft: null, approved: null, planRevision: 0,
   retiredPlanVersionIds: [], promo: { chosenDirectionId: null, quote: null, claimId: null, operationId: null, versionId: null }, bundleQuote: null,
-  operations: {}, cases: [], simulation: NO_SIMULATION,
+  operations: {}, cases: [], simulation: NO_SIMULATION, bundle: null,
 });
