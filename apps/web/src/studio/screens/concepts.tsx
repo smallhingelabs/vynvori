@@ -11,7 +11,7 @@
 //
 // No stylesheet is imported here (a screen component must render in Node for unit tests): the route or page imports `./concepts.css`.
 // Colours and type come from the shared role variables only, so both brands read the same markup.
-import type { ConceptCardV1, CustomerBundleFinancialSummaryV1, CustomerErrorCode, CustomerLedgerReceiptV1, RefinementSlotV1, StudioScreenV1, SupportCaseViewV1 } from "@vynvori/contracts";
+import type { ConceptCardV1, CustomerBundleFinancialSummaryV1, CustomerErrorCode, CustomerLedgerReceiptV1, StudioScreenV1, SupportCaseViewV1 } from "@vynvori/contracts";
 import { STUDIO_MOCK_FRAME } from "../../lib/spec-copy";
 import type { StudioScreenProps } from "../types";
 
@@ -127,7 +127,7 @@ const caseIdOf = (card: ConceptCardV1): string | null => {
   return operation && (operation.state === "under_review" || operation.state === "remedy_required") ? operation.caseId : null;
 };
 
-function Action({ action, label, pressed, subject }: Readonly<{ action: string; label: string; pressed?: boolean; subject?: string }>) {
+function Action({ action, label, pressed, subject }: Readonly<{ action: string; label: string; pressed?: boolean; subject?: string | undefined }>) {
   // aria-disabled, not disabled: the control stays in the tab order and says why it does nothing yet (SM8 connects it to the engine). The reason is
   // part of its accessible name instead of an id reference, because the gallery renders many variants on one page and ids would collide.
   return <button type="button" className="button button-outline cs-action" data-st-action={action} data-st-subject={subject} aria-disabled="true" aria-pressed={pressed}>
@@ -142,6 +142,7 @@ function ConceptCard({ card, screen }: Readonly<{ card: ConceptCardV1; screen: C
     <article aria-label={`Concept ${n} of 3: ${card.directionTitle}`}>
       {saved && card.safePreviewUrl
         ? <figure className="cs-figure">
+          {/* biome-ignore lint/performance/noImgElement: static house art with fixed dimensions; next/image cannot load in the Node unit render and adds nothing for a placeholder */}
           <img className="cs-art" src={card.safePreviewUrl} alt={card.accessibleDescription} width={600} height={800} loading="lazy" decoding="async" />
           <figcaption className="meta">House art sample, not generated output</figcaption>
         </figure>
