@@ -18,7 +18,7 @@ test("ledger plan loads, pins the reviewed SQL and lists 0001 (schema only), 000
 });
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here (the planSha256 argument alone is circular).
-const GOLDEN_PLAN_JSON_SHA256 = "b9b4416ef1df7c57d31adc301623d664ab5aec204812b9023a3e3d857d11108b";
+const GOLDEN_PLAN_JSON_SHA256 = "76c1a06ad3e964130b541245245a66c39140034dabd1284aae8fdf228155f800";
 const GOLDEN_0001_SQL_SHA256 = "a8273f3fac59de2d0c2f1a661a852d22b9a360c9d9c83e672bd7f0d25d74ef4e";
 const GOLDEN_0002_SQL_SHA256 = "28a6d0e3727bf8c8cd20d98586d2f2564cb57df31412cd655c150e720ea2ea82";
 const GOLDEN_0003_SQL_SHA256 = "f32217a8a099728e5956a2166cf6ecc163cb2ea12af4511879fd0e282ba46159";
@@ -29,7 +29,7 @@ const GOLDEN_0007_SQL_SHA256 = "f0ca7b72f280b507e68accab25eaa3b712fe0bfca389ace9
 const GOLDEN_0008_SQL_SHA256 = "c92f5f439267aafad451daf4221233289c41d0b9292eb2f17b9b0c72ee21d4c5";
 const GOLDEN_0009_SQL_SHA256 = "ea59fccf89dfe1abf4e54aa37b098ea776375ed0ff656f098133ab91f057c1dd";
 const GOLDEN_0010_SQL_SHA256 = "1dd0658e1894db4504835ef8cbc8b24696ae7a793831a01f7bf4158532674df0";
-const GOLDEN_0011_SQL_SHA256 = "PLACEHOLDER_0011";
+const GOLDEN_0011_SQL_SHA256 = "2f783f7f9ea06ef50350ead34e0933c993fdd3d945f4a9957df3737e164fe58d";
 const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 test("golden digests pin plan.json, 0001, 0002, 0003, 0004, 0005, 0006, 0007, 0008, 0009, 0010 and 0011 independently of the loader", () => {
   assert.equal(sha(join(planDir, "plan.json")), GOLDEN_PLAN_JSON_SHA256);
@@ -170,6 +170,34 @@ test("0010 is additive: exactly one invoker-rights trigger function and one BEFO
   assert.doesNotMatch(down, /\b(CASCADE|TRUNCATE|GRANT|INSERT|UPDATE|ALTER|DROP\s+TABLE|DROP\s+COLUMN|DELETE\s+FROM\s+vynvori_ledger\.)/i, "the rollback never touches a ledger row, table or column");
   assert.equal([...down.matchAll(/DROP\s+FUNCTION\s+/gi)].length, 1, "the rollback drops exactly one function");
   assert.equal([...down.matchAll(/DROP\s+TRIGGER\s+/gi)].length, 1, "and exactly one trigger");
+  assert.deepEqual([...down.matchAll(/DELETE\s+FROM\s+([\w.]+)/gi)].map(m => m[1]), ["vynvori_ledger_migrations.applied"], "the only delete is the journal row");
+});
+test("0011 is additive: exactly two SECURITY DEFINER promo commands and three invoker-rights guard functions with three BEFORE INSERT triggers; every function revoked from PUBLIC and pinned; no grant, role, owner, ALTER, DROP, delete, update, dynamic SQL or Medusa; only the promo tables are inserted; the rollback drops only those objects and the journal row", () => {
+  const original = readFileSync(join(planDir, "0011_definer_promo_commands.sql"), "utf8").replace(/--.*$/gm, "");
+  const sql = original.replace(/'[^']*'/g, "''");
+  const revokes = [...sql.matchAll(/REVOKE\s+ALL\s+ON\s+FUNCTION\s+(vynvori_ledger\.\w+)\(([a-z, ]*)\)\s+FROM\s+PUBLIC\s*;/gi)].map(m => m[1]! + "(" + m[2]!.replace(/\s+/g, "") + ")");
+  const functions = [...sql.matchAll(/CREATE\s+FUNCTION\s+(vynvori_ledger\.\w+)\(([^)]*)\)/gi)].map(m => m[1]! + "(" + m[2]!.split(",").map(a => a.trim().split(/\s+/).pop()).filter(Boolean).join(",") + ")");
+  assert.deepEqual([...functions].sort(), ["vynvori_ledger.ledger_command_promo_claim(uuid,text,text)", "vynvori_ledger.ledger_command_promo_outcome(uuid,text,uuid,text,text,text,text,boolean,boolean)",
+    "vynvori_ledger.ledger_commands_promo_kinds_guard()", "vynvori_ledger.promo_claim_events_definer_guard()", "vynvori_ledger.promo_claims_definer_guard()"], "0011 adds exactly five functions");
+  assert.deepEqual([...revokes].sort(), [...functions].sort(), "every function is revoked from PUBLIC and nothing else is");
+  const rest = sql.replace(/REVOKE\s+ALL\s+ON\s+FUNCTION\s+vynvori_ledger\.\w+\([a-z, ]*\)\s+FROM\s+PUBLIC\s*;/gi, "");
+  assert.doesNotMatch(rest, /\b(GRANT|REVOKE|ALTER|DROP|OWNER\s+TO|CREATE\s+(SCHEMA|ROLE|EXTENSION|USER|TABLE|INDEX)|DELETE\s+FROM|UPDATE\s+vynvori|TRUNCATE\s+TABLE|medusa|CASCADE)\b/i, "no grant, role, owner, ALTER, DROP, delete, update, table DDL or Medusa reference in a migration");
+  assert.doesNotMatch(rest, /\bEXECUTE\s+(format|'|\$)/i, "no dynamic SQL");
+  assert.doesNotMatch(original, /regrole/i, "no identifier-parsing role cast");
+  assert.deepEqual([...rest.matchAll(/vynvori_identity\.\w+/g)].map(m => m[0]), ["vynvori_identity.profiles"], "the identity schema is read once (the claimant's issuer and subject) and never altered");
+  assert.equal([...rest.matchAll(/SECURITY\s+DEFINER/gi)].length, 2, "exactly the two command functions are SECURITY DEFINER");
+  assert.deepEqual([...rest.matchAll(/CREATE\s+FUNCTION\s+(vynvori_ledger\.\w+)\([^$]*?SECURITY\s+DEFINER/gi)].map(m => m[1]).sort(), ["vynvori_ledger.ledger_command_promo_claim", "vynvori_ledger.ledger_command_promo_outcome"]);
+  for (const fn of rest.matchAll(/CREATE\s+FUNCTION[^$]*?AS\s+\$fn\$/gi)) assert.match(fn[0], /SET\s+search_path\s*=\s*pg_catalog,\s*pg_temp\s+AS/i, "every function pins search_path, pg_temp last");
+  assert.deepEqual([...rest.matchAll(/CREATE\s+TRIGGER\s+(\w+)\s+(BEFORE\s+\w+)\s+ON\s+([\w.]+)/gi)].map(m => `${m[1]} ${m[2]} ${m[3]}`),
+    ["ledger_commands_promo_kinds_guard BEFORE INSERT vynvori_ledger.ledger_commands", "promo_claims_definer_guard BEFORE INSERT vynvori_ledger.promo_claims", "promo_claim_events_definer_guard BEFORE INSERT vynvori_ledger.promo_claim_events"]);
+  assert.equal([...original.matchAll(/fired from an unexpected context/g)].length, 3, "each of the three guard functions verifies what fired it");
+  for (const match of sql.matchAll(/CREATE\s+FUNCTION\s+([\w.]+)/gi)) assert.match(match[1]!, /^vynvori_ledger\./, "every created function lives in vynvori_ledger");
+  assert.deepEqual([...rest.matchAll(/INSERT\s+INTO\s+([\w.]+)/gi)].map(m => m[1]).sort(), ["vynvori_ledger.promo_claim_events", "vynvori_ledger.promo_claim_events", "vynvori_ledger.promo_claims"], "inserts exist only inside the command functions and only into the promo tables (the command row goes through the 0008 helper); no seed row");
+  assert.equal([...rest.matchAll(/ledger_command_begin\(/g)].length, 2, "both commands take the wallet lock first through the 0008 helper");
+  const down = readFileSync(join(planDir, "rollback/0011_definer_promo_commands.down.sql"), "utf8").replace(/--.*$/gm, "").replace(/'[^']*'/g, "''");
+  assert.doesNotMatch(down, /\b(CASCADE|TRUNCATE|GRANT|INSERT|UPDATE|ALTER|DROP\s+TABLE|DROP\s+COLUMN|DELETE\s+FROM\s+vynvori_ledger\.)/i, "the rollback never touches a ledger row, table or column");
+  assert.equal([...down.matchAll(/DROP\s+FUNCTION\s+/gi)].length, 5, "the rollback drops exactly five functions");
+  assert.equal([...down.matchAll(/DROP\s+TRIGGER\s+/gi)].length, 3, "and exactly three triggers");
   assert.deepEqual([...down.matchAll(/DELETE\s+FROM\s+([\w.]+)/gi)].map(m => m[1]), ["vynvori_ledger_migrations.applied"], "the only delete is the journal row");
 });
 test("plan validation: requires must be exactly the identity schema; files unique and strictly increasing", () => {
@@ -425,6 +453,61 @@ test("ledger migration journal: apply, replay, drift, rollback guards, up-down-u
       await client.query("UPDATE vynvori_ledger_migrations.applied SET sha256='0'||substr(sha256,2) WHERE file='0002_wallet_ledger.sql'");
       await assert.rejects(applyLedgerMigrations(client, expected), code("HISTORY_OR_SCHEMA_DRIFT"));
       await client.query("UPDATE vynvori_ledger_migrations.applied SET sha256=$1 WHERE file='0002_wallet_ledger.sql'", [plan.migrations[1]!.sha256]);
+    });
+    await t.test("0011 rollback refuses while a later migration is journaled and while an object is missing; it is NOT refused by existing promo rows and deletes or changes none of them (non-destructive)", async () => {
+      await client.query("INSERT INTO vynvori_ledger_migrations.applied(file,sha256) VALUES('0012_future_step.sql', repeat('b',64))");
+      await assert.rejects(client.query(down11), /later ledger migration is applied/);
+      await client.query("DELETE FROM vynvori_ledger_migrations.applied WHERE file='0012_future_step.sql'");
+      for (const drop of [
+        "DROP TRIGGER promo_claims_definer_guard ON vynvori_ledger.promo_claims",
+        "DROP TRIGGER promo_claim_events_definer_guard ON vynvori_ledger.promo_claim_events",
+        "DROP TRIGGER ledger_commands_promo_kinds_guard ON vynvori_ledger.ledger_commands",
+        "DROP FUNCTION vynvori_ledger.ledger_command_promo_claim(uuid, text, text)",
+        "DROP FUNCTION vynvori_ledger.ledger_command_promo_outcome(uuid, text, uuid, text, text, text, text, boolean, boolean)",
+      ]) {
+        await client.query("BEGIN");
+        try { await client.query(drop); await assert.rejects(client.query(down11), /schema drift/, drop); } finally { await client.query("ROLLBACK"); }
+      }
+      assert.equal((await client.query("SELECT to_regprocedure('vynvori_ledger.ledger_command_promo_claim(uuid,text,text)') IS NULL AS gone")).rows[0].gone, false, "refused rollbacks leave the functions intact");
+      assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_trigger WHERE tgname IN ('ledger_commands_promo_kinds_guard','promo_claims_definer_guard','promo_claim_events_definer_guard') AND NOT tgisinternal")).rows[0].n, 3, "and the three guards");
+
+      // Real promo rows exist (inside a transaction that is rolled back, because the ledger tables are append-only): the rollback still runs and leaves every row as it was.
+      const u = "00000000-0000-4000-8000-00000000b011", claim = "00000000-0000-4000-8000-00000000b012", c1 = "00000000-0000-4000-8000-00000000b013", c2 = "00000000-0000-4000-8000-00000000b014";
+      const counts = async () => (await client.query("SELECT (SELECT count(*) FROM vynvori_ledger.promo_claims)::int AS claims, (SELECT count(*) FROM vynvori_ledger.promo_claim_events)::int AS events, (SELECT count(*) FROM vynvori_ledger.ledger_commands)::int AS commands, (SELECT state FROM vynvori_ledger.promo_claims WHERE claim_id = $1) AS state", [claim])).rows[0];
+      await client.query("BEGIN");
+      try {
+        await client.query("INSERT INTO vynvori_identity.profiles(id, issuer, subject) VALUES($1, 'https://synthetic.invalid', 'rollback-probe-0011')", [u]);
+        for (const [id, kind] of [[c1, "promo_claim"], [c2, "promo_outcome"]] as const) await client.query("INSERT INTO vynvori_ledger.ledger_commands(command_id,scope,idempotency_key,request_sha256,user_id,command_kind,outcome) VALUES($1,$2,$3,repeat('a',64),$4,$5,'applied')", [id, `${u}:${kind}`, "rollback-probe-key-" + kind, u, kind]);
+        await client.query("INSERT INTO vynvori_ledger.promo_claims(claim_id,user_id,issuer,subject,operation_id,state,event_seq) VALUES($1,$2,'https://synthetic.invalid','rollback-probe-0011','rollback-probe-op-0011','eligible',0)", [claim, u]);
+        await client.query("INSERT INTO vynvori_ledger.promo_claim_events(event_id,claim_id,user_id,operation_id,seq,from_state,to_state,evidence_kind,evidence_ref,command_id) VALUES(gen_random_uuid(),$1,$2,'rollback-probe-op-0011',1,'eligible','claim_reserved','claim_requested','probe',$3)", [claim, u, c1]);
+        await client.query("INSERT INTO vynvori_ledger.promo_claim_events(event_id,claim_id,user_id,operation_id,seq,from_state,to_state,evidence_kind,evidence_ref,command_id) VALUES(gen_random_uuid(),$1,$2,'rollback-probe-op-0011',2,'claim_reserved','claim_unknown','outcome_unknown','probe',$3)", [claim, u, c2]);
+        const before = await counts();
+        assert.equal(before.state, "claim_unknown");
+        await client.query(down11);
+        assert.deepEqual(await counts(), before, "the rollback changes no promo claim, event or command row");
+        assert.equal((await client.query("SELECT to_regprocedure('vynvori_ledger.ledger_command_promo_claim(uuid,text,text)') IS NULL AS gone")).rows[0].gone, true);
+        assert.equal((await client.query("SELECT count(*)::int AS n FROM vynvori_ledger_migrations.applied WHERE file = '0011_definer_promo_commands.sql'")).rows[0].n, 0, "the journal row is removed");
+      } finally { await client.query("ROLLBACK"); }
+      assert.equal((await client.query("SELECT to_regprocedure('vynvori_ledger.ledger_command_promo_claim(uuid,text,text)') IS NULL AS gone")).rows[0].gone, false, "the probe transaction rolled back, so the commands are back");
+    });
+    await t.test("0011 down removes exactly its five functions and three triggers and nothing of 0004 to 0010; up again re-applies exactly it and leaves 0011 applied", async () => {
+      const names = async () => (await client.query(`SELECT
+        (SELECT coalesce(string_agg(p.proname, ',' ORDER BY p.proname), '') FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace) AS fns,
+        (SELECT coalesce(string_agg(t.tgname || '@' || t.tgrelid::regclass::text, ',' ORDER BY t.tgname, t.tgrelid::regclass::text), '') FROM pg_trigger t WHERE NOT t.tgisinternal AND t.tgrelid IN (SELECT c.oid FROM pg_class c WHERE c.relnamespace = 'vynvori_ledger'::regnamespace)) AS trgs`)).rows[0] as { fns: string; trgs: string };
+      const mine = ["ledger_command_promo_claim", "ledger_command_promo_outcome", "ledger_commands_promo_kinds_guard", "promo_claim_events_definer_guard", "promo_claims_definer_guard"];
+      const withIt = await names();
+      for (const fn of mine) assert.ok(withIt.fns.split(",").includes(fn), fn + " exists");
+      await client.query(down11);
+      const without = await names();
+      assert.equal(without.fns, withIt.fns.split(",").filter(n => !mine.includes(n)).join(","), "exactly five functions are gone");
+      assert.equal(without.trgs.split(",").filter(Boolean).length, withIt.trgs.split(",").filter(Boolean).length - 3, "exactly three triggers are gone");
+      for (const fn of ["promo_claim_events_command_kind_bind()", "promo_claim_events_check()", "promo_claim_events_apply()", "promo_claims_update_guard()", "ledger_command_begin(uuid, text, text, text)"]) assert.equal((await client.query("SELECT to_regprocedure($1) IS NULL AS gone", [`vynvori_ledger.${fn}`])).rows[0].gone, false, fn + " remains");
+      assert.deepEqual((await client.query("SELECT file FROM vynvori_ledger_migrations.applied ORDER BY file")).rows.map(r => r.file), plan.migrations.slice(0, 10).map(m => m.file));
+      await assert.rejects(client.query(down11), /not applied/);
+      assert.equal((await applyLedgerMigrations(client, expected)).applied, 1, "up again applies exactly 0011");
+      assert.deepEqual(await names(), withIt, "the same functions and triggers as before the rollback");
+      assert.equal((await applyLedgerMigrations(client, expected)).applied, 0, "replay applies nothing");
+      assert.deepEqual((await client.query("SELECT file FROM vynvori_ledger_migrations.applied ORDER BY file")).rows.map(r => r.file), plan.migrations.map(m => m.file));
     });
     await t.test("0010 rollback refuses while a later migration is journaled and while an object is missing; it is NOT refused by existing promo rows and deletes or changes none of them (non-destructive)", async () => {
       await assert.rejects(client.query(down10), /later ledger migration is applied/, "0011 is journaled: 0010 cannot be rolled back before it");
