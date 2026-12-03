@@ -325,12 +325,10 @@ BEGIN
 END
 $fn$;
 
+-- The five pure helpers (catalogue, ceiling, step-up list, two CHECK helpers) keep PUBLIC EXECUTE on purpose: they read no table, hold only
+-- constants and shape tests, and the CHECK constraints on staff_grants evaluate them as whichever role inserts (a re-owned definer
+-- owner included). Everything that touches a table, a trigger or a decision is revoked from PUBLIC below.
 REVOKE ALL ON FUNCTION vynvori_support.reject_mutation() FROM PUBLIC;
-REVOKE ALL ON FUNCTION vynvori_support.staff_permission_catalogue() FROM PUBLIC;
-REVOKE ALL ON FUNCTION vynvori_support.staff_role_ceiling(text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION vynvori_support.staff_step_up_permissions() FROM PUBLIC;
-REVOKE ALL ON FUNCTION vynvori_support.staff_text_array_is_set(text[]) FROM PUBLIC;
-REVOKE ALL ON FUNCTION vynvori_support.staff_storefronts_valid(text[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION vynvori_support.staff_write_guard() FROM PUBLIC;
 REVOKE ALL ON FUNCTION vynvori_support.staff_grant_events_check() FROM PUBLIC;
 REVOKE ALL ON FUNCTION vynvori_support.staff_grants_require_event() FROM PUBLIC;

@@ -141,9 +141,87 @@ export const SupportNotificationIntentV1Schema = z.object({
 }).strict();
 export type SupportNotificationIntentV1 = z.infer<typeof SupportNotificationIntentV1Schema>;
 
-// ---- SA2 STAFF BLOCK (replace) -------------------------------------------------------------------------------------------
-// The staff permission set, role map, StaffAssertionV1 and StaffDirectoryPort are owned by SA2 (shared with M5, reconciliation
-// C-01 and C-11). SA1 deliberately defines none of them so the two steps cannot conflict. SA2 adds them below this marker.
+// ---- SA2 STAFF BLOCK -----------------------------------------------------------------------------------------------------
+// The ONE staff foundation (M8a SA2, plans reconciliation C-01 and C-11). M5's QA and release steps adapt to it; they do not
+// define their own roles, permissions, step-up rule or assertion. Staff authority is a Vynvori grant on a verified profile
+// (issuer + subject, never an email, never a central claim, never a browser role). A role is only a CEILING on what one grant may
+// carry; the grant lists explicit permissions. No permission can mark an asset clean: cleanliness stays the scan's verdict.
+
+/** Doc 11 roles. The spelling `fulfilment_operator` follows the M8a plan. */
+export const STAFF_ROLES = Object.freeze(["support", "qa_reviewer", "fulfilment_operator", "finance_analyst", "administrator"] as const);
+export const StaffRoleV1Schema = z.enum(STAFF_ROLES);
+export type StaffRoleV1 = z.infer<typeof StaffRoleV1Schema>;
+
+/**
+ * Every staff permission, sorted, prefixed by domain (reconciliation C-11). `support:read`, `qa:review` and `qa:approve` are the M1a
+ * `StaffAuthorizationV1` names; the rest are additive. The M8a plan's `hold:resolve` is `reconciliation:resolve`. A test keeps this list
+ * equal to `vynvori_support.staff_permission_catalogue()` in migration 0002.
+ */
+export const STAFF_PERMISSIONS = Object.freeze([
+  "asset:release_quarantine", "asset:view_private", "billing:view_vendor_cost", "case:assign", "case:decide", "case:escalate",
+  "case:read", "case:read_evidence", "gallery:moderate", "production:hold", "production:release", "qa:approve", "qa:review",
+  "reconciliation:resolve", "remedy:authorize", "remedy:execute", "shipping:edit_rate_table", "staff:admin", "support:read",
+] as const);
+export const StaffPermissionV1Schema = z.enum(STAFF_PERMISSIONS);
+export type StaffPermissionV1 = z.infer<typeof StaffPermissionV1Schema>;
+
+/** The maximum permission set one grant of each role may carry (mirrors `staff_role_ceiling`). A grant is never implied by its role. */
+export const STAFF_ROLE_CEILING: Readonly<Record<StaffRoleV1, readonly StaffPermissionV1[]>> = Object.freeze({
+  support: Object.freeze(["case:assign", "case:escalate", "case:read", "case:read_evidence", "support:read"] as const),
+  qa_reviewer: Object.freeze(["asset:release_quarantine", "asset:view_private", "case:decide", "case:read", "case:read_evidence", "production:hold", "qa:approve", "qa:review"] as const),
+  fulfilment_operator: Object.freeze(["case:read", "production:hold", "production:release", "shipping:edit_rate_table"] as const),
+  finance_analyst: Object.freeze(["billing:view_vendor_cost", "case:decide", "case:read", "case:read_evidence", "reconciliation:resolve", "remedy:authorize", "remedy:execute"] as const),
+  administrator: STAFF_PERMISSIONS,
+});
+/** Permissions that need a recent step-up marker. A classification only: the maximum age is a founder value and unset denies them. */
+export const STAFF_STEP_UP_PERMISSIONS: readonly StaffPermissionV1[] = Object.freeze([
+  "asset:release_quarantine", "production:release", "qa:approve", "reconciliation:resolve", "remedy:authorize", "remedy:execute", "shipping:edit_rate_table", "staff:admin",
+] as const);
+
+const StaffResourceKindSchema = z.string().regex(/^[a-z][a-z0-9_]{0,47}$/);
+const StaffResourceIdSchema = z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/);
+/**
+ * One staff authorization question. `profileId` is the verified profile (issuer + subject resolved by the session boundary); there is
+ * deliberately NO email, name, role or permission-claim field. `stepUpAt` is the session's step-up marker (ISO instant) or null.
+ * `resource.ownerProfileId` is the profile that owns the resource, when it has one: a staff member can never act on their own.
+ */
+export const StaffAuthorizationRequestV1Schema = z.object({
+  profileId: ProfileIdSchema,
+  permission: StaffPermissionV1Schema,
+  storefrontId: SupportStorefrontIdV1Schema,
+  resource: z.object({ kind: StaffResourceKindSchema, id: StaffResourceIdSchema, ownerProfileId: ProfileIdSchema.nullable() }).strict(),
+  stepUpAt: IsoDateSchema.nullable(),
+  correlationId: TextIdSchema.nullable(),
+}).strict();
+export type StaffAuthorizationRequestV1 = z.infer<typeof StaffAuthorizationRequestV1Schema>;
+
+/**
+ * Coarse outcome. A denial never says why (the precise reason is in the audit row): `STAFF_DENIED` is the only denial a caller sees, and
+ * `STAFF_UNAVAILABLE` means the decision could not be made, which also denies. Success carries the M1a `{ staffGrantId, policyVersion }`.
+ */
+export type StaffAuthorizationOutcomeV1 =
+  | { readonly ok: true; readonly staffGrantId: string; readonly policyVersion: string; readonly auditId: string }
+  | { readonly ok: false; readonly code: "STAFF_DENIED" | "STAFF_UNAVAILABLE" };
+/** Absent port means deny (M8a D3, M5 D11): a caller without a port must treat it as `STAFF_DENIED`. */
+export interface StaffDirectoryPort {
+  require(request: StaffAuthorizationRequestV1): Promise<StaffAuthorizationOutcomeV1>;
+}
+
+/**
+ * The signed identity a Medusa Admin widget (or any trusted service) forwards to a Vynvori staff route. It names WHO, never WHAT: it
+ * carries no role and no permission, so a stolen or forged assertion cannot widen authority, and the receiver still calls
+ * `StaffDirectoryPort.require` afresh. Times are epoch seconds. The receiver must reject a reused `nonce` inside the validity window.
+ */
+export const StaffAssertionV1Schema = z.object({
+  version: z.literal(1),
+  audience: z.literal("vynvori-staff-api"),
+  profileId: ProfileIdSchema,
+  issuedAt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  expiresAt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  nonce: z.string().regex(/^[A-Za-z0-9_-]{22,64}$/),
+  keyId: TextIdSchema,
+}).strict().refine(assertion => assertion.expiresAt > assertion.issuedAt, { path: ["expiresAt"], message: "must expire after it was issued" });
+export type StaffAssertionV1 = z.infer<typeof StaffAssertionV1Schema>;
 // ---- end SA2 STAFF BLOCK ---------------------------------------------------------------------------------------------------
 
 // ---- Ports (types only; no implementation exists in M8a unless stated) ---------------------------------------------------
