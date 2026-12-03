@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { Client } from "pg";
 import { LedgerBusinessRejection, LedgerError, getWalletSummary } from "../src/ledger-core";
 import {
-  beginBundleClosure, closeBundleWithForfeiture, getBundleState, listBundleEvidence, openRefinements, recordBundleDelivery, recordCloseRequest, recordDeliveryEvent,
+  beginBundleClosure, closeBundleWithForfeiture, getBundleState, listBundleEvidence, openRefinements, recordBundleDelivery, recordCloseRequest, recordDeliveryEvent, reopenBundleAfterUnchargedFinal,
 } from "../src/ledger-entitlements";
 import { authorizeQuote, recordWorkflowRef, releaseReservation } from "../src/ledger-reservations";
 import { dropLedger, freshLedger, grantSyntheticCredits, ledgerPool, ledgerTarget, registerSyntheticGrantSource, syntheticActor, syntheticProfileWithWallet } from "./ledger-fixture";
@@ -119,6 +119,7 @@ test("S11 evidence: idempotent, owner-scoped, unforgeable by any role, split by 
       assert.equal(await commandRows(b, "bundle_delivery_event"), 1, "a replay records no second command");
       await assert.rejects(recordDeliveryEvent(pool, { ...input, artifactRef: "another-artifact" }), code("IDEMPOTENCY_CONFLICT"), "same key, changed fact");
       await assert.rejects(recordDeliveryEvent(pool, delivery(b, 1, { artifactRef: "another-artifact" })), code("IDEMPOTENCY_CONFLICT"), "same source event, another artifact");
+      await assert.rejects(recordDeliveryEvent(pool, delivery(b, 1, { component: "another-component" })), code("IDEMPOTENCY_CONFLICT"), "same source event, another system component");
       // one artifact counts once: a new source event for the same artifact is a persisted business rejection and writes no evidence
       const dup = delivery(b, 2, { artifactRef: first.artifactRef });
       await assert.rejects(recordDeliveryEvent(pool, dup), rejection("INVALID_TRANSITION"));
@@ -195,6 +196,28 @@ test("S11 evidence: idempotent, owner-scoped, unforgeable by any role, split by 
       await assert.rejects(begin(mine.evidenceId), rejection("INVALID_TRANSITION"), "a request starts one closure");
       assert.equal((await closeBundleWithForfeiture(pool, { ...sysInput(b), cause: { kind: "explicit_close" }, refinementClosureNoticeVersion: NOTICE })).state, "closed");
       assert.deepEqual(await wallet(b.user), walletBefore, "an explicit close moves no credit");
+    });
+
+    await t.test("a close request made before the package last reopened is stale: a new request is needed", async () => {
+      const b = await opened();
+      const stale = await recordCloseRequest(pool, request(b));
+      const finalQuote = await issueTestQuote(pool, b.user, "final", qid("final"), { paidTerms: terms(NOTICE) });
+      const final = (await authorizeQuote(pool, { userId: b.user, quoteVersionId: finalQuote, idempotencyKey: key("final"), consent: consent(), now: new Date(), pricePolicy: currentPricePolicy, eligibility: eligibilityPort(), originalPackageId: b.packageId })).reservations[0]!;
+      await beginBundleClosure(pool, { ...sysInput(b), trigger: { kind: "final_authorized", finalReservationId: final.reservationId } });
+      await recordWorkflowRef(pool, { userId: b.user, component: "workflow", reservationId: final.reservationId, workflowRef: "wf/" + randomUUID(), idempotencyKey: key("dispatch") });
+      await releaseReservation(pool, { userId: b.user, component: "workflow", reservationId: final.reservationId, evidence: releaseEvidence(final.operationId), idempotencyKey: key("release") });
+      assert.equal((await reopenBundleAfterUnchargedFinal(pool, { ...sysInput(b), finalReservationId: final.reservationId })).state, "open_for_refinements");
+      const begin = (id: string) => beginBundleClosure(pool, { ...sysInput(b), trigger: { kind: "explicit_close_request", closeRequestEvidenceId: id } });
+      await assert.rejects(begin(stale.evidenceId), rejection("INVALID_TRANSITION"), "the library refuses a request from before the reopen");
+      await client.query("BEGIN");
+      try {
+        await assert.rejects(client.query(
+          "INSERT INTO vynvori_ledger.ledger_package_events(package_event_id,user_id,package_id,command_id,from_state,to_state,begin_reason,close_request_evidence_id) VALUES($1,$2,$3,$4,'open_for_refinements','closure_pending','explicit_close_request',$5)",
+          [randomUUID(), b.user, b.packageId, await rawCommand(b.user, "bundle_begin_closure"), stale.evidenceId]), sqlstate("23000", /made since it last opened for refinements/), "and so does the database");
+      } finally { await client.query("ROLLBACK"); }
+      assert.equal((await getBundleState(pool, b.user, b.packageId)).state, "open_for_refinements");
+      const fresh = await recordCloseRequest(pool, request(b));
+      assert.equal((await begin(fresh.evidenceId)).state, "closure_pending", "a request made after the reopen starts the closure");
     });
 
     await t.test("raw package events cannot carry what the evidence does not: a count, an uncited or mis-cited close request, an explicit close without its request", async () => {

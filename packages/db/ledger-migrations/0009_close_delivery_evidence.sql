@@ -11,7 +11,8 @@
 -- count could complete a bundle (open it for refinements), and a forged request could forfeit a customer's two unused refinement slots.
 -- After this migration neither fact is an argument any more; each is a ROW in ledger_evidence_records that only a definer command can
 -- write, and the package events are checked against those rows by the database itself:
---   1. ledger_evidence_records is insert-only (update, delete and truncate are rejected for every role, the owner included) and holds
+--   1. ledger_evidence_records is insert-only (update, delete and truncate are rejected by triggers for every role, the owner included;
+--      the owner can still DISABLE or drop a trigger, which the S8 invariant checker reports, so this is tamper-EVIDENT, not tamper-proof) and holds
 --      the actor, the time and the source event id:
 --        kind explicit_close_request: actor_kind customer, the customer's verified actor_issuer + actor_subject (bound to user_id through
 --                                    vynvori_identity.profiles, never by email), the source event id of the request. Written by
@@ -60,7 +61,7 @@ CREATE TABLE vynvori_ledger.ledger_evidence_records(
   actor_component text NULL CONSTRAINT ledger_evidence_records_component_shape CHECK (actor_component ~ '^[a-z][a-z0-9_-]{0,63}$'),
   source_event_id text NOT NULL CONSTRAINT ledger_evidence_records_source_shape CHECK (source_event_id ~ '^[A-Za-z0-9._:-]{1,128}$'),
   artifact_ref text NULL CONSTRAINT ledger_evidence_records_artifact_shape CHECK (artifact_ref ~ '^[A-Za-z0-9._:-]{1,128}$'),
-  recorded_at timestamptz NOT NULL DEFAULT now(),
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   CONSTRAINT ledger_evidence_records_package_fk FOREIGN KEY (package_id, user_id) REFERENCES vynvori_ledger.ledger_packages(package_id, user_id) ON DELETE RESTRICT,
   CONSTRAINT ledger_evidence_records_command_fk FOREIGN KEY (command_id, user_id) REFERENCES vynvori_ledger.ledger_commands(command_id, user_id) ON DELETE RESTRICT,
   CONSTRAINT ledger_evidence_records_actor_fk FOREIGN KEY (actor_issuer, actor_subject) REFERENCES vynvori_identity.profiles(issuer, subject) ON DELETE RESTRICT,
@@ -176,8 +177,10 @@ BEGIN
     END IF;
   ELSIF NEW.to_state = 'closure_pending' AND NEW.begin_reason = 'explicit_close_request' THEN
     IF NOT EXISTS (SELECT 1 FROM vynvori_ledger.ledger_evidence_records e WHERE e.evidence_id = NEW.close_request_evidence_id AND e.user_id = NEW.user_id
-                   AND e.package_id = NEW.package_id AND e.evidence_kind = 'explicit_close_request') THEN
-      RAISE EXCEPTION 'an explicit close request is a recorded close request of this package' USING ERRCODE = 'integrity_constraint_violation';
+                   AND e.package_id = NEW.package_id AND e.evidence_kind = 'explicit_close_request'
+                   AND e.recorded_at > COALESCE((SELECT pg_catalog.max(pe.created_at) FROM vynvori_ledger.ledger_package_events pe
+                                                 WHERE pe.package_id = NEW.package_id AND pe.user_id = NEW.user_id AND pe.to_state = 'open_for_refinements'), '-infinity'::timestamptz)) THEN
+      RAISE EXCEPTION 'an explicit close request is a recorded close request of this package made since it last opened for refinements' USING ERRCODE = 'integrity_constraint_violation';
     END IF;
   ELSIF NEW.to_state = 'closed' AND NEW.closure_cause = 'explicit_close' THEN
     IF NOT EXISTS (SELECT 1 FROM vynvori_ledger.ledger_package_events pe WHERE pe.package_id = NEW.package_id AND pe.user_id = NEW.user_id
@@ -240,8 +243,13 @@ BEGIN
     RETURN NEXT; RETURN;
   END IF;
   PERFORM vynvori_ledger.ledger_command_record(v_command, p_user_id, v_kind, p_idempotency_key, v_hash, 'applied', NULL);
-  INSERT INTO vynvori_ledger.ledger_evidence_records(evidence_id, evidence_kind, user_id, package_id, command_id, actor_kind, actor_issuer, actor_subject, source_event_id)
-    VALUES(pg_catalog.gen_random_uuid(), 'explicit_close_request', p_user_id, p_package_id, v_command, 'customer', p_actor_issuer, p_actor_subject, p_source_event_id);
+  BEGIN
+    INSERT INTO vynvori_ledger.ledger_evidence_records(evidence_id, evidence_kind, user_id, package_id, command_id, actor_kind, actor_issuer, actor_subject, source_event_id)
+      VALUES(pg_catalog.gen_random_uuid(), 'explicit_close_request', p_user_id, p_package_id, v_command, 'customer', p_actor_issuer, p_actor_subject, p_source_event_id);
+  EXCEPTION WHEN unique_violation THEN
+    -- A concurrent command (possibly of another wallet) won the source event id between the check above and this insert.
+    RAISE EXCEPTION 'IDEMPOTENCY_CONFLICT' USING ERRCODE = 'VY002';
+  END;
   out_command_id := v_command; out_outcome := 'applied'; out_rejection_code := NULL; out_replayed := false;
   RETURN NEXT; RETURN;
 END
@@ -276,10 +284,10 @@ BEGIN
     out_command_id := v_prior.prior_command_id; out_outcome := v_prior.prior_outcome; out_rejection_code := v_prior.prior_rejection_code; out_replayed := true;
     RETURN NEXT; RETURN;
   END IF;
-  SELECT e.user_id, e.package_id, e.artifact_ref, e.command_id INTO v_ev FROM vynvori_ledger.ledger_evidence_records e
+  SELECT e.user_id, e.package_id, e.artifact_ref, e.actor_component, e.command_id INTO v_ev FROM vynvori_ledger.ledger_evidence_records e
     WHERE e.evidence_kind = 'delivery_event' AND e.source_event_id = p_source_event_id;
   IF FOUND THEN
-    IF v_ev.user_id = p_user_id AND v_ev.package_id = p_package_id AND v_ev.artifact_ref = p_artifact_ref THEN
+    IF v_ev.user_id = p_user_id AND v_ev.package_id = p_package_id AND v_ev.artifact_ref = p_artifact_ref AND v_ev.actor_component = p_component THEN
       out_command_id := v_ev.command_id; out_outcome := 'applied'; out_rejection_code := NULL; out_replayed := true;
       RETURN NEXT; RETURN;
     END IF;
@@ -298,8 +306,12 @@ BEGIN
     RETURN NEXT; RETURN;
   END IF;
   PERFORM vynvori_ledger.ledger_command_record(v_command, p_user_id, v_kind, p_idempotency_key, v_hash, 'applied', NULL);
-  INSERT INTO vynvori_ledger.ledger_evidence_records(evidence_id, evidence_kind, user_id, package_id, command_id, actor_kind, actor_component, source_event_id, artifact_ref)
-    VALUES(pg_catalog.gen_random_uuid(), 'delivery_event', p_user_id, p_package_id, v_command, 'system', p_component, p_source_event_id, p_artifact_ref);
+  BEGIN
+    INSERT INTO vynvori_ledger.ledger_evidence_records(evidence_id, evidence_kind, user_id, package_id, command_id, actor_kind, actor_component, source_event_id, artifact_ref)
+      VALUES(pg_catalog.gen_random_uuid(), 'delivery_event', p_user_id, p_package_id, v_command, 'system', p_component, p_source_event_id, p_artifact_ref);
+  EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'IDEMPOTENCY_CONFLICT' USING ERRCODE = 'VY002';
+  END;
   out_command_id := v_command; out_outcome := 'applied'; out_rejection_code := NULL; out_replayed := false;
   RETURN NEXT; RETURN;
 END

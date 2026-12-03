@@ -128,9 +128,9 @@ const EXPECTED_DEFINERS: ReadonlySet<string> = new Set([
 
 /** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0009 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
 const EXPECTED_FUNCTION_BODIES: Readonly<Record<string, string>> = {
-  ledger_command_record_close_request: "3a124740691d605585b9861ba6036cf3", ledger_command_record_delivery: "dcf9f1450f470ce48693ff6892017ffc",
+  ledger_command_record_close_request: "c3e22a3422ba2a028ee31d36c912cde5", ledger_command_record_delivery: "037e78da881826027a484ab8832b892e",
   ledger_commands_evidence_kinds_guard: "c3bbcf98e77554f95b7b59dff4cb1310", ledger_evidence_records_guard: "9fa7b1d0d3102129218b026706a687e1",
-  ledger_package_events_evidence_bind: "13d7c083ecbbbef70b7cc834951c6c09",
+  ledger_package_events_evidence_bind: "6d67c27c9721c2fe4335b445af0cc2f3",
   credit_reservations_check_insert: "ecbee574c173b2ca418c5d84eb289f94", credit_reservations_check_not_pending: "1e598dfe39d4ca05d30aff23133f9842",
   credit_reservations_update_guard: "e8a0d49c95c51e1a0a11661de2cee5d6", credit_reservations_workflow_ref_guard: "37ad2e59429949088231106ef11e02d3",
   ledger_command_authorize: "ce5da2eb2edaf99b934cf48770df464b", ledger_command_begin: "6ea54609ab9116dbb47559132eb1e931",

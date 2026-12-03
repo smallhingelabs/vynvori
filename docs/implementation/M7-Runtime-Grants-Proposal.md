@@ -122,7 +122,7 @@ SELECT check_name, detail FROM (
     FROM pg_namespace n WHERE n.nspname IN ('vynvori_ledger', 'vynvori_ledger_migrations') AND pg_get_userbyid(n.nspowner) <> current_user
   UNION ALL SELECT 'journal is not exactly migrations 0001 to 0009 (file and sha256)', coalesce(string_agg(a.file, ',' ORDER BY a.file), 'empty')
     FROM vynvori_ledger_migrations.applied a
-    HAVING coalesce(string_agg(a.file || ':' || a.sha256, ',' ORDER BY a.file), '') <> '0001_ledger_schema.sql:a8273f3fac59de2d0c2f1a661a852d22b9a360c9d9c83e672bd7f0d25d74ef4e,0002_wallet_ledger.sql:28a6d0e3727bf8c8cd20d98586d2f2564cb57df31412cd655c150e720ea2ea82,0003_quotes.sql:f32217a8a099728e5956a2166cf6ecc163cb2ea12af4511879fd0e282ba46159,0004_promo_claims.sql:0ceee68eb748af0ed0ddb86558bb652900c15f64fe6a8185a6de358e31dba397,0005_reservations.sql:07948d4f934cdee709da3b7cded3d36919185075991594f6f3e112f2eb8e1ddf,0006_vendor_cost_evidence.sql:2eb40569cc4a5cf3d226dca3a8bf63c393999b4ffd087e9411900cba59c8267a,0007_refinement_slots.sql:f0ca7b72f280b507e68accab25eaa3b712fe0bfca389ace965b01d1d9df06cfb,0008_definer_commands.sql:c92f5f439267aafad451daf4221233289c41d0b9292eb2f17b9b0c72ee21d4c5,0009_close_delivery_evidence.sql:60ab7bcbca5560299e91e5229528a307e2b6392042ba7f8f66c0ed223ce36b07'
+    HAVING coalesce(string_agg(a.file || ':' || a.sha256, ',' ORDER BY a.file), '') <> '0001_ledger_schema.sql:a8273f3fac59de2d0c2f1a661a852d22b9a360c9d9c83e672bd7f0d25d74ef4e,0002_wallet_ledger.sql:28a6d0e3727bf8c8cd20d98586d2f2564cb57df31412cd655c150e720ea2ea82,0003_quotes.sql:f32217a8a099728e5956a2166cf6ecc163cb2ea12af4511879fd0e282ba46159,0004_promo_claims.sql:0ceee68eb748af0ed0ddb86558bb652900c15f64fe6a8185a6de358e31dba397,0005_reservations.sql:07948d4f934cdee709da3b7cded3d36919185075991594f6f3e112f2eb8e1ddf,0006_vendor_cost_evidence.sql:2eb40569cc4a5cf3d226dca3a8bf63c393999b4ffd087e9411900cba59c8267a,0007_refinement_slots.sql:f0ca7b72f280b507e68accab25eaa3b712fe0bfca389ace965b01d1d9df06cfb,0008_definer_commands.sql:c92f5f439267aafad451daf4221233289c41d0b9292eb2f17b9b0c72ee21d4c5,0009_close_delivery_evidence.sql:ea59fccf89dfe1abf4e54aa37b098ea776375ed0ff656f098133ab91f057c1dd'
   UNION ALL SELECT 'executor does not own relation', c.relname || ' owned by ' || pg_get_userbyid(c.relowner)
     FROM pg_class c WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND pg_get_userbyid(c.relowner) <> current_user
   UNION ALL SELECT 'executor does not own function', p.proname || ' owned by ' || pg_get_userbyid(p.proowner)
@@ -603,7 +603,7 @@ There is no code bypass and none is added. After step 5:
    (S12). S11 adds the customer/system split of the definer owners, so the database tells the two paths apart.
 3. **Append-only close and delivery evidence record** (founder, 2026-11-28, HARD GATE before non-synthetic rollout): explicit close and
    delivery counts need an append-only evidence record (actor issuer + subject, time, source event id), with delivery counts from
-   system delivery events, never caller-asserted. **Met by S11 (migration 0009), with limits.** The evidence is a row of the insert-only
+   system delivery events, never caller-asserted. **Built by S11 (migration 0009), with limits; not yet met for non-synthetic rollout.** The evidence is a row of the insert-only
    `ledger_evidence_records` (actor kind, verified issuer and subject for a customer or a named component for the system, source event id,
    database time). Only `ledger_command_record_close_request` (customer path) and `ledger_command_record_delivery` (system path) can
    write it, and the database refuses a raw insert, update, delete or truncate by any role. A delivery count on a package event must equal
@@ -612,7 +612,7 @@ There is no code bypass and none is added. After step 5:
    a forged request. Limits that remain, recorded in the ADR-0021 S11 addendum: the ledger records who and when, not whether the delivery
    or the customer's click was real (the delivery side and the application session own that, M6b/M8a); the customer path asserts which
    verified identity is acting; and the runtime role that holds `EXECUTE` on the close-request command can record one for any user whose
-   verified issuer and subject it supplies.
+   verified issuer and subject it supplies, so the gate stays open until the caller is bound to a verified session.
 4. **Dedicated definer owner roles** (ADR-0021 S2): met by step 5 once applied, and checked by step 6.
 
 ## 8. Honest limits

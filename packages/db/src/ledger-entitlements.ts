@@ -408,6 +408,8 @@ export async function beginBundleClosure(db: LedgerDb, input: BundleCommandInput
       // The request is a recorded fact of THIS package and user (absent or foreign: NOT_FOUND, D11) that has not started a closure yet.
       if (!(await tx.query(`SELECT 1 FROM ${S}.ledger_evidence_records WHERE evidence_id = $1 AND user_id = $2 AND package_id = $3 AND evidence_kind = 'explicit_close_request'`, [closeRequestEvidenceId, userId, packageId])).rows.length) throw new LedgerError("NOT_FOUND");
       if ((await tx.query(`SELECT 1 FROM ${S}.ledger_package_events WHERE close_request_evidence_id = $1`, [closeRequestEvidenceId])).rows.length) throw new LedgerBusinessRejection("INVALID_TRANSITION");
+      // A request made before the package last (re)opened for refinements is stale: the customer must ask again (the 0009 trigger enforces the same).
+      if ((await tx.query(`SELECT 1 FROM ${S}.ledger_evidence_records e WHERE e.evidence_id = $1 AND e.recorded_at <= COALESCE((SELECT max(pe.created_at) FROM ${S}.ledger_package_events pe WHERE pe.package_id = $2 AND pe.user_id = $3 AND pe.to_state = 'open_for_refinements'), '-infinity'::timestamptz)`, [closeRequestEvidenceId, packageId, userId])).rows.length) throw new LedgerBusinessRejection("INVALID_TRANSITION");
     }
     await insertPackageEvent(tx, packageId, bundle.state, "closure_pending", { beginReason: trigger.kind, ...(finalReservationId === null ? {} : { finalReservationId }), ...(closeRequestEvidenceId === null ? {} : { closeRequestEvidenceId }) });
   });

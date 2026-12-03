@@ -12,6 +12,6 @@
     { "file": "0006_vendor_cost_evidence.sql", "sha256": "2eb40569cc4a5cf3d226dca3a8bf63c393999b4ffd087e9411900cba59c8267a" },
     { "file": "0007_refinement_slots.sql", "sha256": "f0ca7b72f280b507e68accab25eaa3b712fe0bfca389ace965b01d1d9df06cfb" },
     { "file": "0008_definer_commands.sql", "sha256": "c92f5f439267aafad451daf4221233289c41d0b9292eb2f17b9b0c72ee21d4c5" },
-    { "file": "0009_close_delivery_evidence.sql", "sha256": "60ab7bcbca5560299e91e5229528a307e2b6392042ba7f8f66c0ed223ce36b07" }
+    { "file": "0009_close_delivery_evidence.sql", "sha256": "ea59fccf89dfe1abf4e54aa37b098ea776375ed0ff656f098133ab91f057c1dd" }
   ]
 }

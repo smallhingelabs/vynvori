@@ -7,7 +7,7 @@ import { canTransitionPlaneCBundle, type PlaneCBundleState } from "@vynvori/cont
 import { LedgerBusinessRejection, LedgerError, getWalletSummary, type LedgerConn, type LedgerDb } from "../src/ledger-core";
 import {
   beginBundleClosure, closeBundleWithForfeiture, consumeRefinementSlot, getBundleState, markRefinementPending, markRefinementUnknown, openRefinements,
-  listBundleEvidence, recordBundleDelivery, recordCloseRequest, recordDeliveryEvent, reopenBundleAfterUnchargedFinal, restoreRefinementSlot, skipRefinementSlot, type BundleRecord,
+  recordBundleDelivery, recordCloseRequest, recordDeliveryEvent, reopenBundleAfterUnchargedFinal, restoreRefinementSlot, skipRefinementSlot, type BundleRecord,
 } from "../src/ledger-entitlements";
 import { authorizeQuote, recordWorkflowRef, releaseReservation } from "../src/ledger-reservations";
 import { holdReservation, settleReservation } from "../src/ledger-settlement";
