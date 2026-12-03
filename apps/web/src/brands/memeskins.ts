@@ -22,7 +22,7 @@ export const memeskins = defineBrand({
   // Every indexing switch ships closed. Only the founder changes these, in their own reviewed PR, together with the
   // X-Robots-Tag header in next.config.mjs (tests/seo.test.ts fails if the two disagree).
   // SLOT: origin. The domain is owned but nothing is deployed, so there are no canonical URLs, sitemap entries or JSON-LD.
-  seo: { origin: null, launchApproved: false, verifiedOffer: false, galleryModerationLive: false, aiTraining: "block" },
+  seo: { origin: null, launchApproved: false, verifiedOffer: false, galleryModerationLive: false, cataloguePublic: false, aiTraining: "block" },
   navigation: {
     main: [
       { label: "Catalogue", href: "/catalogue" }, { label: "Drops", href: "/drops" },
@@ -108,6 +108,11 @@ export const memeskins = defineBrand({
       { version: "0.2", lines: [{ kind: "added", part: "004" }, { kind: "added", part: "005" }, { kind: "added", part: "006" }] },
       { version: "0.1", lines: [{ kind: "added", part: "001" }, { kind: "added", part: "002" }, { kind: "added", part: "003" }, { kind: "added", part: "012" }, { kind: "note", text: "opened the shop. fixed: nothing." }] },
     ],
+    // Search copy of the two list pages. Part pages take theirs from the part. No price, date, stock or delivery claim.
+    meta: {
+      catalogue: { title: "Catalogue", description: "Every house print on one black oversized tee, numbered like game parts and sorted by shelf and by how niche the joke is. Open any shirt for the one-tap explanation." },
+      drops: { title: "Drops", description: "The drops log: each catalogue version as a patch-notes sheet, newest first, with what was added, what was retired and why." },
+    },
   },
   pages: {
     // Copy states only what is true by design today. No prices, dates, stock, ratings or delivery times.
