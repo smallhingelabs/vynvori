@@ -27,6 +27,13 @@ two disclosure sections are drawn. Two exist:
 Shared screens (editor, studio, proof, bag, account) read the role variables (`--surface`, `--foreground`, `--accent` and the
 rest); a look points those at its own palette and fonts. `poweredBy` is the engine credit a satellite brand shows in its footer.
 
+## Fonts
+next/font preloads every font the root layout can reach, so a brand's fonts live in `src/brand-fonts/<brand id>.ts`, not in
+the layout. The layout imports the bare specifier `brand-fonts`; `next.config.mjs` aliases it (webpack and Turbopack) to the
+module of the `BRAND` being built, or to `vynvori.ts` when the brand has none. A deploy therefore bundles and preloads only
+its own fonts. Each module exports `fontClassName` (the class names for `<html>`); `tests/brand-fonts.test.ts` requires one
+module per registered brand. Declare a brand's font variables there and point its stylesheet at them.
+
 ## House catalogue
 A brand may carry a `catalogue`: numbered parts on shelves, four niche levels and versioned drops (patch notes). It is display
 content for the preview and has no field for a price, a size, stock or a date; the pages show those as slots. `defineBrand`
@@ -44,7 +51,7 @@ Commerce stays with Medusa: when selling opens, prices, variants and stock come 
 
 ## Adding a brand
 Copy `vynvori.ts`, change the copy, register it in `BRANDS`. Keep `seo` closed (`origin: null`, `launchApproved: false`, `cataloguePublic: false`).
-`tests/brands.test.ts` and `tests/seo.test.ts` then cover it automatically. Pick a `look` (or add one, see above).
+`tests/brands.test.ts` and `tests/seo.test.ts` then cover it automatically. Pick a `look` (or add one, see above) and add `src/brand-fonts/<id>.ts` (see Fonts).
 A brand says whether it uses the house icon files (`icons: "house"`: `app/favicon.ico`, `icon.svg`, `apple-icon.png`,
 `public/icons`) or its own set (`icons: "own"`: `public/icons/<id>/`, written by `scripts/generate-brand-icons.ts` and served
 at the standard icon URLs by the rewrites in `next.config.mjs`). The share card (`lib/seo/share-card.tsx`), the 404 page, the

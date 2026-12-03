@@ -62,13 +62,18 @@ test("memeskins: the three self-hosted fonts are the recorded files, each with i
     "src/fonts/azeret-mono-latin.woff2": "d090ca8b9080094d42b06c43f2987bfa8b36fd5565611fd59db84db53c5f74bb",
   };
   const css = readFileSync(path.join(web, "src/app/memeskins.css"), "utf8"), provenance = readFileSync(path.join(web, "ASSET-PROVENANCE.md"), "utf8");
+  const loader = readFileSync(path.join(web, "src/brand-fonts/memeskins.ts"), "utf8");
   for (const [file, digest] of Object.entries(fonts)) {
     assert.equal(sha256(file), digest, file);
-    assert.ok(css.includes(`url("../fonts/${path.basename(file)}")`), `${file} is loaded from the stylesheet`);
+    assert.ok(loader.includes(`src: "../fonts/${path.basename(file)}"`), `${file} is loaded by src/brand-fonts/memeskins.ts`);
     assert.ok(provenance.includes(digest), `${file} is recorded in ASSET-PROVENANCE.md`);
   }
   for (const notice of ["src/fonts/sofia-sans-OFL.txt", "src/fonts/azeret-mono-OFL.txt"]) assert.match(readFileSync(path.join(web, notice), "utf8"), /SIL Open Font License, Version 1\.1/);
   assert.doesNotMatch(css, /https?:\/\//, "no remote font, image or stylesheet");
+  // The fonts reach the page through next/font only (tests/brand-fonts.test.ts), so the stylesheet declares no face of its own
+  // and takes each family and fallback stack from the variables next/font defines.
+  assert.doesNotMatch(css, /@font-face/);
+  for (const role of ["display", "body", "mono"]) assert.match(css, new RegExp(`--ms-${role}:var\\(--font-ms-${role}\\);`));
 });
 
 test("memeskins: the stylesheet cannot restyle another brand", () => {

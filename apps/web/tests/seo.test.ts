@@ -152,8 +152,8 @@ test("icons: tile corners are ink and the diamond centre is vermilion", () => {
   assert.deepEqual([...px.subarray((y * size + x) * 4, (y * size + x) * 4 + 3)], [...ICON_COLOURS.accent]);
 });
 
-test("fonts: the layout loads the Latin Archivo subset and its bytes match the provenance record", () => {
-  assert.match(read("src/app/layout.tsx").toString(), /src: "\.\.\/fonts\/archivo-latin\.woff2"/);
+test("fonts: the house brand loads the Latin Archivo subset and its bytes match the provenance record", () => {
+  assert.match(read("src/brand-fonts/vynvori.ts").toString(), /src: "\.\.\/fonts\/archivo-latin\.woff2"/);
   const provenance = read("ASSET-PROVENANCE.md").toString();
   for (const file of ["src/fonts/archivo-latin.woff2", "src/fonts/og/archivo-og-display.ttf", "src/fonts/og/martian-mono-og.ttf"]) {
     const sha = createHash("sha256").update(read(file)).digest("hex");
