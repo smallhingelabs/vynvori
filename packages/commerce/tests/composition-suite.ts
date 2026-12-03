@@ -65,6 +65,14 @@ export function memoryHarness(): StoreHarness {
     const g = grants.get(tokenHash), a = accessible(compositionId, assetId, access, now), p = principal(access);
     return g && a && g.compositionId === compositionId && g.assetId === assetId && g.principalKind === p.kind && g.principalHash === p.hash && g.redeemedAt === null && g.expiresAt > now && statusOf(a.id) === "clean" ? g : null;
   };
+  const removals = new Map<string, string>();
+  const expiredGuestAsset = (a: RawAsset, now: Date, expiredBefore: Date) => {
+    const c = comps.get(a.compositionId), d = c?.guestDraftId ? drafts.get(c.guestDraftId) : undefined;
+    return !!c && c.ownerUserId === null && !!d && d.ownerId === null && d.expiresAt <= expiredBefore && d.expiresAt < now;
+  };
+  const memCutoff = (input: { now: Date; expiredBefore: Date } | undefined) => {
+    if (!isMemDate(input?.now) || !isMemDate(input.expiredBefore) || input.expiredBefore.getTime() >= input.now.getTime()) memInvalid();
+  };
   const liveCount = (now: Date) => [...comps.values()].filter(c => c.ownerUserId === null && c.guestDraftId && drafts.get(c.guestDraftId)!.expiresAt > now && drafts.get(c.guestDraftId)!.ownerId === null).length;
   const publicGrant = ({ tokenHash: _t, principalHash: _p, ...g }: Grant): DownloadGrantRecord => g;
 
@@ -198,6 +206,21 @@ export function memoryHarness(): StoreHarness {
       let removed = 0;
       for (const key of [...buckets.keys()]) if (new Date(key.slice(key.indexOf("|") + 1)) < input.olderThan) { buckets.delete(key); removed += 1; }
       return removed;
+    },
+
+    // M3-F3b: the same population and the same refusals as the SQL store (an unowned, unclaimed guest draft that expired at or before the cut-off).
+    async listExpiredGuestAssets(input) {
+      memCutoff(input); if (!memSafePositive(input.limit)) memInvalid();
+      return [...assets.values()].filter(a => expiredGuestAsset(a, input.now, input.expiredBefore) && !removals.has(a.id))
+        .map(a => ({ assetId: a.id, compositionId: a.compositionId, sha256: a.sha256, byteSize: a.byteSize, objectKey: a.objectKey, guestExpiresAt: drafts.get(comps.get(a.compositionId).guestDraftId)!.expiresAt }))
+        .sort((x, y) => x.guestExpiresAt.getTime() - y.guestExpiresAt.getTime() || (x.assetId < y.assetId ? -1 : 1)).slice(0, input.limit);
+    },
+    async recordObjectRemoval(input) {
+      if (!MEM_ID.test(input?.assetId ?? "") || !MEM_ID.test(input.compositionId ?? "") || !["deleted", "absent", "refused"].includes(input.outcome)) memInvalid();
+      memCutoff(input);
+      const a = assets.get(input.assetId);
+      if (a && a.compositionId === input.compositionId && expiredGuestAsset(a, input.now, input.expiredBefore) && !removals.has(a.id)) { removals.set(a.id, input.outcome); return "recorded"; }
+      return a && a.compositionId === input.compositionId && removals.has(a.id) ? "existing" : "not_eligible";
     },
   };
   return {

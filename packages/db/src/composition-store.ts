@@ -130,6 +130,19 @@ async function liveGuestDrafts(runner: Pick<Pool, "query">, now: Date): Promise<
     WHERE c.owner_user_id IS NULL AND c.guest_draft_id IS NOT NULL AND gd.expires_at > $1 AND gd.owner_id IS NULL`, [now]);
   return result.rows[0].n as number;
 }
+/**
+ * M3-F3b: the population whose objects the collector may remove. Aliases: c composition, gd guest draft; $1 the cut-off (the draft
+ * expired at or before it), $2 `now` (and strictly before it). Owned compositions, claimed drafts and live or in-grace drafts never match.
+ */
+const EXPIRED_GUEST_DRAFT = `c.owner_user_id IS NULL AND c.guest_draft_id IS NOT NULL AND gd.owner_id IS NULL AND gd.claimed_at IS NULL AND gd.expires_at <= $1 AND gd.expires_at < $2`;
+const OBJECT_REMOVAL_OUTCOMES: readonly string[] = ["deleted", "absent", "refused"];
+/** PostgreSQL's `timestamptz` starts at 4713 BC; no guest draft expired before year 1, so an earlier cut-off simply matches nothing. */
+const EARLIEST_CUTOFF_MS = new Date("0001-01-01T00:00:00Z").getTime();
+/** Validates the (now, expiredBefore) pair of the collector methods and returns the cut-off, or `null` when it is too early to match anything. */
+function expiredCutoff(input: { now: Date; expiredBefore: Date } | undefined): Date | null {
+  if (!isDate(input?.now) || !isDate(input.expiredBefore) || input.expiredBefore.getTime() >= input.now.getTime()) invalid("expiry cut-off"); // a cut-off at or after now could reach live drafts
+  return input.expiredBefore.getTime() < EARLIEST_CUTOFF_MS ? null : input.expiredBefore;
+}
 /** The only way to obtain a `CompositionTx`: BEGIN, run `work`, COMMIT (ROLLBACK on error), and release the client. */
 export async function withCompositionTransaction<T>(pool: Pool, work: (tx: CompositionTx) => Promise<T>): Promise<T> {
   const client = await pool.connect();
@@ -478,6 +491,29 @@ export function compositionStore(pool: Pool): CompositionStore {
       if (!isDate(input?.olderThan) || !isDate(input.now) || !isPositiveInteger(input.longestWindowSeconds)) invalid("prune cut-off");
       if (input.olderThan.getTime() > input.now.getTime() - input.longestWindowSeconds * 1000) invalid("prune cut-off");
       return (await pool.query(`DELETE FROM ${S}.rate_limit_buckets WHERE window_start < $1`, [input.olderThan])).rowCount ?? 0;
+    },
+
+    async listExpiredGuestAssets(input) {
+      const cutoff = expiredCutoff(input);
+      if (!isPositiveInteger(input.limit)) invalid("limit");
+      if (!cutoff) return [];
+      const result = await pool.query(`SELECT a.id AS asset_id, a.composition_id, a.sha256, a.byte_size, a.object_key, gd.expires_at
+        FROM ${S}.assets a JOIN ${S}.compositions c ON c.id = a.composition_id JOIN ${I}.guest_drafts gd ON gd.id = c.guest_draft_id
+        WHERE ${EXPIRED_GUEST_DRAFT} AND NOT EXISTS (SELECT 1 FROM ${S}.asset_object_removals r WHERE r.asset_id = a.id)
+        ORDER BY gd.expires_at, a.id LIMIT $3`, [cutoff, input.now, input.limit]);
+      return result.rows.map(row => ({ assetId: row.asset_id, compositionId: row.composition_id, sha256: row.sha256, byteSize: row.byte_size, objectKey: row.object_key, guestExpiresAt: row.expires_at }));
+    },
+    async recordObjectRemoval(input) {
+      if (!isId(input?.assetId) || !isId(input.compositionId) || !OBJECT_REMOVAL_OUTCOMES.includes(input.outcome)) invalid("object removal");
+      const cutoff = expiredCutoff(input);
+      // The marker is inserted only while the asset is still in the population the listing describes (same predicate, same statement).
+      const inserted = cutoff ? await pool.query(`INSERT INTO ${S}.asset_object_removals(asset_id, composition_id, outcome, recorded_at)
+        SELECT a.id, a.composition_id, $5, $6 FROM ${S}.assets a JOIN ${S}.compositions c ON c.id = a.composition_id JOIN ${I}.guest_drafts gd ON gd.id = c.guest_draft_id
+        WHERE a.id = $3 AND a.composition_id = $4 AND ${EXPIRED_GUEST_DRAFT}
+        ON CONFLICT (asset_id) DO NOTHING RETURNING asset_id`, [cutoff, input.now, input.assetId, input.compositionId, input.outcome, input.now]) : undefined;
+      if (inserted?.rowCount === 1) return "recorded" as const;
+      const present = await pool.query(`SELECT 1 FROM ${S}.asset_object_removals WHERE asset_id = $1 AND composition_id = $2`, [input.assetId, input.compositionId]);
+      return present.rowCount === 1 ? "existing" as const : "not_eligible" as const;
     },
   };
 }
