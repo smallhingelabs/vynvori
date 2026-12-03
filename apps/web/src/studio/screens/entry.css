@@ -19,7 +19,7 @@
 .st-entry-mode .meta { color:var(--accent-text,var(--muted)); }
 .st-entry-mode p:not(.meta) { max-width:36ch; color:var(--muted); }
 .st-entry-how { display:grid; gap:14px; padding-top:clamp(20px,3vw,36px); border-top:1px solid var(--rule); }
-.st-entry-how ol { display:grid; gap:10px; padding-left:1.4em; max-width:58ch; }
+.st-entry-how ol { list-style:decimal; display:grid; gap:10px; padding-left:1.4em; max-width:58ch; }
 .st-entry-byo { display:flex; flex-wrap:wrap; gap:12px 20px; align-items:center; padding-top:clamp(20px,3vw,36px); border-top:1px solid var(--rule); }
 
 /* ST-01 to ST-03 */
