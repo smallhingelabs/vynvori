@@ -1,7 +1,7 @@
 import { crc32, deflateSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { LICENSED_FONTS, CompositionSceneV1Schema, EMPTY_SYNTHETIC_SCENE, type CompositionSceneV1 } from "@vynvori/contracts";
-import type { CompositionAssetStorage } from "../src/composition-storage";
+import { AssetRemovalRefused, type CompositionAssetRemover, type CompositionAssetStorage } from "../src/composition-storage";
 
 const be32 = (n: number) => Buffer.from([(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]);
 function chunk(type: string, data: Buffer) {
@@ -36,6 +36,25 @@ export function memoryStorage(): CompositionAssetStorage & { objects: Map<string
     async get(key: string, hash: string) { const object = objects.get(key); if (!object || sha256(object.bytes) !== hash) throw new Error("missing"); return object.bytes; },
   };
   return storage;
+}
+
+/**
+ * SYNTHETIC delete-only storage over the same object map as `memoryStorage()` (M3-F3b). Records every call; `failNext` throws a
+ * generic (transient) error once, `refuseNext` throws `AssetRemovalRefused` once. Like the adapter it answers `absent` for a
+ * missing object and refuses a key that does not end in the expected hash.
+ */
+export function memoryRemover(storage: { objects: Map<string, unknown> }): CompositionAssetRemover & { calls: string[]; failNext: boolean; refuseNext: boolean } {
+  const remover = {
+    calls: [] as string[], failNext: false, refuseNext: false,
+    async remove(key: string, hash: string, _bytes: number) {
+      remover.calls.push(key);
+      if (remover.failNext) { remover.failNext = false; throw new Error("injected storage failure"); }
+      if (remover.refuseNext) { remover.refuseNext = false; throw new AssetRemovalRefused("injected refusal"); }
+      if (!key.endsWith("/" + hash)) throw new AssetRemovalRefused("Invalid asset removal");
+      return storage.objects.delete(key) ? "deleted" as const : "absent" as const;
+    },
+  };
+  return remover;
 }
 
 const font = LICENSED_FONTS[0]!;
