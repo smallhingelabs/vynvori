@@ -193,6 +193,35 @@ export function compositionStore(pool: Pool): CompositionStore {
       event.scannerId ?? null, event.engineVersion ?? null, event.definitionsVersion ?? null, event.evidenceRef ?? null, event.reasonCode ?? null, now]);
     return scanEvent(inserted.rows[0]);
   }
+  /** Closes `attemptId` (which must be open) and appends its result event. `row` was read under the asset lock the caller holds. */
+  async function closeAttemptWithResult(tx: CompositionTx, row: Row, now: Date, attemptId: string, result: ScanResultEvent): Promise<ScanTransitionOutcome> {
+    if (!(await openAttempt(tx, row.composition_id, row.id, attemptId))) return rejected("attempt_not_open", row);
+    if (!SCAN_EDGES[row.scan_status as ArtifactScanStatus].includes(result.toStatus)) return rejected("illegal_transition", row);
+    await tx.query(`UPDATE ${S}.asset_scan_attempts SET finished_at=$2, outcome='completed' WHERE attempt_id=$1 AND finished_at IS NULL`, [attemptId, now]);
+    const event = result.toStatus === "unknown"
+      ? await appendEvent(tx, row, now, { toStatus: "unknown", attemptId, scannerId: result.scannerId ?? null, reasonCode: result.reasonCode })
+      : await appendEvent(tx, row, now, { toStatus: result.toStatus, attemptId, scannerId: result.scannerId, engineVersion: result.engineVersion, definitionsVersion: result.definitionsVersion, evidenceRef: result.evidenceRef, reasonCode: result.reasonCode ?? null });
+    return { status: "recorded", event };
+  }
+  /**
+   * The scanner's answer for an attempt whose caller has since lost access (guest expired or claimed mid-scan; ADR-0022 "Access lost
+   * during a scan"). Authority is the OPEN attempt itself: `openScanAttempt` created it only for a caller that passed the access
+   * predicate, and its id is a server-generated random UUID that no response, event or history exposes while the attempt is open. So
+   * an id that names no open attempt on this exact (composition, asset) writes nothing and takes no lock. Whatever happens here, the
+   * outcome is `not_found`: the caller whose access is gone learns neither the result nor that anything was recorded.
+   */
+  async function recordAfterAccessLoss(compositionId: string, assetId: string, now: Date, attemptId: string, result: ScanResultEvent): Promise<{ status: "not_found" }> {
+    if (!isId(compositionId) || !isId(assetId)) return { status: "not_found" };
+    await transaction(async tx => {
+      if (!(await openAttempt(tx, compositionId, assetId, attemptId))) return; // unknown, foreign or already-closed attempt: nothing to record, no lock taken
+      await lockAsset(tx, compositionId, assetId);
+      const row = (await tx.query(`${ASSET} WHERE a.composition_id=$1 AND a.id=$2`, [compositionId, assetId])).rows[0];
+      if (!row) return;
+      // The same checks as the access path, re-read under the lock: the attempt must still be open and the edge legal.
+      await closeAttemptWithResult(tx, row, now, attemptId, result);
+    });
+    return { status: "not_found" };
+  }
   const rejected = (reason: "attempt_not_open" | "lease_active" | "illegal_transition", row: Row): ScanTransitionOutcome => ({ status: "rejected", reason, scanStatus: row.scan_status });
   /** Every redeem condition, shared verbatim by validate (SELECT) and consume (UPDATE ... WHERE). Aliases: g grant, a asset, c composition. */
   function grantConditions(compositionId: string, assetId: string, access: CompositionAccess, now: Date, tokenHash: string, params: unknown[]): string {
@@ -353,16 +382,12 @@ export function compositionStore(pool: Pool): CompositionStore {
       if (!isId(input?.attemptId)) invalid("attempt id");
       if (!isDate(now)) invalid("time");
       assertScanResult(input.result);
-      return underAssetLock(compositionId, assetId, access, now, async (tx, row) => {
-        if (!(await openAttempt(tx, compositionId, assetId, input.attemptId))) return rejected("attempt_not_open", row);
-        const result = input.result;
-        if (!SCAN_EDGES[row.scan_status as ArtifactScanStatus].includes(result.toStatus)) return rejected("illegal_transition", row);
-        await tx.query(`UPDATE ${S}.asset_scan_attempts SET finished_at=$2, outcome='completed' WHERE attempt_id=$1 AND finished_at IS NULL`, [input.attemptId, now]);
-        const event = result.toStatus === "unknown"
-          ? await appendEvent(tx, row, now, { toStatus: "unknown", attemptId: input.attemptId, scannerId: result.scannerId ?? null, reasonCode: result.reasonCode })
-          : await appendEvent(tx, row, now, { toStatus: result.toStatus, attemptId: input.attemptId, scannerId: result.scannerId, engineVersion: result.engineVersion, definitionsVersion: result.definitionsVersion, evidenceRef: result.evidenceRef, reasonCode: result.reasonCode ?? null });
-        return { status: "recorded" as const, event };
-      });
+      const outcome = await underAssetLock(compositionId, assetId, access, now, (tx, row) => closeAttemptWithResult(tx, row, now, input.attemptId, input.result));
+      if (outcome.status !== "not_found") return outcome;
+      // ADR-0022 "Access lost during a scan": the caller no longer passes the access predicate (guest expired or claimed while the
+      // scanner ran). The scanner was already called, so its answer is recorded under the attempt this request reserved, then the
+      // caller still gets `not_found` and learns nothing. Without this, the next explicit request would call the scanner again.
+      return recordAfterAccessLoss(compositionId, assetId, now, input.attemptId, input.result);
     },
     async expireScanAttempt(compositionId, assetId, access, now, input) {
       if (!isId(input?.attemptId)) invalid("attempt id");
