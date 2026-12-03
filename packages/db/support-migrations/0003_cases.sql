@@ -295,13 +295,15 @@ $fn$;
 CREATE FUNCTION vynvori_support.support_case_child_check() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
   v_kind text;
+  v_expected text;
 BEGIN
   IF TG_OP <> 'INSERT' OR TG_WHEN <> 'BEFORE' OR TG_LEVEL <> 'ROW' OR TG_TABLE_SCHEMA <> 'vynvori_support' OR TG_TABLE_NAME NOT IN ('case_evidence', 'case_assignments')
      OR TG_RELID IS DISTINCT FROM pg_catalog.to_regclass('vynvori_support.' || TG_TABLE_NAME) THEN
     RAISE EXCEPTION 'trigger function fired from an unexpected context' USING ERRCODE = 'integrity_constraint_violation';
   END IF;
   SELECT e.event_kind INTO v_kind FROM vynvori_support.case_events e WHERE e.event_id = NEW.event_id AND e.case_id = NEW.case_id;
-  IF v_kind IS DISTINCT FROM CASE TG_TABLE_NAME WHEN 'case_evidence' THEN 'evidence_added' ELSE 'assigned' END THEN
+  v_expected := CASE TG_TABLE_NAME WHEN 'case_evidence' THEN 'evidence_added' ELSE 'assigned' END;
+  IF v_kind IS DISTINCT FROM v_expected THEN
     RAISE EXCEPTION 'this record needs an event of the matching kind' USING ERRCODE = 'integrity_constraint_violation';
   END IF;
   RETURN NEW;
