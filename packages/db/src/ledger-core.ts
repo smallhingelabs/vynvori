@@ -110,10 +110,13 @@ function isOutcomeUnknown(error: unknown): boolean {
   if (typeof (error as { severity?: unknown }).severity === "string") return classifyStatementFailure(error) === "unknown";
   return connectionErrors.has(error); // no server report at all: the client cannot know what the server did
 }
+/** The stable SQLSTATEs the 0008 command functions RAISE (fixed messages, never caller text). Anything else keeps the generic mapping below. */
+const DEFINER_FAILURES: Readonly<Record<string, LedgerFailureCode>> = Object.freeze({ VY001: "NOT_FOUND", VY002: "IDEMPOTENCY_CONFLICT", VY003: "INVALID_TRANSITION", VY004: "INVALID_INPUT", VY005: "EVIDENCE_INVALID" });
 function mapDefinite(error: unknown): LedgerError {
   if (error instanceof LedgerError || error instanceof LedgerBusinessRejection) return error as LedgerError;
   const { code, constraint } = typeof error === "object" && error !== null ? (error as { code?: unknown; constraint?: unknown }) : {};
   const sqlstate = typeof code === "string" ? code : undefined, name = typeof constraint === "string" ? constraint : undefined;
+  if (sqlstate !== undefined && Object.hasOwn(DEFINER_FAILURES, sqlstate)) return new LedgerError(DEFINER_FAILURES[sqlstate]!);
   if (sqlstate === "40001" || sqlstate === "40P01" || sqlstate === "55P03" || sqlstate === "57014") return new LedgerError("TRANSIENT", sqlstate, name);
   if (sqlstate?.startsWith("23")) return new LedgerError("DATABASE_REJECTED", sqlstate, name);
   return new LedgerError("DATABASE_ERROR", sqlstate, name);
@@ -259,6 +262,57 @@ export async function runLedgerCommand(db: LedgerDb, spec: LedgerCommandSpec, ca
   const state = { destroy: false, done: false };
   try {
     return await attempt(conn, command, spec, callback, lockMs, state);
+  } catch (error) {
+    if (isOutcomeUnknown(error)) { state.destroy = true; throw unknownOutcome(); }
+    if (!state.done) await conn.query("ROLLBACK").then(() => undefined, () => { state.destroy = true; });
+    throw toLedgerError(error);
+  } finally { conn.release?.(state.destroy); }
+}
+
+// ---- definer commands (0008, ADR-0021 S10) ------------------------------------------------------------------------------
+
+/** The five definer-owned command functions of migration 0008. Only these names can ever reach SQL through runDefinerCommand. */
+export type DefinerCommandFunction = "ledger_command_authorize" | "ledger_command_dispatch" | "ledger_command_release" | "ledger_command_settle" | "ledger_command_hold";
+const DEFINER_COMMAND_FUNCTIONS: ReadonlySet<string> = new Set<DefinerCommandFunction>(["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_release", "ledger_command_settle", "ledger_command_hold"]);
+export interface DefinerCommandResult { readonly commandId: string; readonly replayed: boolean }
+
+/**
+ * Runs ONE definer command function (migration 0008) as a ledger transaction, with exactly runLedgerCommand's connection discipline:
+ * BEGIN, the three SET LOCAL timeouts (the lock timeout can only be shortened), the function call, then `SET CONSTRAINTS ALL IMMEDIATE`
+ * and COMMIT with D10 classification; a connection that produced an unknown outcome is destroyed, never reused. The function itself
+ * takes the wallet lock first, replays or conflicts on the key, validates, and writes the command row, so this process needs no
+ * privilege on ledger_commands, ledger_entries, ledger_authorizations, ledger_packages or the reservation writes at all (only EXECUTE
+ * on the one function). A terminal business rejection comes back as outcome `rejected`: it is committed (so it replays under the key)
+ * and then thrown as LedgerBusinessRejection; a replay of a rejected command is thrown with `replayed = true` and nothing is committed.
+ * Everything the function RAISEs (VY001..VY005) is a definite failure that left nothing behind and maps to a LedgerError. Guarantee
+ * (same as runLedgerCommand): once a key is recorded, its effect is never applied twice.
+ */
+export async function runDefinerCommand(db: LedgerDb, fn: DefinerCommandFunction, args: readonly unknown[], options: LedgerCommandOptions = {}): Promise<DefinerCommandResult> {
+  if (!DEFINER_COMMAND_FUNCTIONS.has(fn) || !Array.isArray(args) || args.length < 1 || args.length > 8) throw new LedgerError("INVALID_INPUT");
+  const lockMs = options.lockTimeoutMs === undefined ? LOCK_TIMEOUT_MS : Math.min(LOCK_TIMEOUT_MS, assertPositiveUnits(options.lockTimeoutMs));
+  const placeholders = args.map((_, index) => `$${index + 1}`).join(", ");
+  const conn = await acquire(db);
+  const state = { destroy: false, done: false };
+  try {
+    await conn.query("BEGIN");
+    await conn.query(`SET LOCAL lock_timeout = '${lockMs}ms'`);
+    await conn.query(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT_MS}ms'`);
+    await conn.query(`SET LOCAL idle_in_transaction_session_timeout = '${IDLE_IN_TRANSACTION_TIMEOUT_MS}ms'`);
+    const rows = (await conn.query(`SELECT out_command_id, out_outcome, out_rejection_code, out_replayed FROM ${S}.${fn}(${placeholders})`, [...args])).rows;
+    const row = rows.length === 1 ? rows[0] : undefined;
+    if (!row || typeof row["out_command_id"] !== "string" || (row["out_outcome"] !== "applied" && row["out_outcome"] !== "rejected") || typeof row["out_replayed"] !== "boolean") throw new LedgerError("DATABASE_ERROR");
+    const replayed = row["out_replayed"] as boolean, commandId = row["out_command_id"] as string;
+    if (row["out_outcome"] === "rejected") {
+      const code = row["out_rejection_code"];
+      if (typeof code !== "string") throw new LedgerError("DATABASE_ERROR");
+      if (replayed) { await conn.query("ROLLBACK").catch(() => { state.destroy = true; }); state.done = true; throw new LedgerBusinessRejection(code as PersistableRejectionCode, true); }
+      const rejection = new LedgerBusinessRejection(code as PersistableRejectionCode); // validates the code BEFORE the rejection is committed
+      await finish(conn); state.done = true;
+      throw rejection;
+    }
+    if (replayed) { await conn.query("ROLLBACK").catch(() => { state.destroy = true; }); state.done = true; return { commandId, replayed: true }; }
+    await finish(conn); state.done = true;
+    return { commandId, replayed: false };
   } catch (error) {
     if (isOutcomeUnknown(error)) { state.destroy = true; throw unknownOutcome(); }
     if (!state.done) await conn.query("ROLLBACK").then(() => undefined, () => { state.destroy = true; });

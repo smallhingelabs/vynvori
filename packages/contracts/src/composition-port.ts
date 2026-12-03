@@ -11,12 +11,22 @@ export type CompositionRecord = Readonly<{
   id: string; ownerUserId: string | null; lifecycleState: PlaneDState; scene: CompositionSceneV1; sceneSha256: string; draftRevision: number;
   currentVersionId: string | null; currentVersionSceneSha256: string | null; printProfileId: string; printProfileVersion: string;
   createdAt: Date; updatedAt: Date; guestExpiresAt: Date | null;
+  /**
+   * The storefront (brand id, ADR-0025) that created this composition, for QA visibility only. NOT an access boundary: no access
+   * predicate reads it. `null` means untagged (the row predates the tag or its writer supplied none). Optional so existing
+   * implementers and fakes stay valid; the PostgreSQL store always sets it.
+   */
+  storefrontId?: string | null;
 }>;
 /**
  * `scanStatus` is the asset's CURRENT scan status, read in the same SQL statement as the row (latest scan event; no event means
  * "pending"). Required so no implementer can omit it (ADR-0022 D3/D5, C3b). It is never supplied by a caller.
  */
-export type AssetRecord = Readonly<{ id: string; compositionId: string; sha256: string; mime: string; byteSize: number; widthPx: number; heightPx: number; objectKey: string; createdAt: Date; scanStatus: ArtifactScanStatus }>;
+export type AssetRecord = Readonly<{
+  id: string; compositionId: string; sha256: string; mime: string; byteSize: number; widthPx: number; heightPx: number; objectKey: string; createdAt: Date; scanStatus: ArtifactScanStatus;
+  /** Always the storefront id of the asset's composition (a database trigger enforces it; ADR-0025). Information only; never supplied by a caller. `null` means untagged. */
+  storefrontId?: string | null;
+}>;
 export type VersionRecord = Readonly<{
   id: string; compositionId: string; versionNo: number; scene: CompositionSceneV1; sceneSha256: string; printProfileId: string; printProfileVersion: string;
   preflightState: "preview_only" | "blocked"; preflightIssues: readonly PreflightIssue[]; frozenAt: Date;
@@ -47,8 +57,13 @@ export interface CompositionStore {
    * and both inserts run in ONE transaction under a class-4 advisory lock, so concurrent creators can never exceed the cap. The cap is
    * caller-supplied typed policy: unset, zero or non-integer throws `RangeError`; it is never unlimited and never defaulted here.
    */
-  createGuest(input: { id: string; capabilityHash: string; guestExpiresAt: Date; scene: CompositionSceneV1; sceneSha256: string; state: PlaneDState; now: Date; liveGuestDraftsMax: number }): Promise<CreateGuestOutcome>;
-  createOwned(input: { id: string; ownerUserId: string; scene: CompositionSceneV1; sceneSha256: string; state: PlaneDState }): Promise<CompositionRecord>;
+  createGuest(input: { id: string; capabilityHash: string; guestExpiresAt: Date; scene: CompositionSceneV1; sceneSha256: string; state: PlaneDState; now: Date; liveGuestDraftsMax: number; storefrontId?: string | null }): Promise<CreateGuestOutcome>;
+  /**
+   * `storefrontId` (ADR-0025) is the BRAND id of the deploy creating the work, tagged for QA visibility only. Omitted or `null` stores
+   * an untagged row. A value that is not a lowercase brand-id shape throws `RangeError` before any write. It never changes who may
+   * read or write the row.
+   */
+  createOwned(input: { id: string; ownerUserId: string; scene: CompositionSceneV1; sceneSha256: string; state: PlaneDState; storefrontId?: string | null }): Promise<CompositionRecord>;
   get(id: string, access: CompositionAccess, now: Date): Promise<CompositionRecord | null>;
   listOwned(userId: string): Promise<readonly CompositionRecord[]>;
   saveDraft(id: string, access: CompositionAccess, now: Date, input: { expectedRevision: number; scene: CompositionSceneV1; sceneSha256: string; state: PlaneDState }): Promise<SaveOutcome>;
@@ -59,7 +74,7 @@ export interface CompositionStore {
    * transaction. Concurrent uploads therefore cannot overshoot either maximum. Maxima are caller-supplied typed policy: unset, zero or
    * non-integer throws `RangeError`.
    */
-  insertAsset(id: string, access: CompositionAccess, now: Date, asset: Omit<AssetRecord, "createdAt" | "compositionId" | "scanStatus">, quota: AssetQuota): Promise<InsertAssetOutcome>;
+  insertAsset(id: string, access: CompositionAccess, now: Date, asset: Omit<AssetRecord, "createdAt" | "compositionId" | "scanStatus" | "storefrontId">, quota: AssetQuota): Promise<InsertAssetOutcome>;
   getAsset(compositionId: string, assetId: string, access: CompositionAccess, now: Date): Promise<AssetRecord | null>;
   listAssets(compositionId: string, access: CompositionAccess, now: Date): Promise<readonly AssetRecord[] | null>;
   /**
@@ -79,7 +94,13 @@ export interface CompositionStore {
   listScanEvents(compositionId: string, assetId: string, access: CompositionAccess, now: Date): Promise<readonly ScanEventRecord[] | null>;
   /** Reserve the single scan attempt for a `pending` asset BEFORE any scanner call (AGENTS rule 7). Never retried or expired by the store. */
   openScanAttempt(compositionId: string, assetId: string, access: CompositionAccess, now: Date, input: { attemptId: string; leaseExpiresAt: Date }): Promise<OpenScanAttemptOutcome>;
-  /** Close the open attempt and append its result event (`pending -> clean | quarantined | unknown`) atomically. */
+  /**
+   * Close the open attempt and append its result event (`pending -> clean | quarantined | unknown`) atomically.
+   * Access lost during the scan (M3-F3a, ADR-0022): if the caller no longer passes the access predicate (guest expired or claimed
+   * while the scanner ran), the answer is STILL recorded when `attemptId` names an open attempt on exactly this (composition, asset),
+   * under the asset lock, and the outcome is `not_found` either way, so that caller learns nothing. An unknown, foreign or closed
+   * attempt id records nothing. The attempt id (server-generated, never exposed while open) is the authority in that case.
+   */
   completeScanAttempt(compositionId: string, assetId: string, access: CompositionAccess, now: Date, input: { attemptId: string; result: ScanResultEvent }): Promise<ScanTransitionOutcome>;
   /** Explicit request only: close an attempt whose lease has passed as `lease_expired` and record `pending -> unknown(lease_expired)`. */
   expireScanAttempt(compositionId: string, assetId: string, access: CompositionAccess, now: Date, input: { attemptId: string }): Promise<ScanTransitionOutcome>;

@@ -85,6 +85,20 @@ otherwise.
 | The proposal parses, renders like psql, grants nothing forbidden, and pins exactly the migrations in `plan.json` | `S9-DOC` | pass | pass: `unit` job succeeded; the same test printed `ok 364` in the `db-integration` log |
 | Every row above names tests that exist, and this record lists every row | `S9-TRACE` | pass | pass: `unit` job succeeded; the same test printed `ok 365` in the `db-integration` log |
 
+### S10 rows (definer-only command path, migration 0008)
+
+Local = local PostgreSQL 16 feedback only. CI stays `PENDING_CI` until the `db-integration` job runs this branch; nothing here is evidence before that.
+
+| Check | Tests | Local | CI |
+|---|---|---|---|
+| 0008 is additive: nine functions and two triggers, exactly five `SECURITY DEFINER`, every function revoked from `PUBLIC`, no grant, owner change, ALTER, DROP or dynamic SQL | `ledger-migrations.test.ts` "0008 is additive" | feedback: pass | PENDING_CI |
+| 0008 rollback refuses while a command row of the five kinds exists, while a later migration is journaled, and on schema drift; it removes exactly its objects | `ledger-migrations.test.ts` "0008 rollback refuses", "0008 down removes" | feedback: pass | PENDING_CI |
+| The customer role can only authorize; the system role can only dispatch, release, settle and hold; neither can write the tables by hand | `ledger-commands.test.ts` "role split" | feedback: pass | PENDING_CI |
+| Table-level `INSERT`/`UPDATE` or `pg_write_all_data` cannot record a command row of the five kinds or a dispatch marker | `ledger-commands.test.ts` "forgery" | feedback: pass | PENDING_CI |
+| Raw calls with bad input leave nothing behind and map to the stable SQLSTATEs VY001 to VY005 | `ledger-commands.test.ts` "raw calls with bad input" | feedback: pass | PENDING_CI |
+| Every command takes the wallet lock first, through `ledger_command_begin` | `ledger-isolation.test.ts` "A4(1) for S10" | feedback: pass | PENDING_CI |
+| The S9 proposal (nine roles) still applies verbatim, each grant unit is necessary, and the end state is exact | `ledger-acceptance.test.ts` `S9-B2`, `S9-G1`, `S9-G2` | feedback: pass | PENDING_CI |
+
 ## NOT RUN
 
 - **Every Postgres-backed row above, locally.** The local PostgreSQL 16 results stay feedback only. The evidence is the CI

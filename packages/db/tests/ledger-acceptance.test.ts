@@ -35,8 +35,10 @@ import {
  * the logins, applies the identity schema, registers the synthetic grant source and funds wallets (funding is not a runtime
  * operation: HARD GATE), and runs the trigger-context probes.
  *
- * D15 budget: pools runtime 2 + funder 1 + at most two short-lived single-connection pools (checker, reconciliation) = 5, plus the
- * persistent fixture client and one short-lived real LOGIN connection: declared peak 7. Every unit value is SYNTHETIC.
+ * D15 budget: pools runtime 2 + system 2 + funder 1 + at most one short-lived single-connection pool (checker or reconciliation) = 6, plus the
+ * persistent fixture client and one short-lived real LOGIN connection: declared peak 8. Every unit value is SYNTHETIC.
+ * S10: the customer path (authorize, quotes, promo, S7 commands) runs as the runtime login; dispatch, release, settle and hold run as the
+ * SYSTEM login, which holds EXECUTE on those four functions and nothing else.
  */
 
 // ---- the proposal document -----------------------------------------------------------------------------------------------------
@@ -44,8 +46,8 @@ const PROPOSAL_URL = new URL("../../../docs/implementation/M7-Runtime-Grants-Pro
 const EVIDENCE_URL = new URL("../../../docs/implementation/M7-Evidence.md", import.meta.url);
 const BLOCK_NAMES = ["preconditions", "roles", "runtime", "privileges", "reown", "end_state", "attach_logins", "reown_back", "drop_roles"] as const;
 type BlockName = (typeof BLOCK_NAMES)[number];
-const ROLE_VARIABLES = ["ledger_runtime", "ledger_wallet_definer", "ledger_reservation_definer", "ledger_package_definer", "ledger_slot_definer", "ledger_checker", "ledger_reconciliation"] as const;
-const LOGIN_VARIABLES = ["ledger_runtime_login", "ledger_checker_login", "ledger_reconciliation_login"] as const;
+const ROLE_VARIABLES = ["ledger_runtime", "ledger_system", "ledger_wallet_definer", "ledger_reservation_definer", "ledger_package_definer", "ledger_slot_definer", "ledger_command_definer", "ledger_checker", "ledger_reconciliation"] as const;
+const LOGIN_VARIABLES = ["ledger_runtime_login", "ledger_system_login", "ledger_checker_login", "ledger_reconciliation_login"] as const;
 type Vars = Record<(typeof ROLE_VARIABLES)[number] | (typeof LOGIN_VARIABLES)[number] | "ledger_database", string>;
 
 /** Extracts the `<!-- s9-sql:NAME -->` fenced blocks. Duplicate or unknown names are a test failure, not a silent pick. */
@@ -118,7 +120,10 @@ test("S9-DOC: the grants proposal is complete, parses, renders like psql, and na
   }
   assert.throws(() => renderBlock("SELECT $$x$$", vars), /dollar quoting/);
   const grants = [blocks.get("runtime")!, blocks.get("privileges")!, blocks.get("attach_logins")!].join("\n");
-  assert.doesNotMatch(grants, /\b(DELETE|TRUNCATE|REFERENCES|TRIGGER|EXECUTE|ALL|MAINTAIN|TEMPORARY|TEMP|CREATE)\b/i, "no DELETE, TRUNCATE, REFERENCES, TRIGGER, EXECUTE, ALL, TEMP or CREATE is granted");
+  const executeGrants = grants.split("\n").filter(line => /\bEXECUTE\b/.test(line));
+  assert.deepEqual(executeGrants.map(line => /^GRANT EXECUTE ON FUNCTION vynvori_ledger\.(ledger_command_(?:authorize|dispatch|release|settle|hold))\([a-z, ]+\) TO :"(ledger_runtime|ledger_system)";$/.exec(line)?.slice(1).join(">")),
+    ["ledger_command_authorize>ledger_runtime", "ledger_command_dispatch>ledger_system", "ledger_command_release>ledger_system", "ledger_command_settle>ledger_system", "ledger_command_hold>ledger_system"], "EXECUTE is granted on exactly the five command functions: authorize to the runtime role, the other four to the system role");
+  assert.doesNotMatch(grants.split("\n").filter(line => !/\bEXECUTE\b/.test(line)).join("\n"), /\b(DELETE|TRUNCATE|REFERENCES|TRIGGER|EXECUTE|ALL|MAINTAIN|TEMPORARY|TEMP|CREATE)\b/i, "no DELETE, TRUNCATE, REFERENCES, TRIGGER, ALL, TEMP or CREATE is granted, and no EXECUTE beyond the five command grants");
   assert.doesNotMatch(grants, /WITH (GRANT|ADMIN) OPTION|ON ALL (TABLES|FUNCTIONS|SEQUENCES)|DEFAULT PRIVILEGES/i);
   assert.doesNotMatch(blocks.get("runtime")!, /ledger_grant_sources|vendor_cost_evidence/, "the runtime role gets nothing on grant sources or vendor cost");
   const checkerLines = blocks.get("privileges")!.split("\n").filter(line => /TO :"ledger_checker";$/.test(line));
@@ -134,6 +139,12 @@ test("S9-DOC: the grants proposal is complete, parses, renders like psql, and na
   assert.equal(journal, migrations.map(m => m.file + ":" + m.sha256).join(","), "step 1 pins exactly the migrations (file and sha256) in plan.json: a changed or new migration must update the proposal");
   const definers = [...new Set(migrations.flatMap(m => [...m.sql.matchAll(/CREATE (?:OR REPLACE )?FUNCTION vynvori_ledger\.([a-z_]+)\(\)[^;]*?SECURITY DEFINER/g)].map(x => x[1]!)))].sort();
   assert.deepEqual(definers, ["ledger_entries_apply_to_reservation", "ledger_entries_apply_to_wallet", "ledger_package_events_apply", "refinement_slot_events_apply"]);
+  const commandFns = [...new Set(migrations.flatMap(m => [...m.sql.matchAll(/CREATE FUNCTION vynvori_ledger\.(ledger_command_[a-z_]+)\(/g)].map(x => x[1]!)))].sort();
+  assert.deepEqual(commandFns, ["ledger_command_authorize", "ledger_command_begin", "ledger_command_dispatch", "ledger_command_hold", "ledger_command_record", "ledger_command_release", "ledger_command_settle"], "0008's seven command and helper functions");
+  for (const fn of commandFns) {
+    assert.match(blocks.get("reown")!, new RegExp(`ALTER FUNCTION vynvori_ledger\\.${fn}\\([a-z, ]+\\) OWNER TO :"ledger_command_definer";`), `${fn} is re-owned to the command definer`);
+    assert.match(blocks.get("reown_back")!, new RegExp(`ALTER FUNCTION vynvori_ledger\\.${fn}\\([a-z, ]+\\) OWNER TO CURRENT_USER;`), `${fn} is re-owned back`);
+  }
   for (const fn of definers) {
     assert.match(blocks.get("reown")!, new RegExp(`ALTER FUNCTION vynvori_ledger\\.${fn}\\(\\) OWNER TO :"ledger_[a-z]+_definer";`), `${fn} is re-owned`);
     assert.match(blocks.get("reown_back")!, new RegExp(`ALTER FUNCTION vynvori_ledger\\.${fn}\\(\\) OWNER TO CURRENT_USER;`), `${fn} is re-owned back`);
@@ -200,10 +211,10 @@ async function setup(): Promise<Env> {
   const exec = "m7s9_exec_" + suffix;
   const vars = {
     ledger_database: database,
-    ledger_runtime: "m7s9_runtime_" + suffix, ledger_wallet_definer: "m7s9_wallet_def_" + suffix, ledger_reservation_definer: "m7s9_reservation_def_" + suffix,
-    ledger_package_definer: "m7s9_package_def_" + suffix, ledger_slot_definer: "m7s9_slot_def_" + suffix, ledger_checker: "m7s9_checker_" + suffix,
+    ledger_runtime: "m7s9_runtime_" + suffix, ledger_system: "m7s9_system_" + suffix, ledger_wallet_definer: "m7s9_wallet_def_" + suffix, ledger_reservation_definer: "m7s9_reservation_def_" + suffix,
+    ledger_package_definer: "m7s9_package_def_" + suffix, ledger_slot_definer: "m7s9_slot_def_" + suffix, ledger_command_definer: "m7s9_command_def_" + suffix, ledger_checker: "m7s9_checker_" + suffix,
     ledger_reconciliation: "m7s9_reconciliation_" + suffix,
-    ledger_runtime_login: "m7s9_rt_login_" + suffix, ledger_checker_login: "m7s9_ck_login_" + suffix, ledger_reconciliation_login: "m7s9_rc_login_" + suffix,
+    ledger_runtime_login: "m7s9_rt_login_" + suffix, ledger_system_login: "m7s9_sys_login_" + suffix, ledger_checker_login: "m7s9_ck_login_" + suffix, ledger_reconciliation_login: "m7s9_rc_login_" + suffix,
   } satisfies Vars;
   const rolesCreated = [exec, ...ROLE_VARIABLES.map(v => vars[v]), ...LOGIN_VARIABLES.map(v => vars[v])];
   try {
@@ -289,13 +300,16 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       for (const name of ["roles", "runtime", "privileges", "reown"] as const) await env!.block(name);
       const definerFns = (await admin.query("SELECT p.proname, pg_get_userbyid(p.proowner)::text AS o FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace AND p.prosecdef ORDER BY 1")).rows;
       assert.deepEqual(definerFns, [
+        ...["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_hold", "ledger_command_release", "ledger_command_settle"].map(proname => ({ proname, o: vars.ledger_command_definer })),
         { proname: "ledger_entries_apply_to_reservation", o: vars.ledger_reservation_definer }, { proname: "ledger_entries_apply_to_wallet", o: vars.ledger_wallet_definer },
         { proname: "ledger_package_events_apply", o: vars.ledger_package_definer }, { proname: "refinement_slot_events_apply", o: vars.ledger_slot_definer },
-      ], "four definers, four separate roles (founder decision: separate definer roles for S5 and S7)");
+      ], "nine definers: four trigger-side writers in four separate roles (founder decision: separate definer roles for S5 and S7) and the five S10 command functions in one command definer role");
+      const helperOwners = (await admin.query("SELECT p.proname::text AS proname, pg_get_userbyid(p.proowner)::text AS o, p.prosecdef FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace AND p.proname IN ('ledger_command_begin', 'ledger_command_record') ORDER BY 1")).rows;
+      assert.deepEqual(helperOwners, [{ proname: "ledger_command_begin", o: vars.ledger_command_definer, prosecdef: false }, { proname: "ledger_command_record", o: vars.ledger_command_definer, prosecdef: false }], "the two invoker helpers are owned by the command definer and are not SECURITY DEFINER");
       const members = (await admin.query(`SELECT g.rolname::text AS role, m.rolname::text AS member, a.admin_option AS adm, a.inherit_option AS inh, a.set_option AS st FROM pg_auth_members a
         JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member WHERE g.rolname = ANY($1) ORDER BY 1, 2`, [ROLE_VARIABLES.map(v => vars[v])])).rows;
       assert.deepEqual(members, ROLE_VARIABLES.map(v => vars[v]).sort().map(role => ({ role, member: exec, adm: true, inh: false, st: false })), "only the creator's ADMIN-only row remains: the transient SET grant was revoked in the same transaction");
-      for (const v of ["ledger_wallet_definer", "ledger_reservation_definer", "ledger_package_definer", "ledger_slot_definer"] as const)
+      for (const v of ["ledger_wallet_definer", "ledger_reservation_definer", "ledger_package_definer", "ledger_slot_definer", "ledger_command_definer"] as const)
         assert.equal((await admin.query("SELECT has_schema_privilege($1, 'vynvori_ledger', 'CREATE') AS c", [vars[v]])).rows[0].c, false, `${v} holds no CREATE`);
       assert.deepEqual(await endState(), [], "step 6 returns zero rows");
     });
@@ -303,7 +317,7 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
     // The runtime login is a REAL login (random password generated here, never stored), so SET ROLE is tested with its own session user.
     const password = randomBytes(24).toString("hex");
     await admin.query(`CREATE ROLE ${q(vars.ledger_runtime_login)} LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS PASSWORD '${password}'`);
-    for (const login of [vars.ledger_checker_login, vars.ledger_reconciliation_login]) await admin.query(`CREATE ROLE ${q(login)} NOLOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS`);
+    for (const login of [vars.ledger_system_login, vars.ledger_checker_login, vars.ledger_reconciliation_login]) await admin.query(`CREATE ROLE ${q(login)} NOLOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS`);
     await env.block("attach_logins");
     const loginClient = async (login: string, secret: string) => { const u = new URL(url.toString()); u.username = login; u.password = secret; const c = new Client({ connectionString: u.toString() }); await c.connect(); return c; };
 
@@ -311,12 +325,12 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       assert.deepEqual(await endState(), []);
     });
 
-    const DEFINERS = ["ledger_wallet_definer", "ledger_reservation_definer", "ledger_package_definer", "ledger_slot_definer"] as const;
+    const DEFINERS = ["ledger_wallet_definer", "ledger_reservation_definer", "ledger_package_definer", "ledger_slot_definer", "ledger_command_definer"] as const;
     await t.test("S9-B1: no role can act as a definer: catalog (MEMBER, USAGE, SET) for every non-superuser role, and a real LOGIN cannot SET ROLE to one, also while it holds pg_write_all_data", async () => {
       for (const d of DEFINERS) {
         const can = (await admin.query("SELECT r.rolname FROM pg_roles r WHERE NOT r.rolsuper AND r.rolname <> $1 AND (pg_has_role(r.oid, $1, 'USAGE') OR pg_has_role(r.oid, $1, 'SET'))", [vars[d]])).rows;
         assert.deepEqual(can, [], `nobody can act as ${d}`);
-        for (const r of [vars.ledger_runtime, vars.ledger_runtime_login, vars.ledger_checker, vars.ledger_checker_login, vars.ledger_reconciliation, vars.ledger_reconciliation_login, ...DEFINERS.filter(x => x !== d).map(x => vars[x])])
+        for (const r of [vars.ledger_runtime, vars.ledger_runtime_login, vars.ledger_system, vars.ledger_system_login, vars.ledger_checker, vars.ledger_checker_login, vars.ledger_reconciliation, vars.ledger_reconciliation_login, ...DEFINERS.filter(x => x !== d).map(x => vars[x])])
           assert.equal((await admin.query("SELECT pg_has_role($1, $2, 'MEMBER') AS m", [r, vars[d]])).rows[0].m, false, `${r} is not a member of ${d}`);
       }
       const variant = "m7s9_rtw_login_" + env!.suffix, variantPassword = randomBytes(24).toString("hex");
@@ -352,6 +366,8 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
     const fund = (userId: string, units: number) => grantSyntheticCredits(funder, { userId, grantSourceId: source, sourceRef: `s9-funds-${++funds}`, units });
     const runtimePool = await openAs(vars.ledger_runtime_login, 2);
     const rt = recording(runtimePool);
+    const systemPool = await openAs(vars.ledger_system_login, 2);
+    const sys = recording(systemPool);
     const buckets = async (user: string) => (await admin.query("SELECT available_units::text a, reserved_units::text r, held_for_review_units::text h, consumed_units::text c FROM vynvori_ledger.wallets WHERE user_id = $1", [user])).rows[0];
 
     await t.test("S9-B6: HARD GATE: steps 1 and 6 refuse a registered grant source; the runtime role holds no privilege on the registry and its grant path fails", async () => {
@@ -366,7 +382,7 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
 
     const SCENARIO_FUNDS = 2 * SYNTHETIC_BUNDLE_HOLD + SYNTHETIC_FINAL_HOLD;
     /** Every runtime command kind through the REAL library, as the runtime login. Funding comes from the superuser fixture. */
-    const runtimeScenario = async (db: Pool, user: string, fundWith: (userId: string, units: number) => Promise<unknown> = fund) => {
+    const runtimeScenario = async (db: Pool, user: string, fundWith: (userId: string, units: number) => Promise<unknown> = fund, sdb: Pool = sys.db) => {
       const tag = randomUUID().slice(0, 8);
       await ensureWallet(db, user);
       await fundWith(user, SCENARIO_FUNDS);
@@ -381,11 +397,11 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       await getQuote(db, user, quoteA + "-v2"); await getLatestQuoteVersion(db, user, quoteA);
       assert.deepEqual(await assessQuoteForAuthorization(db, { userId: user, quoteVersionId: quoteA + "-v2", now: new Date(), pricePolicy: currentPricePolicy }), { ok: true });
       const a = await authorizeQuote(db, { userId: user, quoteVersionId: quoteA + "-v2", idempotencyKey: key("auth"), consent: consent(), now: new Date(), pricePolicy: currentPricePolicy, eligibility: eligibilityPort() });
-      for (const r of a.reservations) await recordWorkflowRef(db, { userId: user, component: "s9", reservationId: r.reservationId, workflowRef: "wf/" + randomUUID(), idempotencyKey: key("wf") });
+      for (const r of a.reservations) await recordWorkflowRef(sdb, { userId: user, component: "s9", reservationId: r.reservationId, workflowRef: "wf/" + randomUUID(), idempotencyKey: key("wf") });
       const [r0, r1, r2] = [a.reservations[0]!, a.reservations[1]!, a.reservations[2]!];
-      await settleReservation(db, { userId: user, component: "s9", reservationId: r0.reservationId, evidence: { transition: "settle", operationId: r0.operationId, evidenceKind: "persisted_delivered", evidenceRef: "s9-settle", hasVerifiedManifestHash: true, ownerAndRightsVerified: true }, idempotencyKey: key("settle") });
-      await holdReservation(db, { userId: user, component: "s9", reservationId: r1.reservationId, evidence: { transition: "hold", operationId: r1.operationId, evidenceKind: "outcome_unknown", evidenceRef: "s9-hold", reason: "outcome_unknown" }, idempotencyKey: key("hold") });
-      await releaseReservation(db, { userId: user, component: "s9", reservationId: r2.reservationId, evidence: releaseEvidence(r2.operationId), idempotencyKey: key("release") });
+      await settleReservation(sdb, { userId: user, component: "s9", reservationId: r0.reservationId, evidence: { transition: "settle", operationId: r0.operationId, evidenceKind: "persisted_delivered", evidenceRef: "s9-settle", hasVerifiedManifestHash: true, ownerAndRightsVerified: true }, idempotencyKey: key("settle") });
+      await holdReservation(sdb, { userId: user, component: "s9", reservationId: r1.reservationId, evidence: { transition: "hold", operationId: r1.operationId, evidenceKind: "outcome_unknown", evidenceRef: "s9-hold", reason: "outcome_unknown" }, idempotencyKey: key("hold") });
+      await releaseReservation(sdb, { userId: user, component: "s9", reservationId: r2.reservationId, evidence: releaseEvidence(r2.operationId), idempotencyKey: key("release") });
       await getReservation(db, user, r0.reservationId);
       const b = await authorizeQuote(db, { userId: user, quoteVersionId: await issueTestQuote(db, user, "bundle", `s9-b-${tag}`, { paidTerms: terms(NOTICE) }), idempotencyKey: key("auth"), consent: consent(), now: new Date(), pricePolicy: currentPricePolicy, eligibility: eligibilityPort() });
       const base = { userId: user, component: "s9", packageId: b.packageId! };
@@ -402,8 +418,8 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       const final = await authorizeQuote(db, { userId: user, quoteVersionId: await issueTestQuote(db, user, "final", `s9-f-${tag}`, { paidTerms: terms(NOTICE) }), idempotencyKey: key("final"), consent: consent(), now: new Date(), pricePolicy: currentPricePolicy, eligibility: eligibilityPort(), originalPackageId: base.packageId });
       const fr = final.reservations[0]!;
       await beginBundleClosure(db, { ...base, trigger: { kind: "final_authorized", finalReservationId: fr.reservationId }, idempotencyKey: key("begin") });
-      await recordWorkflowRef(db, { userId: user, component: "s9", reservationId: fr.reservationId, workflowRef: "wf/" + randomUUID(), idempotencyKey: key("wf") });
-      await releaseReservation(db, { userId: user, component: "s9", reservationId: fr.reservationId, evidence: releaseEvidence(fr.operationId), idempotencyKey: key("release") });
+      await recordWorkflowRef(sdb, { userId: user, component: "s9", reservationId: fr.reservationId, workflowRef: "wf/" + randomUUID(), idempotencyKey: key("wf") });
+      await releaseReservation(sdb, { userId: user, component: "s9", reservationId: fr.reservationId, evidence: releaseEvidence(fr.operationId), idempotencyKey: key("release") });
       await reopenBundleAfterUnchargedFinal(db, { ...base, finalReservationId: fr.reservationId, idempotencyKey: key("reopen") });
       await beginBundleClosure(db, { ...base, trigger: { kind: "explicit_close_request" }, idempotencyKey: key("begin") });
       await closeBundleWithForfeiture(db, { ...base, cause: { kind: "explicit_close" }, refinementClosureNoticeVersion: NOTICE, idempotencyKey: key("close") });
@@ -424,9 +440,9 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
     const settleEv = (operationId: string, overrides: Record<string, unknown> = {}) => ({ transition: "settle", operationId, evidenceKind: "persisted_delivered", evidenceRef: "s9-settle", hasVerifiedManifestHash: true, ownerAndRightsVerified: true, ...overrides });
     const holdEv = (operationId: string, kind: "outcome_unknown" | "persistence_failed_under_review" = "outcome_unknown") => ({ transition: "hold", operationId, evidenceKind: kind, evidenceRef: "s9-hold", reason: kind === "outcome_unknown" ? "outcome_unknown" : "persistence_unconfirmed" });
     const newUser = async (units: number) => { const user = await env!.profile(); await ensureWallet(rt.db, user); if (units > 0) await fund(user, units); return user; };
-    const dispatchedBundle = async (db: Pool, user: string) => {
+    const dispatchedBundle = async (db: Pool, user: string, sdb: Pool = sys.db) => {
       const auth = await authorizeQuote(db, { userId: user, quoteVersionId: await issueTestQuote(db, user, "bundle", `s9-q-${randomUUID().slice(0, 12)}`), idempotencyKey: key("auth"), consent: consent(), now: new Date(), pricePolicy: currentPricePolicy, eligibility: eligibilityPort() });
-      for (const r of auth.reservations) await recordWorkflowRef(db, { userId: user, component: "s9", reservationId: r.reservationId, workflowRef: "wf/" + randomUUID(), idempotencyKey: key("wf") });
+      for (const r of auth.reservations) await recordWorkflowRef(sdb, { userId: user, component: "s9", reservationId: r.reservationId, workflowRef: "wf/" + randomUUID(), idempotencyKey: key("wf") });
       return auth;
     };
     const entriesFor = async (reservationId: string) => (await admin.query("SELECT entry_kind FROM vynvori_ledger.ledger_entries WHERE reservation_id = $1 ORDER BY entry_kind", [reservationId])).rows.map(r => r.entry_kind as string);
@@ -441,7 +457,8 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       const priv = /^([A-Z]+) \(([^)]+)\)$/.exec(m[1]!);
       const parts: [string, string | null][] = priv ? priv[2]!.split(", ").map(c => [priv[1]!, c]) : m[1]!.split(", ").map(x => [x, null]);
       const grantees = m[4]!.split(", ").map(g => { const v = /^:"([a-z_]+)"$/.exec(g)?.[1]; if (!v || !(v in vars)) throw new Error("bad grantee " + g); return v as keyof Vars; });
-      return parts.flatMap(([privilege, column]) => m[3]!.split(", ").flatMap(object => grantees.map(grantee => ({ privilege, column, schema: !!m[2], object, grantee }))));
+      const objects = m[3]!.startsWith("FUNCTION ") ? [m[3]!] : m[3]!.split(", "); // a function signature contains ", ": it is one object
+      return parts.flatMap(([privilege, column]) => objects.flatMap(object => grantees.map(grantee => ({ privilege, column, schema: !!m[2], object, grantee }))));
     });
     const unitSql = (verb: "GRANT" | "REVOKE", u: Unit) => `${verb} ${u.privilege}${u.column ? ` (${u.column})` : ""} ON ${u.schema ? "SCHEMA " : ""}${u.object} ${verb === "GRANT" ? "TO" : "FROM"} ${q(vars[u.grantee])}`;
     const label = (u: Unit) => `${u.grantee}: ${u.privilege}${u.column ? `(${u.column})` : ""} on ${u.object}`;
@@ -449,9 +466,11 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
     /** Revokes one unit as the executor, runs the path, expects it to fail with a recorded 42501, and grants the unit back. */
     const withoutUnit = async (u: Unit, path: () => Promise<unknown>, recorders: { codes: string[] }[]) => {
       for (const r of recorders) r.codes.length = 0;
-      await env!.asExec(unitSql("REVOKE", u));
+      // After step 5 the executor no longer owns the command functions, so a function privilege is toggled as the superuser fixture (it acts as the owner)
+      const toggle = (sql: string) => u.object.startsWith("FUNCTION ") ? admin.query(sql) : env!.asExec(sql);
+      await toggle(unitSql("REVOKE", u));
       let threw = false;
-      try { await path(); } catch { threw = true; } finally { await env!.asExec(unitSql("GRANT", u)); }
+      try { await path(); } catch { threw = true; } finally { await toggle(unitSql("GRANT", u)); }
       const codes = recorders.flatMap(r => r.codes);
       assert.ok(threw && codes.includes("42501"), `removing ${label(u)} makes the path fail with 42501 (threw ${threw}, codes ${JSON.stringify(codes)})`);
       for (const r of recorders) r.codes.length = 0;
@@ -499,13 +518,13 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       const user = await newUser(SYNTHETIC_BUNDLE_HOLD);
       const [r0, r1] = (await dispatchedBundle(rt.db, user)).reservations;
       const k = key("dup");
-      const both = await Promise.all([0, 1].map(() => settleReservation(rt.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: settleEv(r0!.operationId), idempotencyKey: k })));
+      const both = await Promise.all([0, 1].map(() => settleReservation(sys.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: settleEv(r0!.operationId), idempotencyKey: k })));
       assert.deepEqual(both.map(b => b.state), ["settled", "settled"]);
       assert.deepEqual(await entriesFor(r0!.reservationId), ["reserve", "settle"]);
-      await assert.rejects(settleReservation(rt.db, { userId: user, component: "s9", reservationId: randomUUID(), evidence: settleEv("op-unseen"), idempotencyKey: key("early") }), ledgerCode("NOT_FOUND"), "evidence for a reservation that does not exist yet");
-      await assert.rejects(releaseReservation(rt.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: releaseEvidence(r0!.operationId), idempotencyKey: key("late") }), ledgerCode("INVALID_TRANSITION"));
-      await assert.rejects(holdReservation(rt.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: holdEv(r0!.operationId), idempotencyKey: key("late") }), ledgerCode("INVALID_TRANSITION"));
-      await assert.rejects(settleReservation(rt.db, { userId: user, component: "s9", reservationId: r1!.reservationId, evidence: settleEv(r0!.operationId), idempotencyKey: key("wrongop") }), ledgerCode("EVIDENCE_INVALID"), "evidence for another operation");
+      await assert.rejects(settleReservation(sys.db, { userId: user, component: "s9", reservationId: randomUUID(), evidence: settleEv("op-unseen"), idempotencyKey: key("early") }), ledgerCode("NOT_FOUND"), "evidence for a reservation that does not exist yet");
+      await assert.rejects(releaseReservation(sys.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: releaseEvidence(r0!.operationId), idempotencyKey: key("late") }), ledgerCode("INVALID_TRANSITION"));
+      await assert.rejects(holdReservation(sys.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: holdEv(r0!.operationId), idempotencyKey: key("late") }), ledgerCode("INVALID_TRANSITION"));
+      await assert.rejects(settleReservation(sys.db, { userId: user, component: "s9", reservationId: r1!.reservationId, evidence: settleEv(r0!.operationId), idempotencyKey: key("wrongop") }), ledgerCode("EVIDENCE_INVALID"), "evidence for another operation");
       assert.deepEqual(await entriesFor(r0!.reservationId), ["reserve", "settle"]);
       assert.deepEqual(await entriesFor(r1!.reservationId), ["reserve"]);
     });
@@ -524,8 +543,8 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       assert.deepEqual(await buckets(user), { a: String(SYNTHETIC_BUNDLE_HOLD - 1), r: "0", h: "0", c: "0" });
       await fund(user, 1);
       const [r0] = (await dispatchedBundle(rt.db, user)).reservations;
-      await settleReservation(rt.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: settleEv(r0!.operationId), idempotencyKey: key("s1") });
-      await assert.rejects(settleReservation(rt.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: settleEv(r0!.operationId), idempotencyKey: key("s2") }), ledgerCode("INVALID_TRANSITION"));
+      await settleReservation(sys.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: settleEv(r0!.operationId), idempotencyKey: key("s1") });
+      await assert.rejects(settleReservation(sys.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: settleEv(r0!.operationId), idempotencyKey: key("s2") }), ledgerCode("INVALID_TRANSITION"));
       assert.equal((await buckets(user)).c, String(SYNTHETIC_CHARGES[0]));
       const ref = "s9-capture-" + randomUUID();
       await grantSyntheticCredits(funder, { userId: user, grantSourceId: source, sourceRef: ref, units: 1, idempotencyKey: key("g1") });
@@ -552,9 +571,9 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
     await t.test("D06-R03: provider timeout after billing: the reservation is held (outcome_unknown), never settled or released by a retry; the orphan finder reports it", async () => {
       const user = await newUser(SYNTHETIC_BUNDLE_HOLD);
       const [r0] = (await dispatchedBundle(rt.db, user)).reservations;
-      await holdReservation(rt.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: holdEv(r0!.operationId), idempotencyKey: key("hold") });
-      await assert.rejects(settleReservation(rt.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: settleEv(r0!.operationId), idempotencyKey: key("retry") }), ledgerCode("INVALID_TRANSITION"));
-      await assert.rejects(releaseReservation(rt.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: releaseEvidence(r0!.operationId), idempotencyKey: key("retry") }), ledgerCode("INVALID_TRANSITION"));
+      await holdReservation(sys.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: holdEv(r0!.operationId), idempotencyKey: key("hold") });
+      await assert.rejects(settleReservation(sys.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: settleEv(r0!.operationId), idempotencyKey: key("retry") }), ledgerCode("INVALID_TRANSITION"));
+      await assert.rejects(releaseReservation(sys.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: releaseEvidence(r0!.operationId), idempotencyKey: key("retry") }), ledgerCode("INVALID_TRANSITION"));
       assert.equal((await getReservation(rt.db, user, r0!.reservationId)).state, "reconciliation_hold");
       assert.deepEqual(await buckets(user), { a: "0", r: String(SYNTHETIC_BUNDLE_HOLD - SYNTHETIC_HOLDS[0]), h: String(SYNTHETIC_HOLDS[0]), c: "0" });
       const checkerPool = await openAs(vars.ledger_checker_login, 1);
@@ -565,19 +584,19 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       const user = await newUser(SYNTHETIC_BUNDLE_HOLD);
       const [r0] = (await dispatchedBundle(rt.db, user)).reservations;
       for (const bad of [{ evidenceKind: "outcome_unknown" }, { hasVerifiedManifestHash: false }, { ownerAndRightsVerified: false }])
-        await assert.rejects(settleReservation(rt.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: settleEv(r0!.operationId, bad), idempotencyKey: key("bad") }), ledgerCode("EVIDENCE_INVALID"), JSON.stringify(bad));
+        await assert.rejects(settleReservation(sys.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: settleEv(r0!.operationId, bad), idempotencyKey: key("bad") }), ledgerCode("EVIDENCE_INVALID"), JSON.stringify(bad));
       assert.deepEqual(await entriesFor(r0!.reservationId), ["reserve"]);
-      await holdReservation(rt.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: holdEv(r0!.operationId, "persistence_failed_under_review"), idempotencyKey: key("hold") });
+      await holdReservation(sys.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: holdEv(r0!.operationId, "persistence_failed_under_review"), idempotencyKey: key("hold") });
       assert.equal((await getReservation(rt.db, user, r0!.reservationId)).state, "reconciliation_hold");
     });
     await t.test("D06-R05: webhook replay and out-of-order: the same settle replays (one entry); a hold after the settle is INVALID_TRANSITION; a release naming another operation is EVIDENCE_INVALID", async () => {
       const user = await newUser(SYNTHETIC_BUNDLE_HOLD);
       const [r0, r1] = (await dispatchedBundle(rt.db, user)).reservations;
       const input = { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: settleEv(r0!.operationId), idempotencyKey: key("hook") };
-      await settleReservation(rt.db, input); await settleReservation(rt.db, input);
+      await settleReservation(sys.db, input); await settleReservation(sys.db, input);
       assert.deepEqual(await entriesFor(r0!.reservationId), ["reserve", "settle"]);
-      await assert.rejects(holdReservation(rt.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: holdEv(r0!.operationId), idempotencyKey: key("late") }), ledgerCode("INVALID_TRANSITION"));
-      await assert.rejects(releaseReservation(rt.db, { userId: user, component: "s9", reservationId: r1!.reservationId, evidence: releaseEvidence(r0!.operationId), idempotencyKey: key("wrong") }), ledgerCode("EVIDENCE_INVALID"));
+      await assert.rejects(holdReservation(sys.db, { userId: user, component: "s9", reservationId: r0!.reservationId, evidence: holdEv(r0!.operationId), idempotencyKey: key("late") }), ledgerCode("INVALID_TRANSITION"));
+      await assert.rejects(releaseReservation(sys.db, { userId: user, component: "s9", reservationId: r1!.reservationId, evidence: releaseEvidence(r0!.operationId), idempotencyKey: key("wrong") }), ledgerCode("EVIDENCE_INVALID"));
     });
     await t.test("D06-R07 (partly): ownership on every ID: another user's reservation, quote and package are NOT_FOUND for every read and command (no existence leak)", async () => {
       const owner = await newUser(SYNTHETIC_BUNDLE_HOLD), other = await newUser(SYNTHETIC_BUNDLE_HOLD);
@@ -588,9 +607,9 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
         ["getReservation", () => getReservation(rt.db, other, r0.reservationId)],
         ["getQuote", () => getQuote(rt.db, other, quoteVersionId)],
         ["getBundleState", () => getBundleState(rt.db, other, pkg)],
-        ["recordWorkflowRef", () => recordWorkflowRef(rt.db, { userId: other, component: "s9", reservationId: r0.reservationId, workflowRef: "wf/x", idempotencyKey: key("x") })],
-        ["settle", () => settleReservation(rt.db, { userId: other, component: "s9", reservationId: r0.reservationId, evidence: settleEv(r0.operationId), idempotencyKey: key("x") })],
-        ["release", () => releaseReservation(rt.db, { userId: other, component: "s9", reservationId: r0.reservationId, evidence: releaseEvidence(r0.operationId), idempotencyKey: key("x") })],
+        ["recordWorkflowRef", () => recordWorkflowRef(sys.db, { userId: other, component: "s9", reservationId: r0.reservationId, workflowRef: "wf/x", idempotencyKey: key("x") })],
+        ["settle", () => settleReservation(sys.db, { userId: other, component: "s9", reservationId: r0.reservationId, evidence: settleEv(r0.operationId), idempotencyKey: key("x") })],
+        ["release", () => releaseReservation(sys.db, { userId: other, component: "s9", reservationId: r0.reservationId, evidence: releaseEvidence(r0.operationId), idempotencyKey: key("x") })],
         ["authorize", () => authorizeFor(other, quoteVersionId)],
         ["delivery", () => recordBundleDelivery(rt.db, { userId: other, component: "s9", packageId: pkg, artifactCount: 3, evidenceRef: "s9/x", idempotencyKey: key("x") })],
       ];
@@ -618,16 +637,16 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
     await t.test("D06-R12 (partly): package fee: a bundle that settles all three operations consumes exactly the frozen charges and returns the rest of each hold", async () => {
       const user = await newUser(SYNTHETIC_BUNDLE_HOLD);
       for (const r of (await dispatchedBundle(rt.db, user)).reservations)
-        await settleReservation(rt.db, { userId: user, component: "s9", reservationId: r.reservationId, evidence: settleEv(r.operationId), idempotencyKey: key("fee") });
+        await settleReservation(sys.db, { userId: user, component: "s9", reservationId: r.reservationId, evidence: settleEv(r.operationId), idempotencyKey: key("fee") });
       assert.deepEqual(await buckets(user), { a: String(SYNTHETIC_BUNDLE_HOLD - SYNTHETIC_BUNDLE_CHARGE), r: "0", h: "0", c: String(SYNTHETIC_BUNDLE_CHARGE) });
     });
 
     // ---- privilege minimality and the checker run after the rows above (the orphan finder caps its report at 100) ----------
     await t.test("S9-G2: each runtime and definer privilege unit of steps 3 and 4 is necessary: revoked alone, the runtime scenario fails with 42501; granted back, the end state is exact again", async () => {
-      const mine = units.filter(u => u.grantee === "ledger_runtime" || u.grantee.endsWith("_definer"));
+      const mine = units.filter(u => u.grantee === "ledger_runtime" || u.grantee === "ledger_system" || u.grantee.endsWith("_definer"));
       assert.ok(mine.length >= 50, `${mine.length} units`);
       const fundRecorded = fundVia(fd.db);
-      for (const u of mine) await withoutUnit(u, async () => runtimeScenario(rt.db, await env!.profile(), fundRecorded), [rt, fd]);
+      for (const u of mine) await withoutUnit(u, async () => runtimeScenario(rt.db, await env!.profile(), fundRecorded, sys.db), [rt, sys, fd]);
       assert.deepEqual(await endState(), [HARD_GATE_ROW]);
       const user = await env!.profile();
       assert.equal(await runtimeScenario(rt.db, user), "closed", "and the full path works again");
@@ -752,6 +771,13 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       await admin.query(`GRANT EXECUTE ON FUNCTION vynvori_ledger.ledger_entries_apply_to_wallet() TO ${q(vars.ledger_runtime)}`); // the executor cannot: it no longer owns it
       try { assert.ok((await endState()).some(x => /EXECUTE on function vynvori_ledger\.ledger_entries_apply_to_wallet/.test(x)), "EXECUTE on a definer is reported"); }
       finally { await admin.query(`REVOKE EXECUTE ON FUNCTION vynvori_ledger.ledger_entries_apply_to_wallet() FROM ${q(vars.ledger_runtime)}`); }
+      const AUTHORIZE_FN = "vynvori_ledger.ledger_command_authorize(uuid, text, text, boolean, text, uuid, timestamptz, text)";
+      await admin.query(`GRANT EXECUTE ON FUNCTION ${AUTHORIZE_FN} TO ${q(vars.ledger_system)}`);
+      try { assert.ok((await endState()).some(x => /EXECUTE on function vynvori_ledger\.ledger_command_authorize/.test(x) && x.includes(vars.ledger_system)), "the system role holding EXECUTE on authorize (the customer-path command) is reported"); }
+      finally { await admin.query(`REVOKE EXECUTE ON FUNCTION ${AUTHORIZE_FN} FROM ${q(vars.ledger_system)}`); }
+      await admin.query(`REVOKE EXECUTE ON FUNCTION ${AUTHORIZE_FN} FROM ${q(vars.ledger_runtime)}`);
+      try { assert.ok((await endState()).some(x => x.startsWith("missing privilege") && /ledger_command_authorize/.test(x)), "a missing EXECUTE on a command is reported"); }
+      finally { await admin.query(`GRANT EXECUTE ON FUNCTION ${AUTHORIZE_FN} TO ${q(vars.ledger_runtime)}`); }
       await admin.query(`GRANT SELECT (created_at) ON vynvori_identity.profiles TO ${q(vars.ledger_runtime)}`);
       try { assert.ok((await endState()).some(x => x.includes("created_at")), "an identity column beyond id, issuer, subject is reported"); }
       finally { await admin.query(`REVOKE SELECT (created_at) ON vynvori_identity.profiles FROM ${q(vars.ledger_runtime)}`); }
@@ -787,7 +813,7 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
 
     // ---- S9-G6: undo --------------------------------------------------------------------------------------------------------------
     await t.test("S9-G6: undo (detach logins, reown_back, drop_roles) returns every ledger, identity and database privilege and every function owner to the pre-proposal snapshot", async () => {
-      for (const [login, role] of [[vars.ledger_runtime_login, vars.ledger_runtime], [vars.ledger_checker_login, vars.ledger_checker], [vars.ledger_reconciliation_login, vars.ledger_reconciliation]] as const)
+      for (const [login, role] of [[vars.ledger_runtime_login, vars.ledger_runtime], [vars.ledger_system_login, vars.ledger_system], [vars.ledger_checker_login, vars.ledger_checker], [vars.ledger_reconciliation_login, vars.ledger_reconciliation]] as const)
         await env!.asExec(`REVOKE ${q(role)} FROM ${q(login)}`);
       for (const pool of [...pools]) await closePool(pool);
       await env!.block("reown_back");
@@ -816,7 +842,9 @@ test("S9-B3: migration rollback after the re-own: up -> re-own -> down (DROP wor
     for (const name of ["roles", "runtime", "privileges", "reown"] as const) await env.block(name);
     assert.deepEqual(await endRows(), []);
 
-    await t.test("S9-B3 (down while re-owned): 0007.down succeeds because the executor owns the schema (DROP FUNCTION needs schema or function ownership); 0006.down, which REPLACES a re-owned definer, fails with 'must be owner of function' and changes nothing", async () => {
+    await t.test("S9-B3 (down while re-owned): 0008.down and 0007.down succeed because the executor owns the schema (DROP FUNCTION needs schema or function ownership); 0006.down, which REPLACES a re-owned definer, fails with 'must be owner of function' and changes nothing", async () => {
+      await env!.asExec(down(8));
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_proc WHERE pronamespace = 'vynvori_ledger'::regnamespace AND proname LIKE 'ledger_command_%'")).rows[0].n, 0, "the seven command and helper functions were dropped by the executor although the command definer owned them");
       await env!.asExec(down(7));
       assert.equal(await tablesOf0007(), 0);
       assert.deepEqual(await owners(), ["ledger_entries_apply_to_reservation:m7s9_reservation_def", "ledger_entries_apply_to_wallet:m7s9_wallet_def"], "the two 0007 definers were dropped with it");
@@ -826,18 +854,19 @@ test("S9-B3: migration rollback after the re-own: up -> re-own -> down (DROP wor
       assert.deepEqual(await journal(), migrations.slice(0, 6).map(m => m.file));
     });
 
-    await t.test("S9-B3 (up again): 0007 up as the executor leaves its new tables ungranted and its two definers owned by the executor, and step 6 says so; steps 3, 4 and 5 again (idempotent; an already re-owned function is a no-op) make the end state exact", async () => {
-      await up(7);
+    await t.test("S9-B3 (up again): 0007 and 0008 up as the executor leave their new tables ungranted and their definers owned by the executor, and step 6 says so; steps 3, 4 and 5 again (idempotent; an already re-owned function is a no-op) make the end state exact", async () => {
+      await up(7); await up(8);
       const found = (await endRows()).map(r => `${r.check_name}: ${r.detail}`);
       assert.ok(found.some(x => x.startsWith("missing privilege")) && found.some(x => /owner|definer/i.test(x)), JSON.stringify(found));
       for (const name of ["runtime", "privileges", "reown"] as const) await env!.block(name);
       assert.deepEqual(await endRows(), []);
-      assert.deepEqual(await owners(), ["ledger_entries_apply_to_reservation:m7s9_reservation_def", "ledger_entries_apply_to_wallet:m7s9_wallet_def", "ledger_package_events_apply:m7s9_package_def", "refinement_slot_events_apply:m7s9_slot_def"]);
+      assert.deepEqual(await owners(), [...["authorize", "dispatch", "hold", "release", "settle"].map(c => `ledger_command_${c}:m7s9_command_def`), "ledger_entries_apply_to_reservation:m7s9_reservation_def", "ledger_entries_apply_to_wallet:m7s9_wallet_def", "ledger_package_events_apply:m7s9_package_def", "refinement_slot_events_apply:m7s9_slot_def"]);
     });
 
-    await t.test("S9-B3 (re-own back): reown_back returns the four functions to the executor, leaves no usable membership, and even as their owner the executor cannot UPDATE a bucket directly (depth guard)", async () => {
+    await t.test("S9-B3 (re-own back): reown_back returns the nine definer functions (and the two helpers) to the executor, leaves no usable membership, and even as their owner the executor cannot UPDATE a bucket directly (depth guard)", async () => {
       await env!.block("reown_back");
-      assert.deepEqual(await owners(), ["ledger_entries_apply_to_reservation:executor", "ledger_entries_apply_to_wallet:executor", "ledger_package_events_apply:executor", "refinement_slot_events_apply:executor"]);
+      assert.deepEqual(await owners(), [...["authorize", "dispatch", "hold", "release", "settle"].map(c => `ledger_command_${c}:executor`), "ledger_entries_apply_to_reservation:executor", "ledger_entries_apply_to_wallet:executor", "ledger_package_events_apply:executor", "refinement_slot_events_apply:executor"]);
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_proc WHERE pronamespace = 'vynvori_ledger'::regnamespace AND proname LIKE 'ledger_command_%' AND pg_get_userbyid(proowner) <> $1", [exec])).rows[0].n, 0, "the two helpers are back with the executor too");
       const usable = (await admin.query(`SELECT count(*)::int AS n FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid WHERE g.rolname = ANY($1) AND (a.inherit_option OR a.set_option)`, [ROLE_VARIABLES.map(v => env!.vars[v])])).rows[0].n;
       assert.equal(usable, 0, "the transient INHERIT membership was revoked in the same transaction");
       await admin.query("BEGIN");
@@ -850,9 +879,9 @@ test("S9-B3: migration rollback after the re-own: up -> re-own -> down (DROP wor
       } finally { await admin.query("ROLLBACK"); }
     });
 
-    await t.test("S9-B3 (full): drop_roles, every down 0007 to 0001, every up, then the proposal from step 1: zero rows at steps 1 and 6; undo returns the pre-proposal snapshot", async () => {
+    await t.test("S9-B3 (full): drop_roles, every down 0008 to 0001, every up, then the proposal from step 1: zero rows at steps 1 and 6; undo returns the pre-proposal snapshot", async () => {
       await env!.block("drop_roles");
-      for (let n = 7; n >= 1; n--) await env!.asExec(down(n));
+      for (let n = 8; n >= 1; n--) await env!.asExec(down(n));
       assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_namespace WHERE nspname LIKE 'vynvori_ledger%'")).rows[0].n, 0, "the ledger schemas are gone");
       await applyMigrationsAsExecutor(env!.asExec);
       assert.deepEqual((await admin.query(PRIVILEGE_SNAPSHOT)).rows, before, "up again: the same privileges and owners as the first up");
