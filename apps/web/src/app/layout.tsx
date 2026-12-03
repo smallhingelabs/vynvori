@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import localFont from "next/font/local";
 import { getServerConfig } from "@vynvori/shared/server";
+import { activeBrand } from "@/brands";
 import { SiteHeader } from "@/components/site-header";
 import { SiteFooter } from "@/components/site-footer";
 import { rootMetadata } from "@/lib/seo/metadata";
@@ -15,5 +16,6 @@ const martianMono = localFont({ src: "../fonts/martian-mono-latin.woff2", displa
 export const metadata: Metadata = rootMetadata();
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   getServerConfig();
-  return <html lang="en" className={`${archivo.variable} ${martianMono.variable}`}><body><a className="skip-link" href="#main">Skip to content</a><SiteHeader /><main id="main" tabIndex={-1}>{children}</main><SiteFooter /></body></html>;
+  const brand = activeBrand();
+  return <html lang="en" className={`${archivo.variable} ${martianMono.variable}`}><body><a className="skip-link" href="#main">Skip to content</a><SiteHeader brandName={brand.name} links={brand.navigation.main} tabs={brand.navigation.tabs} /><main id="main" tabIndex={-1}>{children}</main><SiteFooter /></body></html>;
 }

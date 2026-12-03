@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { BRANDS } from "../src/brands";
 
 // M3-F1. Source-level guards for two findings from C7a. The rendered behaviour is proved by the browser job
 // (scripts/browser-editor-scenarios.mjs and scripts/browser-web.mjs); these tests fail fast without a browser.
@@ -9,12 +10,17 @@ const read = (relative: string) => readFileSync(resolve(import.meta.dirname, "..
 
 test("site header: the brand link's accessible name contains its visible text (WCAG 2.5.3, axe label-content-name-mismatch)", () => {
   const source = read("src/components/site-header.tsx");
-  const link = /<Link href="\/" className="brand"[^>]*aria-label="([^"]*)"/.exec(source);
+  // The name comes from the brand now (a prop), so the source guard reads the template and the proof runs per brand below.
+  const link = /<Link href="\/" className="brand"[^>]*aria-label=\{`([^`]*)`\}/.exec(source);
   assert.ok(link, "the brand link still carries an aria-label");
-  const visible = /<span>([^<]+)<\/span>\s*<\/Link>/.exec(source)?.[1];
-  assert.ok(visible, "the brand link still shows a visible text");
-  assert.ok(link[1]!.toLowerCase().includes(visible.trim().toLowerCase()), `label ${JSON.stringify(link[1])} contains ${JSON.stringify(visible)}`);
-  assert.match(link[1]!, /VYNVORI home/, "the name still says where the link goes");
+  const visible = /<span>\{brandName\}<\/span>\s*<\/Link>/.exec(source);
+  assert.ok(visible, "the brand link still shows the brand name as its visible text");
+  assert.equal(link[1], "${brandName} home", "the label is the visible name plus where the link goes");
+  for (const brand of Object.values(BRANDS)) {
+    const label = link[1]!.replace("${brandName}", brand.name);
+    assert.ok(label.toLowerCase().includes(brand.name.toLowerCase()), `label ${JSON.stringify(label)} contains ${JSON.stringify(brand.name)}`);
+  }
+  assert.equal(BRANDS.vynvori?.name, "VYNVORI", "VYNVORI's accessible name is unchanged");
 });
 
 test("editor: the tabpanel wraps the canvas, the layer list and the fields; the tablist sits outside it", () => {

@@ -5,6 +5,7 @@ import { ProductGallery } from "@/components/product-gallery";
 import { Button } from "@/components/ui/button";
 import { breadcrumbJsonLd, JsonLdScripts, productJsonLd } from "@/lib/seo/json-ld";
 import { publicPageMetadata, routeDescription } from "@/lib/seo/metadata";
+import { routeFor } from "@/lib/seo/routes";
 const PATH = "/products/black-oversized-tshirt";
 // Not indexed until a verified Medusa price and availability exist (docs/technical/25); see src/lib/seo/routes.ts.
 export const metadata: Metadata = publicPageMetadata(PATH);
@@ -19,9 +20,9 @@ export default async function Product({ params }: { params: Promise<{ handle: st
   const { handle } = await params;
   if (handle !== "black-oversized-tshirt") notFound();
   // SLOT: verified offer. No Medusa price or availability is verified, so the offer is null and no Product data is emitted.
-  const product = productJsonLd({ path: PATH, name: "Black oversized tee", description: routeDescription(PATH), image: "/assets/blank-garment.png" }, null);
+  const product = productJsonLd({ path: PATH, name: routeFor(PATH).title ?? "", description: routeDescription(PATH), image: "/assets/blank-garment.png" }, null);
   return <section className="pdp" aria-labelledby="pdp-h">
-    <JsonLdScripts blocks={[product, breadcrumbJsonLd([{ name: "Home", path: "/" }, { name: "Black oversized tee", path: PATH }])]} />
+    <JsonLdScripts blocks={[product, breadcrumbJsonLd([{ name: "Home", path: "/" }, { name: routeFor(PATH).title ?? "", path: PATH }])]} />
     <ProductGallery />
     <div className="pdp-info">
       <p className="meta">The blank <span className="slot-tag">Illustrative garment</span></p>

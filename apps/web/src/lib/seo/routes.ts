@@ -1,5 +1,6 @@
 // The storefront route registry for search: which pages may ever be indexed, under which gate, and with what copy.
 // Paths follow docs/technical/18 "Public routes". Only routes that exist in src/app are listed.
+import { activeBrand, type Brand, getContent, type PageKey } from "../../brands";
 import { indexingOpen, type SeoState } from "./site";
 
 /** launch: founder's indexing approval only. verified-offer: also needs a verified Medusa price and availability. gallery-moderation: also needs moderation live. */
@@ -7,7 +8,7 @@ export type IndexGate = "launch" | "verified-offer" | "gallery-moderation";
 
 export type PublicRoute = {
   readonly path: string;
-  /** Page title without the "/ VYNVORI" suffix. null = the site default title (home). */
+  /** Page title without the "/ <brand>" suffix. null = the site default title (home). */
   readonly title: string | null;
   readonly description: string;
   readonly gate: IndexGate;
@@ -15,21 +16,27 @@ export type PublicRoute = {
   readonly priority: number;
 };
 
-// Copy states only what is true by design today. No prices, dates, stock, ratings or delivery times.
-export const PUBLIC_ROUTES = [
-  { path: "/", title: null, gate: "launch", changeFrequency: "weekly", priority: 1,
-    description: "Your own art on a black oversized tee. You approve the proof, and a person in Dhaka checks the print before it ships." },
-  { path: "/customize", title: "Start designing", gate: "launch", changeFrequency: "monthly", priority: 0.9,
-    description: "Bring your own art: drop it into the print zone of a black oversized tee, place it, and check the proof. No account or AI credits needed to start." },
-  { path: "/studio", title: "AI Design Studio", gate: "launch", changeFrequency: "monthly", priority: 0.7,
-    description: "No art yet? Describe it. The VYNVORI AI Design Studio turns a point of view into three directions for a black oversized tee." },
-  { path: "/products/black-oversized-tshirt", title: "Black oversized tee", gate: "verified-offer", changeFrequency: "weekly", priority: 0.8,
-    description: "The black oversized tee that carries your art: dropped shoulder, DTF print front or back, made in Dhaka and checked by a person before it ships." },
-  { path: "/gallery", title: "Community", gate: "gallery-moderation", changeFrequency: "weekly", priority: 0.4,
-    description: "Personal first, shared by choice. Projects start private, and showing one publicly never grants download, remix or resale rights." },
-] as const satisfies readonly PublicRoute[];
+// Structure is shared by every brand: which pages exist, under which gate, and how often they change. Titles and
+// descriptions come from the brand's page content (getContent). Copy states only what is true by design today.
+export const ROUTE_STRUCTURE = [
+  { path: "/", page: "home", gate: "launch", changeFrequency: "weekly", priority: 1 },
+  { path: "/customize", page: "customize", gate: "launch", changeFrequency: "monthly", priority: 0.9 },
+  { path: "/studio", page: "studio", gate: "launch", changeFrequency: "monthly", priority: 0.7 },
+  { path: "/products/black-oversized-tshirt", page: "product", gate: "verified-offer", changeFrequency: "weekly", priority: 0.8 },
+  { path: "/gallery", page: "gallery", gate: "gallery-moderation", changeFrequency: "weekly", priority: 0.4 },
+] as const satisfies readonly { path: string; page: PageKey; gate: IndexGate; changeFrequency: "weekly" | "monthly"; priority: number }[];
 
-export type PublicPath = (typeof PUBLIC_ROUTES)[number]["path"];
+export type PublicPath = (typeof ROUTE_STRUCTURE)[number]["path"];
+
+/** The public routes of one brand: the shared structure with that brand's titles and descriptions. */
+export function publicRoutes(brand: Brand): readonly (PublicRoute & { readonly path: PublicPath })[] {
+  return ROUTE_STRUCTURE.map(({ page, ...route }) => {
+    const { title, description } = getContent(brand, page);
+    return { ...route, title, description };
+  });
+}
+
+export const PUBLIC_ROUTES = publicRoutes(activeBrand());
 
 /**
  * Paths no crawler should fetch, ever: owned drafts, account, bag and checkout, auth callbacks and the API.
@@ -39,8 +46,8 @@ export const PRIVATE_PREFIXES = [
   "/account", "/cart", "/checkout", "/customize/", "/studio/brief/", "/studio/projects/", "/api/", "/auth/",
 ] as const;
 
-export function routeFor(path: PublicPath): PublicRoute {
-  const route = PUBLIC_ROUTES.find(entry => entry.path === path);
+export function routeFor(path: PublicPath, routes: readonly PublicRoute[] = PUBLIC_ROUTES): PublicRoute {
+  const route = routes.find(entry => entry.path === path);
   if (!route) throw new Error(`Unknown public route ${path}`);
   return route;
 }

@@ -8,23 +8,42 @@ import { breadcrumbJsonLd, organizationJsonLd, productJsonLd, serializeJsonLd, w
 import { buildLlmsTxt } from "../src/lib/seo/llms";
 import { AI_TRAINING_AGENTS, buildRobots, buildSitemap, privatePageMetadata, publicPageMetadata, rootMetadata } from "../src/lib/seo/metadata";
 import { isPrivatePath, PRIVATE_PREFIXES, PUBLIC_ROUTES } from "../src/lib/seo/routes";
-import { GALLERY_MODERATION_LIVE, INDEXING_APPROVED, indexingOpen, SEO_STATE, type SeoState, SITE_ORIGIN, VERIFIED_OFFER, validOrigin } from "../src/lib/seo/site";
+import { activeBrand, BRANDS } from "../src/brands";
+import { indexingOpen, SEO_STATE, type SeoState, validOrigin } from "../src/lib/seo/site";
 
 const web = path.resolve(__dirname, "..");
 const read = (file: string) => readFileSync(path.join(web, file));
 const OPEN: SeoState = { origin: "https://shop.example", launchApproved: true, verifiedOffer: false, galleryModerationLive: false, aiTraining: "block" };
 const rulesOf = (state: SeoState) => { const rules = buildRobots(state).rules; return Array.isArray(rules) ? rules : [rules]; };
 
-test("seo: every indexing switch ships closed", () => {
-  assert.equal(INDEXING_APPROVED, false); assert.equal(SITE_ORIGIN, null);
-  assert.equal(VERIFIED_OFFER, false); assert.equal(GALLERY_MODERATION_LIVE, false);
-  assert.equal(indexingOpen(SEO_STATE), false);
+test("seo: every indexing switch of every brand ships closed", () => {
+  assert.ok(Object.keys(BRANDS).length >= 1);
+  for (const [id, brand] of Object.entries(BRANDS)) {
+    assert.equal(brand.seo.launchApproved, false, `${id}: launchApproved`); assert.equal(brand.seo.origin, null, `${id}: origin`);
+    assert.equal(brand.seo.verifiedOffer, false, `${id}: verifiedOffer`); assert.equal(brand.seo.galleryModerationLive, false, `${id}: galleryModerationLive`);
+    assert.equal(brand.seo.aiTraining, "block", `${id}: aiTraining`);
+    assert.equal(indexingOpen(brand.seo), false, id);
+  }
+  assert.equal(SEO_STATE, activeBrand().seo, "the deploy uses its own brand's state");
+});
+
+test("seo: while closed, every brand's robots, sitemap, metadata and structured data are closed", () => {
+  for (const [id, brand] of Object.entries(BRANDS)) {
+    assert.deepEqual(buildRobots(brand.seo), { rules: [{ userAgent: "*", disallow: "/" }] }, id);
+    assert.deepEqual(buildSitemap(brand.seo, brand), [], id);
+    assert.deepEqual(rootMetadata(brand.seo, brand).robots, { index: false, follow: false }, id);
+    for (const route of PUBLIC_ROUTES) assert.deepEqual(publicPageMetadata(route.path, brand.seo, brand).robots, { index: false, follow: false }, `${id} ${route.path}`);
+    assert.equal(organizationJsonLd(brand.seo, brand), null, id); assert.equal(websiteJsonLd(brand.seo, brand), null, id);
+  }
 });
 
 test("seo: the noindex header in next.config.mjs stays until indexing opens, and the two never disagree", () => {
   const config = read("next.config.mjs").toString();
   const header = /\{ key: "X-Robots-Tag", value: "noindex, nofollow" \}/.test(config);
-  assert.equal(header, !indexingOpen(SEO_STATE), "INDEXING_APPROVED and the X-Robots-Tag header must change together");
+  // The header is set for the whole app and cannot tell brands apart, so it may be dropped only when every brand is open.
+  // Opening one brand while another stays closed needs a brand-aware header in the same reviewed PR, with this test changed to match.
+  const anyClosed = Object.values(BRANDS).some(brand => !indexingOpen(brand.seo));
+  assert.equal(header, anyClosed, "a brand's launchApproved/origin and the X-Robots-Tag header must change together");
   assert.match(config, /Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"/, "CSP unchanged");
 });
 

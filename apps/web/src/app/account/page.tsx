@@ -1,3 +1,4 @@
+import { activeBrand } from "@/brands";
 import { AuthPanel } from "@/components/auth-panel";
 import { LinkButton } from "@/components/link-button";
 import { privatePageMetadata } from "@/lib/seo/metadata";
@@ -6,7 +7,7 @@ export const metadata = privatePageMetadata("Account");
 export const dynamic = "force-dynamic";
 export default function Account() {
   if (!getServerConfig().features["identity.central_sso"]) return <AccountPreview />;
-  return <section className="atelier unavailable"><p className="eyebrow">VYNVORI / YOUR ACCOUNT</p><h1>YOUR ACCOUNT.</h1><AuthPanel /></section>;
+  return <section className="atelier unavailable"><p className="eyebrow">{activeBrand().name.toUpperCase()} / YOUR ACCOUNT</p><h1>YOUR ACCOUNT.</h1><AuthPanel brandName={activeBrand().name} /></section>;
 }
 
 // The five entry kinds of the credit ledger (ledger_entries.entry_kind). Explained here; no balance or rows exist without sign-in.

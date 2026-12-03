@@ -1,6 +1,7 @@
 // schema.org JSON-LD. Only facts that are true today; anything unverified is a SLOT and is left out, never filled.
 // No ratings, reviews, prices, stock, addresses, contact points or social profiles exist yet, so none are emitted.
-import { absoluteUrl, SEO_STATE, type SeoState, SITE_NAME, validOrigin } from "./site";
+import { activeBrand, type Brand } from "../../brands";
+import { absoluteUrl, SEO_STATE, type SeoState, validOrigin } from "./site";
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 export type JsonLd = { "@context": "https://schema.org"; "@type": string; [key: string]: Json };
@@ -8,29 +9,29 @@ export type JsonLd = { "@context": "https://schema.org"; "@type": string; [key: 
 /** A price and availability read from Medusa and verified (docs/technical/18). No source exists yet, so callers pass null. */
 export type VerifiedOffer = { readonly amount: string; readonly currency: string; readonly availability: "InStock" | "OutOfStock" | "PreOrder" };
 
-export function organizationJsonLd(state: SeoState = SEO_STATE): JsonLd | null {
+export function organizationJsonLd(state: SeoState = SEO_STATE, brand: Brand = activeBrand()): JsonLd | null {
   const url = absoluteUrl(state, "/"), logo = absoluteUrl(state, "/icons/icon-512.png");
   if (!url || !logo) return null;
   // SLOT: legal name, address, contact point and sameAs profiles. Add only when they are real.
-  return { "@context": "https://schema.org", "@type": "Organization", name: SITE_NAME, url, logo };
+  return { "@context": "https://schema.org", "@type": "Organization", name: brand.name, url, logo };
 }
 
-export function websiteJsonLd(state: SeoState = SEO_STATE): JsonLd | null {
+export function websiteJsonLd(state: SeoState = SEO_STATE, brand: Brand = activeBrand()): JsonLd | null {
   const url = absoluteUrl(state, "/");
   if (!url) return null;
-  return { "@context": "https://schema.org", "@type": "WebSite", name: SITE_NAME, url };
+  return { "@context": "https://schema.org", "@type": "WebSite", name: brand.name, url };
 }
 
 /**
  * Product data exists only with a verified offer: schema.org Product without a real offer would invite search engines to
  * show a product we cannot sell. Never add aggregateRating or review here until real reviews exist.
  */
-export function productJsonLd(input: { path: string; name: string; description: string; image: string }, offer: VerifiedOffer | null, state: SeoState = SEO_STATE): JsonLd | null {
+export function productJsonLd(input: { path: string; name: string; description: string; image: string }, offer: VerifiedOffer | null, state: SeoState = SEO_STATE, brand: Brand = activeBrand()): JsonLd | null {
   const url = absoluteUrl(state, input.path), image = absoluteUrl(state, input.image);
   if (!offer || !url || !image || !/^\d+(\.\d{1,2})?$/.test(offer.amount) || !/^[A-Z]{3}$/.test(offer.currency)) return null;
   return {
     "@context": "https://schema.org", "@type": "Product", name: input.name, description: input.description, url, image,
-    brand: { "@type": "Brand", name: SITE_NAME },
+    brand: { "@type": "Brand", name: brand.name },
     offers: { "@type": "Offer", url, price: offer.amount, priceCurrency: offer.currency, availability: `https://schema.org/${offer.availability}` },
   };
 }
