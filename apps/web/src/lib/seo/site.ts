@@ -14,6 +14,8 @@ import { activeBrand } from "../../brands";
 // verifiedOffer, galleryModerationLive: per-route gates from docs/technical/25. Product pages are crawlable only with
 // verified Medusa price and availability, and the gallery only after moderation and privacy approval. Both are false until
 // those systems are real.
+// cataloguePublic: the founder's separate decision that a brand's house catalogue (list, drops log and part pages) may be
+// indexed. It needs launchApproved and an origin as well. It stays false until the founder says otherwise.
 // aiTraining: AI crawlers that collect training data. "block" because the house and campaign art on public pages is
 // cleared for internal review only (ASSET-PROVENANCE.md). AI search and answer crawlers follow the normal rules for "*".
 export type SeoState = {
@@ -21,6 +23,7 @@ export type SeoState = {
   readonly launchApproved: boolean;
   readonly verifiedOffer: boolean;
   readonly galleryModerationLive: boolean;
+  readonly cataloguePublic: boolean;
   readonly aiTraining: "allow" | "block";
 };
 

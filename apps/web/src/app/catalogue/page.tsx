@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { activeBrand } from "@/brands";
@@ -5,21 +6,30 @@ import { FilterSheet } from "@/components/memeskins/filter-sheet";
 import { FilterRail, PageHead, SkinTile } from "@/components/memeskins/parts";
 import { Slot } from "@/components/sections/shared";
 import { activeFilterCount, catalogueHref, currentVersion, filterSkins, inPrint, NO_FILTERS, parseFilters, retired, type Sort } from "@/lib/catalogue";
-import { privatePageMetadata } from "@/lib/seo/metadata";
+import { catalogueItemListJsonLd, JsonLdScripts } from "@/lib/seo/json-ld";
+import { cataloguePageMetadata, privatePageMetadata } from "@/lib/seo/metadata";
+import { skinPath } from "@/lib/seo/routes";
 
 // The house catalogue of a brand that has one. Filters live in the URL query and are plain links, so every filtered view
 // has an address and works without script. Preview only: nothing here prices, sizes, stocks or sells a part.
-// Not indexed: registering catalogue routes as public is a decision for the SEO phase.
-export const metadata = privatePageMetadata("Catalogue");
+// Search: registered in the route registry behind the catalogue-public gate, which ships closed, so the page stays noindex
+// until the founder decides otherwise. A filtered or re-sorted view is never indexed and points at the bare list.
+type Props = { searchParams: Promise<Record<string, string | string[] | undefined>> };
+export async function generateMetadata({ searchParams }: Props): Promise<Metadata> {
+  // A brand without a catalogue has no such route (the page is a 404 there), so it gets plain noindex metadata.
+  return activeBrand().catalogue ? cataloguePageMetadata(Object.keys(await searchParams).length > 0) : privatePageMetadata("Catalogue");
+}
 
 const SORT_LABEL: Record<Sort, string> = { new: "newest drop", no: "part number" };
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
-export default async function CataloguePage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
+export default async function CataloguePage({ searchParams }: Props) {
   const catalogue = activeBrand().catalogue;
   if (!catalogue) notFound();
   const filters = parseFilters(catalogue, await searchParams), list = filterSkins(catalogue, filters), on = activeFilterCount(filters);
   return <div className="ms-wrap">
+    {/* The list of parts in print, once a public origin is set; nothing while there is none. */}
+    <JsonLdScripts blocks={[catalogueItemListJsonLd(inPrint(catalogue).map(part => ({ name: part.name, path: skinPath(part.id) })))]} />
     <PageHead kicker={`Parts catalogue · v${currentVersion(catalogue)}`} title="Catalogue" aside={<p className="ms-mono muted">{inPrint(catalogue).length} in print · {retired(catalogue).length} retired · prices <Slot>not set</Slot></p>} />
     <div className="ms-cat">
       <aside className="ms-cat-rail" aria-label="Filter the catalogue"><FilterRail catalogue={catalogue} filters={filters} idPrefix="ms-rail" /></aside>

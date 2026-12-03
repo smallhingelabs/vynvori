@@ -31,7 +31,10 @@ rest); a look points those at its own palette and fonts. `poweredBy` is the engi
 A brand may carry a `catalogue`: numbered parts on shelves, four niche levels and versioned drops (patch notes). It is display
 content for the preview and has no field for a price, a size, stock or a date; the pages show those as slots. `defineBrand`
 checks that every part sits on a known shelf and that each `addedIn` and `retiredIn` matches a line in that drop. The routes
-`/catalogue`, `/skins/[id]` and `/drops` exist only for a brand with a catalogue (404 otherwise) and are not indexed.
+`/catalogue`, `/skins/[id]` and `/drops` exist only for a brand with a catalogue (404 otherwise). They are registered search routes
+behind their own gate, `seo.cataloguePublic`, which ships `false` and is the founder's separate decision: with it closed they are
+noindex and absent from the sitemap and llms.txt even after indexing opens. Once open, parts in print are listed; retired parts and
+filtered or re-sorted catalogue views are never indexed. The catalogue's search copy is `catalogue.meta`; a part's comes from the part.
 Commerce stays with Medusa: when selling opens, prices, variants and stock come from there, never from this file.
 
 ## Adding a section type
@@ -40,7 +43,7 @@ Commerce stays with Medusa: when selling opens, prices, variants and stock come 
 3. Allow it on a page in `ALLOWED_SECTIONS`.
 
 ## Adding a brand
-Copy `vynvori.ts`, change the copy, register it in `BRANDS`. Keep `seo` closed (`origin: null`, `launchApproved: false`).
+Copy `vynvori.ts`, change the copy, register it in `BRANDS`. Keep `seo` closed (`origin: null`, `launchApproved: false`, `cataloguePublic: false`).
 `tests/brands.test.ts` and `tests/seo.test.ts` then cover it automatically. Pick a `look` (or add one, see above).
 A brand says whether it uses the house icon files (`icons: "house"`: `app/favicon.ico`, `icon.svg`, `apple-icon.png`,
 `public/icons`) or its own set (`icons: "own"`: `public/icons/<id>/`, written by `scripts/generate-brand-icons.ts` and served

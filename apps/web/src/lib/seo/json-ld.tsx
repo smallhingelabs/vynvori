@@ -42,6 +42,16 @@ export function breadcrumbJsonLd(trail: readonly { name: string; path: string }[
   return { "@context": "https://schema.org", "@type": "BreadcrumbList", itemListElement };
 }
 
+/**
+ * The house catalogue as an ordered list of its parts in print. Names and addresses only: no offer, price, availability,
+ * image licence or rating, because none is verified. Null until a public origin exists.
+ */
+export function catalogueItemListJsonLd(parts: readonly { name: string; path: string }[], state: SeoState = SEO_STATE): JsonLd | null {
+  if (!validOrigin(state) || parts.length === 0) return null;
+  const itemListElement = parts.map((part, index) => ({ "@type": "ListItem", position: index + 1, name: part.name, url: absoluteUrl(state, part.path) }));
+  return { "@context": "https://schema.org", "@type": "ItemList", itemListElement };
+}
+
 /** JSON for a <script> data block: "<" is escaped so no value can close the element. */
 export function serializeJsonLd(data: JsonLd): string {
   return JSON.stringify(data).replace(/[<\u2028\u2029]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
