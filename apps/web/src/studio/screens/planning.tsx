@@ -65,6 +65,12 @@ const ERROR_COPY: Readonly<Partial<Record<CustomerErrorCode, string>>> = Object.
   QUOTE_USE_MISMATCH: "The quote does not match the use you chose. Check the quote again.",
 });
 const errorText = (code: CustomerErrorCode): string => ERROR_COPY[code] ?? COPY.genericError;
+/** Per-use wording: a reason shown under one downstream use must not read as a verdict on the whole quote. */
+const USE_REASON_COPY: Readonly<Partial<Record<CustomerErrorCode, string>>> = Object.freeze({
+  RIGHTS_INELIGIBLE: "Rights are not verified for this use.", DOWNSTREAM_USE_UNAVAILABLE: "This use is not available.", RIGHTS_REVOKED: "A rights permission for this use was withdrawn.",
+  REGION_CHANGED: "This use changed with your region.",
+});
+const useReasonText = (code: CustomerErrorCode): string => USE_REASON_COPY[code] ?? errorText(code);
 
 const ACTION_LABELS: Readonly<Record<SafeActionV1, string>> = Object.freeze({
   approve_plan: "Approve these three directions", inspect_quote: "Check the quote", authorize_promo: "Claim the free preview", authorize_bundle: "Authorize package",
@@ -410,7 +416,7 @@ function Downstream({ quote }: Readonly<{ quote: Quote }>) {
       <p className="meta">Rights: {RIGHTS_WORDS[use.rightsDecision]} · Region {use.region}</p>
       <p>{use.humanSummary}</p>
       {use.restrictions.length ? <ul className="st-pl-risks">{use.restrictions.map(item => <li key={item}>{item}</li>)}</ul> : null}
-      {use.exclusionReasonCodes.length ? <p className="meta">{use.exclusionReasonCodes.map(errorText).join(" ")}</p> : null}
+      {use.exclusionReasonCodes.length ? <p className="meta">{use.exclusionReasonCodes.map(useReasonText).join(" ")}</p> : null}
     </li>)}</ul>
   </section>;
 }
@@ -459,7 +465,7 @@ function ConceptQuote({ screen, uid }: Readonly<{ screen: ScreenOf<"ST-08">; uid
         <h3 className="meta">Included</h3>
         <ul>{quote.included.map(code => <li key={code}>{componentLabel(code)}</li>)}</ul>
         <ol className="st-pl-slots" aria-label="Your three directions">{quote.directionIds.map((id, index) => <li key={id}>Concept {index + 1}: {directions.find(direction => direction.directionId === id)?.title ?? `Direction ${index + 1}`}</li>)}</ol>
-        <p>Up to {quote.includedRefinements} optional guided refinements, used only when you ask.</p>
+        <p className="meta">Refinements (up to {quote.includedRefinements}) are used only when you ask.</p>
       </div>
       <div>
         <h3 className="meta">Not included</h3>
