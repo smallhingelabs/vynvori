@@ -21,6 +21,7 @@
     "./invariants": "./src/invariants.ts",
     "./internal": "./src/internal.ts",
     "./ledger-internal": "./src/ledger-internal.ts",
+    "./support-internal": "./src/support-internal.ts",
     ".": "./src/index.ts"
   },
   "scripts": {
