@@ -15,7 +15,7 @@ import {
   NOTICE_CODES, dispatchPendingNotices, enqueueNotice, findStaleNotices, getNoticeLogForStaff, listCustomerNotices, type BrandNoticeMap,
 } from "../src/support-notifications";
 import {
-  CASELESS_TEMPLATE_KEYS, CASE_BOUND_TEMPLATE_KEYS, EXPLICIT_TEMPLATE_KEYS, NOTICE_CONTENT_RULE_IDS, NoticeRenderError, SUPPORT_NOTICE_TEMPLATE_VERSION, TERM_PLACEHOLDER,
+  CASELESS_TEMPLATE_KEYS, CASE_BOUND_TEMPLATE_KEYS, EXPLICIT_TEMPLATE_KEYS, NOTICE_CONTENT_RULE_IDS, NoticeRenderError, supportNoticeTemplateVersion, TERM_PLACEHOLDER,
   noticeContentViolations, renderNotice, type NoticeRenderInput,
 } from "../src/support-templates";
 import { NOTICE_TABLES, STORE, TEST_LIMITS, dropCaseRoles, insertProfile, newCaseRoles, poolAsRole, prepareCaseRuntime, seedStaff } from "./support-cases-fixture";
@@ -43,7 +43,7 @@ function arrayOf(sql: string, functionName: string) {
 }
 
 const inputFor = (templateKey: string, over: Partial<NoticeRenderInput> = {}): NoticeRenderInput => {
-  const base = { templateKey, templateVersion: SUPPORT_NOTICE_TEMPLATE_VERSION, noticeClass: null, amounts: null, brand: BRAND };
+  const base = { templateKey, templateVersion: supportNoticeTemplateVersion(), noticeClass: null, amounts: null, brand: BRAND };
   if (templateKey === "case_status_changed") return { ...base, noticeClass: "review", ...over };
   if (templateKey === "objective_nonconformance_decision") return { ...base, noticeClass: "upheld", ...over };
   if (templateKey === "reconciliation_resolved_verified") return { ...base, amounts: { heldUnits: 10, settledUnits: 7, releasedUnits: 3 }, ...over };
@@ -126,7 +126,7 @@ test("pure: the SQL template, class, state and version catalogues equal the cont
   assert.deepEqual(arrayOf(sql, "support_notice_delivery_states"), [...SupportDeliveryStateV1Schema.options].sort());
   assert.deepEqual(arrayOf(sql, "support_notice_classes"), ["closed", "needs_info", "next_step", "not_upheld", "review", "upheld"]);
   assert.match(sql, /support_notice_template_version\(\) RETURNS integer[^$]*\$fn\$\s*SELECT (\d+)\s*\$fn\$;/);
-  assert.equal(Number(/support_notice_template_version\(\) RETURNS integer[^$]*\$fn\$\s*SELECT (\d+)/.exec(sql)![1]), SUPPORT_NOTICE_TEMPLATE_VERSION, "SQL and TypeScript carry the same template version");
+  assert.equal(Number(/support_notice_template_version\(\) RETURNS integer[^$]*\$fn\$\s*SELECT (\d+)/.exec(sql)![1]), supportNoticeTemplateVersion(), "SQL and TypeScript carry the same template version");
   const body = sql.slice(sql.indexOf("support_notice_state_class(p_state text)"), sql.indexOf("$fn$;", sql.indexOf("support_notice_state_class(p_state text)")));
   const map = new Map([...body.matchAll(/WHEN '(\w+)' THEN '(\w+)'/g)].map(match => [match[1]!, match[2]!] as const));
   assert.deepEqual([...map.keys()].sort(), [...STATES].sort(), "the class map is total over the ten case states");
@@ -421,7 +421,7 @@ test("0005 notifications: journal, empty tables, privileges and the case-event n
         assert.equal((await admin.query("SELECT vynvori_support.support_notice_state_class($1) AS c", [state])).rows[0].c, expected, state);
       }
       assert.equal((await admin.query("SELECT vynvori_support.support_notice_state_class('nonsense') AS c")).rows[0].c, null);
-      assert.equal((await admin.query("SELECT vynvori_support.support_notice_template_version() AS v")).rows[0].v, SUPPORT_NOTICE_TEMPLATE_VERSION);
+      assert.equal((await admin.query("SELECT vynvori_support.support_notice_template_version() AS v")).rows[0].v, supportNoticeTemplateVersion());
       for (const key of KEYS) {
         const fitsSomeKind = (await admin.query("SELECT bool_or(vynvori_support.support_notice_template_fits_kind($1, k)) AS f FROM unnest(ARRAY['quality_issue','provider_unknown','persistence_failure','route_revoked','bundle_partial']) AS k", [key])).rows[0].f as boolean;
         assert.equal(fitsSomeKind, !(CASELESS_TEMPLATE_KEYS as readonly string[]).includes(key), "a case-less template fits no case kind: " + key);

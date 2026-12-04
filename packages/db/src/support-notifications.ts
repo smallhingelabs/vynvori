@@ -6,7 +6,7 @@ import {
   type NotificationTransportPort,
 } from "@vynvori/contracts/support-internal";
 import {
-  EXPLICIT_TEMPLATE_KEYS, NoticeRenderError, SUPPORT_NOTICE_TEMPLATE_VERSION, renderNotice,
+  EXPLICIT_TEMPLATE_KEYS, NoticeRenderError, renderNotice,
   type NoticeAmounts, type NoticeBrand, type RenderedNotice,
 } from "./support-templates";
 
@@ -297,4 +297,4 @@ export async function findStaleNotices(db: Pool, input: z.input<typeof StaleSche
   } catch (error) { return { ok: false, code: isMalformed(error) ? "INVALID_REQUEST" : "UNAVAILABLE" }; }
 }
 
-export { SUPPORT_NOTICE_TEMPLATE_VERSION };
+export { supportNoticeTemplateVersion } from "./support-templates";

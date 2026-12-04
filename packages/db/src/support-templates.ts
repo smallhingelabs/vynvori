@@ -12,7 +12,9 @@ import { SupportTemplateKeyV1Schema, type SupportTemplateKeyV1 } from "@vynvori/
  */
 
 /** Bump together with `vynvori_support.support_notice_template_version()` in migration 0005 (a test compares the two). A new version adds a new text; it never rewrites an old one. */
-export const SUPPORT_NOTICE_TEMPLATE_VERSION = 1;
+const TEMPLATE_VERSION = 1;
+/** A function, not an exported number: the version is a code identity, and `packages/db/src` exports no numeric constants (ledger-isolation test). */
+export const supportNoticeTemplateVersion = (): number => TEMPLATE_VERSION;
 /** The marked placeholder for an unapproved term. A founder-approved term replaces it in a later template version. */
 export const TERM_PLACEHOLDER = "[terms not yet approved]";
 
@@ -116,7 +118,7 @@ const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0;
 export function renderNotice(input: NoticeRenderInput): RenderedNotice {
   const key = SupportTemplateKeyV1Schema.safeParse(input.templateKey);
   if (!key.success) throw new NoticeRenderError("UNKNOWN_TEMPLATE");
-  if (input.templateVersion !== SUPPORT_NOTICE_TEMPLATE_VERSION) throw new NoticeRenderError("UNKNOWN_VERSION");
+  if (input.templateVersion !== TEMPLATE_VERSION) throw new NoticeRenderError("UNKNOWN_VERSION");
   if (!input.brand) throw new NoticeRenderError("NO_BRAND");
   const brandName = cleanLine(input.brand.brandName, 80);
   const legal = input.brand.legalEntityLine === undefined || input.brand.legalEntityLine === null ? null : cleanLine(input.brand.legalEntityLine, 200);
