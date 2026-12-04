@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createElement, Fragment, isValidElement, type ReactNode } from "react";
-import { publicConfig } from "@vynvori/shared/public";
+import { featureDefaults } from "@vynvori/shared/public";
 import { BRANDS } from "../src/brands";
 import { STUDIO_MOCK_FRAME } from "../src/lib/spec-copy";
 import { SimulationFrame } from "../src/studio/frame";
@@ -65,8 +65,8 @@ test("closure switch: an unreadable environment or brand closes instead of throw
 
 test("closure switch: the result is frozen, and the switch is not a VYNVORI_ flag", () => {
   assert.ok(Object.isFrozen(studioMockSettings({}, brand)) && Object.isFrozen(studioMockSettings(OPEN_ENV, brand)));
-  assert.equal(Object.keys(publicConfig.features).some(key => /studio_mock|m6a/i.test(key)), false, "no feature flag was added for the mock");
-  for (const [feature, value] of Object.entries(publicConfig.features)) assert.equal(value, false, `${feature} stays false`);
+  assert.equal(Object.keys(featureDefaults).some(key => /studio_mock|m6a/i.test(key)), false, "no feature flag was added for the mock");
+  for (const [feature, value] of Object.entries(featureDefaults)) assert.equal(value, false, `${feature} stays false`);
   // A VYNVORI_* spelling of the switch is not honoured.
   assert.equal(studioMockSettings({ VYNVORI_STUDIO_MOCK: "true", VYNVORI_M6A_STUDIO_MOCK: "true" }, brand).open, false);
 });

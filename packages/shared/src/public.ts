@@ -7,5 +7,7 @@ export const featureDefaults = Object.freeze(
 );
 
 export type Feature = keyof typeof featureDefaults;
-export type FeatureFlags = Readonly<Omit<Record<Feature, false>, "identity.central_sso"> & { "identity.central_sso": boolean }>;
-export const publicConfig = Object.freeze({ release: "M0 preview", features: featureDefaults });
+/** Effective flag state for one request. Built by the server-side evaluator only; never sent to the browser as a whole. */
+export type FeatureFlags = Readonly<Record<Feature, boolean>>;
+/** Carries no flag state. Pages receive derived booleans as props (ADR-0028 D3). */
+export const publicConfig = Object.freeze({ release: "M0 preview" });

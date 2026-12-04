@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseServerConfig } from "../src/server";
-import { publicConfig } from "../src/public";
+import { featureDefaults, publicConfig } from "../src/public";
 
 test("local and production defaults disable every operational feature", () => {
   for (const env of [{}, { NODE_ENV: "production" }, { NODE_ENV: "test" }]) {
@@ -16,13 +16,13 @@ test("identity enrollment is limited to a pinned isolated staging preview", () =
   const config = parseServerConfig(staging);
   assert.equal(config.features["identity.central_sso"], true);
   assert.ok(Object.entries(config.features).every(([key, value]) => key === "identity.central_sso" || value === false));
-  assert.equal(publicConfig.features["identity.central_sso"], false);
+  assert.equal(featureDefaults["identity.central_sso"], false);
   assert.ok(!JSON.stringify(config).includes("prj_synthetic_private"));
   for (const patch of [{ VERCEL_ENV: "production" }, { VERCEL_ENV: "development" }, { VERCEL_PROJECT_ID: "prj_public_other" }, { M1B_APP_ORIGIN: "https://www.vynvori.com" }, { M1B_DEPLOYMENT: "production" }, { M1B_ISOLATED_STAGING_PROJECT_ID: "" }]) assert.throws(() => parseServerConfig({ ...staging, ...patch }), /activation is unavailable/);
   assert.throws(() => parseServerConfig({ ...staging, VYNVORI_PAYMENTS_LIVE: "true" }), /activation is unavailable/);
 });
 test("every activation attempt and malformed boolean fails closed", () => {
-  for (const feature of Object.keys(publicConfig.features)) {
+  for (const feature of Object.keys(featureDefaults)) {
     const key = `VYNVORI_${feature.replaceAll(".", "_").toUpperCase()}`;
     assert.doesNotThrow(() => parseServerConfig({ [key]: "false" }));
     for (const value of ["true", "1", "FALSE", "", "yes"]) {
@@ -46,7 +46,7 @@ test("public projection and validation errors cannot leak unrelated server value
   const secret = "synthetic-sensitive-value";
   const config = parseServerConfig({ PRIVATE_TEST_SECRET: secret });
   assert(!JSON.stringify(config).includes(secret));
-  assert.deepEqual(Object.keys(publicConfig).sort(), ["features", "release"]);
+  assert.deepEqual(Object.keys(publicConfig).sort(), ["release"]);
   assert.throws(() => parseServerConfig({ VYNVORI_PAYMENTS_LIVE: secret }), error =>
     error instanceof Error && !error.message.includes(secret));
 });

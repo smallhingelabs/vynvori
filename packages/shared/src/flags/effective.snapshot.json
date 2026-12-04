@@ -1,0 +1,130 @@
+{
+  "schema": 1,
+  "assumes": "no configuration keys are present and no FLAGS_KILL is set",
+  "brands": {
+    "vynvori": {
+      "local": {
+        "identity.central_sso": "out_of_scope",
+        "commerce.checkout_live": "out_of_scope",
+        "payments.live": "out_of_scope",
+        "studio.ai_generation_paid": "out_of_scope",
+        "studio.premium_final": "out_of_scope",
+        "studio.advanced_model_selector": "out_of_scope",
+        "studio.free_promo": "out_of_scope",
+        "credits.purchasing": "out_of_scope",
+        "exports.paid": "out_of_scope",
+        "production.print_release": "out_of_scope",
+        "gallery.publication": "out_of_scope",
+        "assets.production_uploads": "out_of_scope",
+        "shipping.australia_batch": "out_of_scope"
+      },
+      "ci": {
+        "identity.central_sso": "out_of_scope",
+        "commerce.checkout_live": "out_of_scope",
+        "payments.live": "out_of_scope",
+        "studio.ai_generation_paid": "out_of_scope",
+        "studio.premium_final": "out_of_scope",
+        "studio.advanced_model_selector": "out_of_scope",
+        "studio.free_promo": "out_of_scope",
+        "credits.purchasing": "out_of_scope",
+        "exports.paid": "out_of_scope",
+        "production.print_release": "out_of_scope",
+        "gallery.publication": "out_of_scope",
+        "assets.production_uploads": "out_of_scope",
+        "shipping.australia_batch": "out_of_scope"
+      },
+      "preview": {
+        "identity.central_sso": "not_activated",
+        "commerce.checkout_live": "out_of_scope",
+        "payments.live": "out_of_scope",
+        "studio.ai_generation_paid": "out_of_scope",
+        "studio.premium_final": "out_of_scope",
+        "studio.advanced_model_selector": "out_of_scope",
+        "studio.free_promo": "out_of_scope",
+        "credits.purchasing": "out_of_scope",
+        "exports.paid": "out_of_scope",
+        "production.print_release": "out_of_scope",
+        "gallery.publication": "out_of_scope",
+        "assets.production_uploads": "out_of_scope",
+        "shipping.australia_batch": "out_of_scope"
+      },
+      "production": {
+        "identity.central_sso": "out_of_scope",
+        "commerce.checkout_live": "out_of_scope",
+        "payments.live": "out_of_scope",
+        "studio.ai_generation_paid": "out_of_scope",
+        "studio.premium_final": "out_of_scope",
+        "studio.advanced_model_selector": "out_of_scope",
+        "studio.free_promo": "out_of_scope",
+        "credits.purchasing": "out_of_scope",
+        "exports.paid": "out_of_scope",
+        "production.print_release": "out_of_scope",
+        "gallery.publication": "out_of_scope",
+        "assets.production_uploads": "out_of_scope",
+        "shipping.australia_batch": "out_of_scope"
+      }
+    },
+    "memeskins": {
+      "local": {
+        "identity.central_sso": "out_of_scope",
+        "commerce.checkout_live": "out_of_scope",
+        "payments.live": "out_of_scope",
+        "studio.ai_generation_paid": "out_of_scope",
+        "studio.premium_final": "out_of_scope",
+        "studio.advanced_model_selector": "out_of_scope",
+        "studio.free_promo": "out_of_scope",
+        "credits.purchasing": "out_of_scope",
+        "exports.paid": "out_of_scope",
+        "production.print_release": "out_of_scope",
+        "gallery.publication": "out_of_scope",
+        "assets.production_uploads": "out_of_scope",
+        "shipping.australia_batch": "out_of_scope"
+      },
+      "ci": {
+        "identity.central_sso": "out_of_scope",
+        "commerce.checkout_live": "out_of_scope",
+        "payments.live": "out_of_scope",
+        "studio.ai_generation_paid": "out_of_scope",
+        "studio.premium_final": "out_of_scope",
+        "studio.advanced_model_selector": "out_of_scope",
+        "studio.free_promo": "out_of_scope",
+        "credits.purchasing": "out_of_scope",
+        "exports.paid": "out_of_scope",
+        "production.print_release": "out_of_scope",
+        "gallery.publication": "out_of_scope",
+        "assets.production_uploads": "out_of_scope",
+        "shipping.australia_batch": "out_of_scope"
+      },
+      "preview": {
+        "identity.central_sso": "out_of_scope",
+        "commerce.checkout_live": "out_of_scope",
+        "payments.live": "out_of_scope",
+        "studio.ai_generation_paid": "out_of_scope",
+        "studio.premium_final": "out_of_scope",
+        "studio.advanced_model_selector": "out_of_scope",
+        "studio.free_promo": "out_of_scope",
+        "credits.purchasing": "out_of_scope",
+        "exports.paid": "out_of_scope",
+        "production.print_release": "out_of_scope",
+        "gallery.publication": "out_of_scope",
+        "assets.production_uploads": "out_of_scope",
+        "shipping.australia_batch": "out_of_scope"
+      },
+      "production": {
+        "identity.central_sso": "out_of_scope",
+        "commerce.checkout_live": "out_of_scope",
+        "payments.live": "out_of_scope",
+        "studio.ai_generation_paid": "out_of_scope",
+        "studio.premium_final": "out_of_scope",
+        "studio.advanced_model_selector": "out_of_scope",
+        "studio.free_promo": "out_of_scope",
+        "credits.purchasing": "out_of_scope",
+        "exports.paid": "out_of_scope",
+        "production.print_release": "out_of_scope",
+        "gallery.publication": "out_of_scope",
+        "assets.production_uploads": "out_of_scope",
+        "shipping.australia_batch": "out_of_scope"
+      }
+    }
+  }
+}
