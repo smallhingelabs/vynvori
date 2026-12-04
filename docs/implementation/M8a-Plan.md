@@ -376,3 +376,8 @@ Founder questions for M8b: **Q14** what "extended customer support" means beyond
 **Revision 2 (2026-12-03).** Applied the M8a row of section 6 of Plans-Reconciliation-2026-12.md and recorded the founder's gate decision (see the record at the top). Docs only; the SA1 and SA2 text was left untouched on purpose. No review was run.
 
 _Founder review outcome: pending._
+
+
+## Note from ADR-0028 (2026-12-04, flags plan)
+
+D11's `/staff/**` pages become modules of the shared `/staff` console of ADR-0028 D7. Steps F6 to F8, blocked on staff sign-in, add the shell, a flags module and the kill action, and move the SA11 staff screens under the shared navigation (F8). SA11 itself is unchanged. The decisions above are unchanged until that step merges.

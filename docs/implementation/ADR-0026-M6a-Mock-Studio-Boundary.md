@@ -213,3 +213,8 @@ ADR-0026 (allocated in the registry for this step). No migration journal number,
 - **CF-13 and CF-20 (SM2a).** No same-slot retry command: a verified zero-charge failure follows the support-case path. A brief edit after purchase stays refused with `WRONG_STAGE`. Both are revisited at M6b with real provider evidence and a doc 22 decision.
 - **SM3a.** The visibility of the closed deploy's route paths is accepted as is. A small follow-up lands **before SM8**: a second explicit off-switch marker for hosts that are not Vercel (Root allocates the commented `.env.example` key name and grants the `settings.ts` edit), and a format bound on `advance.operationId` (a length limit and a character pattern in `studio/types.ts`; a format check on a mock id, not a business limit).
 - **SM3b.** `save_version` and `request_quoted_revision` get mock-only routes inside SM8, in the SM3b pattern (for example `versions/:version/save` and `versions/:version/revision`), with a grant on `studio-mock-runtime.ts`; they stay mock-only until M6b decides real endpoints. The operation read stays project-scoped (`projects/:id/operations/:opId`) in the mock and is aligned with doc 25 when the real adapter arrives.
+
+
+## Note from ADR-0028 (2026-12-04, flags plan)
+
+Step F4 of [Flags-Plan.md](Flags-Plan.md) folds the D0 closure switch into the typed flag registry as `studio.mock` (kind `dev`). `M6A_STUDIO_MOCK` stays its environment opener on non-hosted runs only, and `studioMockSettings` keeps its signature, reason codes and tests. The decisions above are unchanged until that step merges.
