@@ -40,7 +40,7 @@ CREATE TABLE vynvori_composition.asset_quarantine_decisions (
   case_ref uuid NOT NULL UNIQUE,
   staff_grant_ref uuid NOT NULL,
   staff_audit_ref uuid NOT NULL UNIQUE,
-  storefront_id text NOT NULL CHECK (storefront_id ~ '^[a-z][a-z0-9-]{1,30}$'),
+  decided_storefront text NOT NULL CHECK (decided_storefront ~ '^[a-z][a-z0-9-]{1,30}$'),
   reason_code text NOT NULL CHECK (reason_code ~ '^[a-z][a-z0-9_]{0,63}$'),
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   FOREIGN KEY (composition_id, asset_id) REFERENCES vynvori_composition.assets(composition_id, id) ON DELETE RESTRICT,
@@ -156,7 +156,7 @@ BEGIN
        OR NOT EXISTS (SELECT 1 FROM vynvori_composition.asset_quarantine_decisions d
                        WHERE d.asset_id = NEW.asset_id AND d.composition_id = NEW.composition_id AND d.quarantine_seq = previous_seq
                          AND d.outcome = 'released_for_rescan' AND NEW.evidence_ref = 'quarantine-decision:' || d.record_id::text) THEN
-      RAISE EXCEPTION 'asset_scan_events edge quarantined -> pending needs a recorded release decision' USING ERRCODE = 'check_violation';
+      RAISE EXCEPTION 'asset_scan_events edge quarantined -> pending is not allowed without a recorded release decision' USING ERRCODE = 'check_violation';
     END IF;
     RETURN NEW;
   END IF;
@@ -206,7 +206,7 @@ BEGIN
   SELECT * INTO v_prior FROM vynvori_composition.asset_quarantine_decisions d WHERE d.decision_ref = p_decision_ref;
   IF FOUND THEN
     IF v_prior.asset_id <> p_asset_id OR v_prior.case_ref <> p_case_ref OR v_prior.outcome <> p_outcome OR v_prior.staff_grant_ref <> p_staff_grant_ref
-       OR v_prior.storefront_id <> p_storefront OR v_prior.reason_code <> p_reason_code THEN
+       OR v_prior.decided_storefront <> p_storefront OR v_prior.reason_code <> p_reason_code THEN
       RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'IDEMPOTENCY_CONFLICT');
     END IF;
     RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'recordId', v_prior.record_id, 'outcome', v_prior.outcome, 'replayed', true);
@@ -234,7 +234,7 @@ BEGIN
   END IF;
 
   INSERT INTO vynvori_composition.asset_quarantine_decisions(record_id, asset_id, composition_id, asset_sha256, quarantine_seq, outcome, decision_ref, case_ref,
-                                                             staff_grant_ref, staff_audit_ref, storefront_id, reason_code)
+                                                             staff_grant_ref, staff_audit_ref, decided_storefront, reason_code)
     VALUES (v_record, p_asset_id, v_composition, v_sha, v_seq, p_outcome, p_decision_ref, p_case_ref, p_staff_grant_ref, p_staff_audit_ref, p_storefront, p_reason_code);
   IF p_outcome = 'released_for_rescan' THEN
     INSERT INTO vynvori_composition.asset_scan_events(asset_id, composition_id, seq, from_status, to_status, asset_sha256, evidence_ref, reason_code, recorded_at)
