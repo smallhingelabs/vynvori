@@ -7,8 +7,8 @@
 // simulation moves only on the explicit `advance` command.
 //
 // SM1 handles brief, Director, plan approval, the offer, the promo, the bundle quote and `advance` for the Director job and the promo. SM2a adds
-// authorize_bundle, select_version and `advance` for the three concept slots. The commands of SM2b answer a plain "not built yet" rejection
-// until that step replaces this dispatch entry by entry.
+// authorize_bundle, select_version and `advance` for the three concept slots. SM2b adds the two included refinements, the separately quoted final,
+// closure, Use, Save, the quoted revision, customer cases and `advance` for refinements and finals; with it every command of the schema is built.
 import type { QuoteViewV3 } from "@vynvori/contracts";
 import { studioScope, type StudioScope } from "../scope";
 import { createMemoryStudioStore } from "./memory-store";
@@ -19,7 +19,12 @@ import { advanceDirector, approvePlan, startDirector } from "./director";
 import { canonicalJson, deterministicId, replayDecision, requestHash } from "./idempotency";
 import { authorizePromo, quotePromo } from "./promo";
 import { authorizeBundle } from "./post/authorize";
+import { openCase } from "./post/cases";
+import { advanceFinal, authorizeFinal, quoteFinal, requestQuotedRevision } from "./post/final";
+import { saveVersion, useVersion } from "./post/history";
 import { advanceOperation } from "./post/outcomes";
+import { advanceRefinement, authorizeRefinement, restoreRefinement, skipRefinement } from "./post/refinements";
+import { applyRevocation } from "./post/revocation";
 import { selectVersion } from "./post/select";
 import { customerCodeFor, entryScreen, projectScreen } from "./projection";
 import { promoQuoteView, quoteBundle, scenarioById, LATE_REVOCATION_SCENARIOS, environmentFor } from "./quote";
@@ -61,9 +66,10 @@ export type StudioEngineOptions = Readonly<{ store?: StudioStorePort; clock?: Cl
 /** The clock used when a caller injects none: one fixed marker instant, so a replay is byte-identical. */
 export const FIXED_CLOCK: Clock = Object.freeze({ nowIso: () => "2000-01-01T00:00:00.000Z" });
 
-/** Commands SM1 and SM2a implement. The rest belong to SM2b. */
+/** Commands the engine implements. Every kind of the command schema is built; a kind outside this list is refused as not built. */
 const BUILT_KINDS: ReadonlySet<string> = new Set([
   "save_brief", "start_director", "approve_plan", "quote_promo", "authorize_promo", "quote_bundle", "advance", "authorize_bundle", "select_version",
+  "authorize_refinement", "skip_refinement", "restore_refinement", "quote_final", "authorize_final", "use_version", "save_version", "request_quoted_revision", "open_case",
 ]);
 const RETRIES = 4;
 
@@ -93,7 +99,22 @@ export function createStudioEngine(options: StudioEngineOptions = {}): StudioEng
       case "quote_bundle": return quoteBundle(ctx, record, { approvedPlanVersionId: command.approvedPlanVersionId, directionIds: command.directionIds });
       case "authorize_bundle": return authorizeBundle(ctx, record, { quoteId: command.quoteId });
       case "select_version": return selectVersion(ctx, record, { versionId: command.versionId });
-      case "advance": return record.director?.jobId === command.operationId ? advanceDirector(record) : advanceOperation(ctx, record, command.operationId);
+      case "authorize_refinement": return authorizeRefinement(ctx, record, { slot: command.slot, intent: command.intent, consentId: command.consentId });
+      case "skip_refinement": return skipRefinement(ctx, record, { slot: command.slot });
+      case "restore_refinement": return restoreRefinement(ctx, record, { slot: command.slot });
+      case "quote_final": return quoteFinal(ctx, record, { sourceVersionId: command.sourceVersionId, tier: command.tier });
+      case "authorize_final": return authorizeFinal(ctx, record, { quoteId: command.quoteId });
+      case "use_version": return useVersion(ctx, record, { versionId: command.versionId });
+      case "save_version": return saveVersion(ctx, record, { versionId: command.versionId });
+      case "request_quoted_revision": return requestQuotedRevision(ctx, record, { versionId: command.versionId });
+      case "open_case": return openCase(ctx, record, { caseKind: command.caseKind, versionId: command.versionId });
+      case "advance": {
+        if (record.director?.jobId === command.operationId) return advanceDirector(record);
+        const operation = record.operations[command.operationId];
+        if (operation?.kind === "refinement") return advanceRefinement(ctx, record, operation);
+        if (operation?.kind === "final") return advanceFinal(ctx, record, operation);
+        return advanceOperation(ctx, record, command.operationId);
+      }
       default: return reject("WRONG_STAGE", "This action is not built yet in this simulation.");
     }
   }
@@ -178,7 +199,9 @@ export function createStudioEngine(options: StudioEngineOptions = {}): StudioEng
         capability: { ...previous.capability, ...revoked, ...(change.capability ?? {}) }, rightsEligible: change.rightsEligible ?? previous.rightsEligible,
         pricePolicyVersion: change.pricePolicyVersion ?? previous.pricePolicyVersion, wallet: change.wallet ?? previous.wallet,
       };
-      const next: ProjectRecord = { ...record, simulation, revision: record.revision + 1 };
+      // A route lost after purchase opens one case and nothing else: work, entitlements and holds stay, and nothing expires or is forfeited.
+      const changed: ProjectRecord = { ...record, simulation };
+      const next: ProjectRecord = { ...applyRevocation(changed, environmentFor(record, scenario), environmentFor(changed, scenario)), revision: record.revision + 1 };
       const screen = projectScreen(ctx, next);
       const entry = { requestHash: "simulation", result: { ok: true as const, replayed: false, projectId, revision: next.revision, screen } };
       const key = deterministicId("sim", projectId, String(record.revision), canonicalJson(change));
