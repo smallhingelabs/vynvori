@@ -13,7 +13,7 @@ import { holdReservation, settleReservation } from "../src/ledger-settlement";
 import { recordVendorCostEvidence } from "../src/ledger-evidence";
 import {
   beginBundleClosure, closeBundleWithForfeiture, consumeRefinementSlot, getBundleState, markRefinementPending, markRefinementUnknown, openRefinements,
-  recordBundleDelivery, reopenBundleAfterUnchargedFinal, restoreRefinementSlot, skipRefinementSlot,
+  recordBundleDelivery, recordCloseRequest, recordDeliveryEvent, reopenBundleAfterUnchargedFinal, restoreRefinementSlot, skipRefinementSlot,
 } from "../src/ledger-entitlements";
 import { checkWalletInvariants, findOrphanedReservations } from "../src/ledger-invariants";
 import { assertDisposableTarget, databaseFor, dropLedger, freshEmptyDatabase, grantSyntheticCredits, ledgerPoolAs, ledgerTarget, registerSyntheticGrantSource } from "./ledger-fixture";
@@ -46,7 +46,7 @@ const PROPOSAL_URL = new URL("../../../docs/implementation/M7-Runtime-Grants-Pro
 const EVIDENCE_URL = new URL("../../../docs/implementation/M7-Evidence.md", import.meta.url);
 const BLOCK_NAMES = ["preconditions", "roles", "runtime", "privileges", "reown", "end_state", "attach_logins", "reown_back", "drop_roles"] as const;
 type BlockName = (typeof BLOCK_NAMES)[number];
-const ROLE_VARIABLES = ["ledger_runtime", "ledger_system", "ledger_wallet_definer", "ledger_reservation_definer", "ledger_package_definer", "ledger_slot_definer", "ledger_command_definer", "ledger_checker", "ledger_reconciliation"] as const;
+const ROLE_VARIABLES = ["ledger_runtime", "ledger_system", "ledger_wallet_definer", "ledger_reservation_definer", "ledger_package_definer", "ledger_slot_definer", "ledger_customer_definer", "ledger_system_definer", "ledger_checker", "ledger_reconciliation"] as const;
 const LOGIN_VARIABLES = ["ledger_runtime_login", "ledger_system_login", "ledger_checker_login", "ledger_reconciliation_login"] as const;
 type Vars = Record<(typeof ROLE_VARIABLES)[number] | (typeof LOGIN_VARIABLES)[number] | "ledger_database", string>;
 
@@ -121,9 +121,10 @@ test("S9-DOC: the grants proposal is complete, parses, renders like psql, and na
   assert.throws(() => renderBlock("SELECT $$x$$", vars), /dollar quoting/);
   const grants = [blocks.get("runtime")!, blocks.get("privileges")!, blocks.get("attach_logins")!].join("\n");
   const executeGrants = grants.split("\n").filter(line => /\bEXECUTE\b/.test(line));
-  assert.deepEqual(executeGrants.map(line => /^GRANT EXECUTE ON FUNCTION vynvori_ledger\.(ledger_command_(?:authorize|dispatch|release|settle|hold))\([a-z, ]+\) TO :"(ledger_runtime|ledger_system)";$/.exec(line)?.slice(1).join(">")),
-    ["ledger_command_authorize>ledger_runtime", "ledger_command_dispatch>ledger_system", "ledger_command_release>ledger_system", "ledger_command_settle>ledger_system", "ledger_command_hold>ledger_system"], "EXECUTE is granted on exactly the five command functions: authorize to the runtime role, the other four to the system role");
-  assert.doesNotMatch(grants.split("\n").filter(line => !/\bEXECUTE\b/.test(line)).join("\n"), /\b(DELETE|TRUNCATE|REFERENCES|TRIGGER|EXECUTE|ALL|MAINTAIN|TEMPORARY|TEMP|CREATE)\b/i, "no DELETE, TRUNCATE, REFERENCES, TRIGGER, ALL, TEMP or CREATE is granted, and no EXECUTE beyond the five command grants");
+  assert.deepEqual(executeGrants.map(line => /^GRANT EXECUTE ON FUNCTION vynvori_ledger\.(ledger_command_(?:authorize|dispatch|release|settle|hold|record_close_request|record_delivery|begin|record))\([a-z, ]+\) TO :"(ledger_runtime|ledger_system|ledger_customer_definer)";$/.exec(line)?.slice(1).join(">")),
+    ["ledger_command_authorize>ledger_runtime", "ledger_command_record_close_request>ledger_runtime", "ledger_command_begin>ledger_customer_definer", "ledger_command_record>ledger_customer_definer", "ledger_command_dispatch>ledger_system", "ledger_command_release>ledger_system", "ledger_command_settle>ledger_system", "ledger_command_hold>ledger_system", "ledger_command_record_delivery>ledger_system"],
+    "EXECUTE is granted on exactly the command functions: authorize and the close request to the runtime role, dispatch, release, settle, hold and the delivery event to the system role, and the two helpers to the customer definer (which does not own them)");
+  assert.doesNotMatch(grants.split("\n").filter(line => !/\bEXECUTE\b/.test(line)).join("\n"), /\b(DELETE|TRUNCATE|REFERENCES|TRIGGER|EXECUTE|ALL|MAINTAIN|TEMPORARY|TEMP|CREATE)\b/i, "no DELETE, TRUNCATE, REFERENCES, TRIGGER, ALL, TEMP or CREATE is granted, and no EXECUTE beyond the reviewed command grants");
   assert.doesNotMatch(grants, /WITH (GRANT|ADMIN) OPTION|ON ALL (TABLES|FUNCTIONS|SEQUENCES)|DEFAULT PRIVILEGES/i);
   assert.doesNotMatch(blocks.get("runtime")!, /ledger_grant_sources|vendor_cost_evidence/, "the runtime role gets nothing on grant sources or vendor cost");
   const checkerLines = blocks.get("privileges")!.split("\n").filter(line => /TO :"ledger_checker";$/.test(line));
@@ -140,9 +141,10 @@ test("S9-DOC: the grants proposal is complete, parses, renders like psql, and na
   const definers = [...new Set(migrations.flatMap(m => [...m.sql.matchAll(/CREATE (?:OR REPLACE )?FUNCTION vynvori_ledger\.([a-z_]+)\(\)[^;]*?SECURITY DEFINER/g)].map(x => x[1]!)))].sort();
   assert.deepEqual(definers, ["ledger_entries_apply_to_reservation", "ledger_entries_apply_to_wallet", "ledger_package_events_apply", "refinement_slot_events_apply"]);
   const commandFns = [...new Set(migrations.flatMap(m => [...m.sql.matchAll(/CREATE FUNCTION vynvori_ledger\.(ledger_command_[a-z_]+)\(/g)].map(x => x[1]!)))].sort();
-  assert.deepEqual(commandFns, ["ledger_command_authorize", "ledger_command_begin", "ledger_command_dispatch", "ledger_command_hold", "ledger_command_record", "ledger_command_release", "ledger_command_settle"], "0008's seven command and helper functions");
+  assert.deepEqual(commandFns, ["ledger_command_authorize", "ledger_command_begin", "ledger_command_dispatch", "ledger_command_hold", "ledger_command_record", "ledger_command_record_close_request", "ledger_command_record_delivery", "ledger_command_release", "ledger_command_settle"], "0008's seven and 0009's two command and helper functions");
+  const COMMAND_OWNER: Record<string, string> = { ledger_command_authorize: "customer", ledger_command_record_close_request: "customer" }; // every other command function and both helpers belong to the system definer
   for (const fn of commandFns) {
-    assert.match(blocks.get("reown")!, new RegExp(`ALTER FUNCTION vynvori_ledger\\.${fn}\\([a-z, ]+\\) OWNER TO :"ledger_command_definer";`), `${fn} is re-owned to the command definer`);
+    assert.match(blocks.get("reown")!, new RegExp(`ALTER FUNCTION vynvori_ledger\\.${fn}\\([a-z, ]+\\) OWNER TO :"ledger_${COMMAND_OWNER[fn] ?? "system"}_definer";`), `${fn} is re-owned to the ${COMMAND_OWNER[fn] ?? "system"} definer`);
     assert.match(blocks.get("reown_back")!, new RegExp(`ALTER FUNCTION vynvori_ledger\\.${fn}\\([a-z, ]+\\) OWNER TO CURRENT_USER;`), `${fn} is re-owned back`);
   }
   for (const fn of definers) {
@@ -150,7 +152,7 @@ test("S9-DOC: the grants proposal is complete, parses, renders like psql, and na
     assert.match(blocks.get("reown_back")!, new RegExp(`ALTER FUNCTION vynvori_ledger\\.${fn}\\(\\) OWNER TO CURRENT_USER;`), `${fn} is re-owned back`);
   }
   const tables = new Set(migrations.flatMap(m => [...m.sql.matchAll(/CREATE TABLE vynvori_ledger\.([a-z_]+)\(/g)].map(x => x[1]!)));
-  assert.equal(tables.size, 16);
+  assert.equal(tables.size, 17);
   const sql = [...blocks.values()].join("\n");
   const named = new Set([...sql.matchAll(/vynvori_ledger\.([a-z_]+)\b(?!\()/g)].map(x => x[1]!));
   const functions = new Set(migrations.flatMap(m => [...m.sql.matchAll(/CREATE (?:OR REPLACE )?FUNCTION vynvori_ledger\.([a-z_]+)\(/g)].map(x => x[1]!)));
@@ -212,7 +214,7 @@ async function setup(): Promise<Env> {
   const vars = {
     ledger_database: database,
     ledger_runtime: "m7s9_runtime_" + suffix, ledger_system: "m7s9_system_" + suffix, ledger_wallet_definer: "m7s9_wallet_def_" + suffix, ledger_reservation_definer: "m7s9_reservation_def_" + suffix,
-    ledger_package_definer: "m7s9_package_def_" + suffix, ledger_slot_definer: "m7s9_slot_def_" + suffix, ledger_command_definer: "m7s9_command_def_" + suffix, ledger_checker: "m7s9_checker_" + suffix,
+    ledger_package_definer: "m7s9_package_def_" + suffix, ledger_slot_definer: "m7s9_slot_def_" + suffix, ledger_customer_definer: "m7s9_customer_def_" + suffix, ledger_system_definer: "m7s9_system_def_" + suffix, ledger_checker: "m7s9_checker_" + suffix,
     ledger_reconciliation: "m7s9_reconciliation_" + suffix,
     ledger_runtime_login: "m7s9_rt_login_" + suffix, ledger_system_login: "m7s9_sys_login_" + suffix, ledger_checker_login: "m7s9_ck_login_" + suffix, ledger_reconciliation_login: "m7s9_rc_login_" + suffix,
   } satisfies Vars;
@@ -300,16 +302,16 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       for (const name of ["roles", "runtime", "privileges", "reown"] as const) await env!.block(name);
       const definerFns = (await admin.query("SELECT p.proname, pg_get_userbyid(p.proowner)::text AS o FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace AND p.prosecdef ORDER BY 1")).rows;
       assert.deepEqual(definerFns, [
-        ...["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_hold", "ledger_command_release", "ledger_command_settle"].map(proname => ({ proname, o: vars.ledger_command_definer })),
+        ...["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_hold", "ledger_command_record_close_request", "ledger_command_record_delivery", "ledger_command_release", "ledger_command_settle"].map(proname => ({ proname, o: ["ledger_command_authorize", "ledger_command_record_close_request"].includes(proname) ? vars.ledger_customer_definer : vars.ledger_system_definer })),
         { proname: "ledger_entries_apply_to_reservation", o: vars.ledger_reservation_definer }, { proname: "ledger_entries_apply_to_wallet", o: vars.ledger_wallet_definer },
         { proname: "ledger_package_events_apply", o: vars.ledger_package_definer }, { proname: "refinement_slot_events_apply", o: vars.ledger_slot_definer },
-      ], "nine definers: four trigger-side writers in four separate roles (founder decision: separate definer roles for S5 and S7) and the five S10 command functions in one command definer role");
+      ], "eleven definers: four trigger-side writers in four separate roles (founder decision: separate definer roles for S5 and S7), the two customer-path command functions (authorize, close request) in the customer definer and the five system-path command functions in the system definer (S11 split)");
       const helperOwners = (await admin.query("SELECT p.proname::text AS proname, pg_get_userbyid(p.proowner)::text AS o, p.prosecdef FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace AND p.proname IN ('ledger_command_begin', 'ledger_command_record') ORDER BY 1")).rows;
-      assert.deepEqual(helperOwners, [{ proname: "ledger_command_begin", o: vars.ledger_command_definer, prosecdef: false }, { proname: "ledger_command_record", o: vars.ledger_command_definer, prosecdef: false }], "the two invoker helpers are owned by the command definer and are not SECURITY DEFINER");
+      assert.deepEqual(helperOwners, [{ proname: "ledger_command_begin", o: vars.ledger_system_definer, prosecdef: false }, { proname: "ledger_command_record", o: vars.ledger_system_definer, prosecdef: false }], "the two invoker helpers are owned by the system definer and are not SECURITY DEFINER");
       const members = (await admin.query(`SELECT g.rolname::text AS role, m.rolname::text AS member, a.admin_option AS adm, a.inherit_option AS inh, a.set_option AS st FROM pg_auth_members a
         JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member WHERE g.rolname = ANY($1) ORDER BY 1, 2`, [ROLE_VARIABLES.map(v => vars[v])])).rows;
       assert.deepEqual(members, ROLE_VARIABLES.map(v => vars[v]).sort().map(role => ({ role, member: exec, adm: true, inh: false, st: false })), "only the creator's ADMIN-only row remains: the transient SET grant was revoked in the same transaction");
-      for (const v of ["ledger_wallet_definer", "ledger_reservation_definer", "ledger_package_definer", "ledger_slot_definer", "ledger_command_definer"] as const)
+      for (const v of ["ledger_wallet_definer", "ledger_reservation_definer", "ledger_package_definer", "ledger_slot_definer", "ledger_customer_definer", "ledger_system_definer"] as const)
         assert.equal((await admin.query("SELECT has_schema_privilege($1, 'vynvori_ledger', 'CREATE') AS c", [vars[v]])).rows[0].c, false, `${v} holds no CREATE`);
       assert.deepEqual(await endState(), [], "step 6 returns zero rows");
     });
@@ -325,7 +327,7 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       assert.deepEqual(await endState(), []);
     });
 
-    const DEFINERS = ["ledger_wallet_definer", "ledger_reservation_definer", "ledger_package_definer", "ledger_slot_definer", "ledger_command_definer"] as const;
+    const DEFINERS = ["ledger_wallet_definer", "ledger_reservation_definer", "ledger_package_definer", "ledger_slot_definer", "ledger_customer_definer", "ledger_system_definer"] as const;
     await t.test("S9-B1: no role can act as a definer: catalog (MEMBER, USAGE, SET) for every non-superuser role, and a real LOGIN cannot SET ROLE to one, also while it holds pg_write_all_data", async () => {
       for (const d of DEFINERS) {
         const can = (await admin.query("SELECT r.rolname FROM pg_roles r WHERE NOT r.rolsuper AND r.rolname <> $1 AND (pg_has_role(r.oid, $1, 'USAGE') OR pg_has_role(r.oid, $1, 'SET'))", [vars[d]])).rows;
@@ -405,7 +407,8 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       await getReservation(db, user, r0.reservationId);
       const b = await authorizeQuote(db, { userId: user, quoteVersionId: await issueTestQuote(db, user, "bundle", `s9-b-${tag}`, { paidTerms: terms(NOTICE) }), idempotencyKey: key("auth"), consent: consent(), now: new Date(), pricePolicy: currentPricePolicy, eligibility: eligibilityPort() });
       const base = { userId: user, component: "s9", packageId: b.packageId! };
-      await recordBundleDelivery(db, { ...base, artifactCount: 3, evidenceRef: "s9/delivery", idempotencyKey: key("delivery") });
+      for (const i of [1, 2, 3]) await recordDeliveryEvent(sdb, { userId: user, component: "s9", packageId: base.packageId, sourceEventId: `s9-del-${tag}-${i}`, artifactRef: `s9-art-${tag}-${i}`, idempotencyKey: key("devent") });
+      await recordBundleDelivery(db, { ...base, idempotencyKey: key("delivery") });
       await openRefinements(db, { ...base, idempotencyKey: key("open") });
       await skipRefinementSlot(db, { userId: user, packageId: base.packageId, ordinal: 1, idempotencyKey: key("skip") });
       await restoreRefinementSlot(db, { userId: user, packageId: base.packageId, ordinal: 1, idempotencyKey: key("restore") });
@@ -421,7 +424,8 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       await recordWorkflowRef(sdb, { userId: user, component: "s9", reservationId: fr.reservationId, workflowRef: "wf/" + randomUUID(), idempotencyKey: key("wf") });
       await releaseReservation(sdb, { userId: user, component: "s9", reservationId: fr.reservationId, evidence: releaseEvidence(fr.operationId), idempotencyKey: key("release") });
       await reopenBundleAfterUnchargedFinal(db, { ...base, finalReservationId: fr.reservationId, idempotencyKey: key("reopen") });
-      await beginBundleClosure(db, { ...base, trigger: { kind: "explicit_close_request" }, idempotencyKey: key("begin") });
+      const closeRequest = await recordCloseRequest(db, { userId: user, packageId: base.packageId, actor: { issuer: "https://synthetic.invalid", subject: "s9-" + user }, sourceEventId: `s9-close-${tag}`, idempotencyKey: key("closereq") });
+      await beginBundleClosure(db, { ...base, trigger: { kind: "explicit_close_request", closeRequestEvidenceId: closeRequest.evidenceId }, idempotencyKey: key("begin") });
       await closeBundleWithForfeiture(db, { ...base, cause: { kind: "explicit_close" }, refinementClosureNoticeVersion: NOTICE, idempotencyKey: key("close") });
       return (await getBundleState(db, user, base.packageId)).state;
     };
@@ -611,7 +615,9 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
         ["settle", () => settleReservation(sys.db, { userId: other, component: "s9", reservationId: r0.reservationId, evidence: settleEv(r0.operationId), idempotencyKey: key("x") })],
         ["release", () => releaseReservation(sys.db, { userId: other, component: "s9", reservationId: r0.reservationId, evidence: releaseEvidence(r0.operationId), idempotencyKey: key("x") })],
         ["authorize", () => authorizeFor(other, quoteVersionId)],
-        ["delivery", () => recordBundleDelivery(rt.db, { userId: other, component: "s9", packageId: pkg, artifactCount: 3, evidenceRef: "s9/x", idempotencyKey: key("x") })],
+        ["delivery", () => recordBundleDelivery(rt.db, { userId: other, component: "s9", packageId: pkg, idempotencyKey: key("x") })],
+        ["deliveryEvent", () => recordDeliveryEvent(sys.db, { userId: other, component: "s9", packageId: pkg, sourceEventId: "s9-x-" + randomUUID(), artifactRef: "s9-x", idempotencyKey: key("x") })],
+        ["closeRequest", () => recordCloseRequest(rt.db, { userId: other, packageId: pkg, actor: { issuer: "https://synthetic.invalid", subject: "s9-" + other }, sourceEventId: "s9-x-" + randomUUID(), idempotencyKey: key("x") })],
       ];
       for (const [name, attempt] of attempts) await assert.rejects(attempt(), ledgerCode("NOT_FOUND"), name);
       assert.deepEqual(await buckets(other), { a: String(SYNTHETIC_BUNDLE_HOLD), r: "0", h: "0", c: "0" });
@@ -778,6 +784,16 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
       await admin.query(`REVOKE EXECUTE ON FUNCTION ${AUTHORIZE_FN} FROM ${q(vars.ledger_runtime)}`);
       try { assert.ok((await endState()).some(x => x.startsWith("missing privilege") && /ledger_command_authorize/.test(x)), "a missing EXECUTE on a command is reported"); }
       finally { await admin.query(`GRANT EXECUTE ON FUNCTION ${AUTHORIZE_FN} TO ${q(vars.ledger_runtime)}`); }
+      // S11: the evidence commands are split by path as well: the runtime role holding EXECUTE on the delivery event, the system role on the close request, or either holding INSERT on the evidence table is reported
+      const DELIVERY_FN = "vynvori_ledger.ledger_command_record_delivery(uuid, text, uuid, text, text, text)", CLOSE_FN = "vynvori_ledger.ledger_command_record_close_request(uuid, text, uuid, text, text, text)";
+      for (const [fn, grantee, what] of [[DELIVERY_FN, vars.ledger_runtime, "record_delivery"], [CLOSE_FN, vars.ledger_system, "record_close_request"]] as const) {
+        await admin.query(`GRANT EXECUTE ON FUNCTION ${fn} TO ${q(grantee)}`);
+        try { assert.ok((await endState()).some(x => x.includes(`EXECUTE on function vynvori_ledger.ledger_command_${what}`) && x.includes(grantee)), `${grantee} holding EXECUTE on ${what} is reported`); }
+        finally { await admin.query(`REVOKE EXECUTE ON FUNCTION ${fn} FROM ${q(grantee)}`); }
+      }
+      await env!.asExec(`GRANT INSERT ON vynvori_ledger.ledger_evidence_records TO ${q(vars.ledger_runtime)}`);
+      try { assert.ok((await endState()).some(x => /INSERT on table vynvori_ledger\.ledger_evidence_records/.test(x) && x.includes(vars.ledger_runtime)), "INSERT on the evidence table for the runtime role is reported"); }
+      finally { await env!.asExec(`REVOKE INSERT ON vynvori_ledger.ledger_evidence_records FROM ${q(vars.ledger_runtime)}`); }
       await admin.query(`GRANT SELECT (created_at) ON vynvori_identity.profiles TO ${q(vars.ledger_runtime)}`);
       try { assert.ok((await endState()).some(x => x.includes("created_at")), "an identity column beyond id, issuer, subject is reported"); }
       finally { await admin.query(`REVOKE SELECT (created_at) ON vynvori_identity.profiles FROM ${q(vars.ledger_runtime)}`); }
@@ -842,9 +858,11 @@ test("S9-B3: migration rollback after the re-own: up -> re-own -> down (DROP wor
     for (const name of ["roles", "runtime", "privileges", "reown"] as const) await env.block(name);
     assert.deepEqual(await endRows(), []);
 
-    await t.test("S9-B3 (down while re-owned): 0008.down and 0007.down succeed because the executor owns the schema (DROP FUNCTION needs schema or function ownership); 0006.down, which REPLACES a re-owned definer, fails with 'must be owner of function' and changes nothing", async () => {
+    await t.test("S9-B3 (down while re-owned): 0009.down, 0008.down and 0007.down succeed because the executor owns the schema (DROP FUNCTION needs schema or function ownership); 0006.down, which REPLACES a re-owned definer, fails with 'must be owner of function' and changes nothing", async () => {
+      await env!.asExec(down(9));
+      assert.equal((await admin.query("SELECT to_regclass('vynvori_ledger.ledger_evidence_records') IS NULL AS gone")).rows[0].gone, true, "the evidence table (empty here) and its two definer functions were dropped by the executor although the customer and system definers owned them");
       await env!.asExec(down(8));
-      assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_proc WHERE pronamespace = 'vynvori_ledger'::regnamespace AND proname LIKE 'ledger_command_%'")).rows[0].n, 0, "the seven command and helper functions were dropped by the executor although the command definer owned them");
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_proc WHERE pronamespace = 'vynvori_ledger'::regnamespace AND proname LIKE 'ledger_command_%'")).rows[0].n, 0, "the seven command and helper functions were dropped by the executor although the command definers owned them");
       await env!.asExec(down(7));
       assert.equal(await tablesOf0007(), 0);
       assert.deepEqual(await owners(), ["ledger_entries_apply_to_reservation:m7s9_reservation_def", "ledger_entries_apply_to_wallet:m7s9_wallet_def"], "the two 0007 definers were dropped with it");
@@ -854,18 +872,18 @@ test("S9-B3: migration rollback after the re-own: up -> re-own -> down (DROP wor
       assert.deepEqual(await journal(), migrations.slice(0, 6).map(m => m.file));
     });
 
-    await t.test("S9-B3 (up again): 0007 and 0008 up as the executor leave their new tables ungranted and their definers owned by the executor, and step 6 says so; steps 3, 4 and 5 again (idempotent; an already re-owned function is a no-op) make the end state exact", async () => {
-      await up(7); await up(8);
+    await t.test("S9-B3 (up again): 0007, 0008 and 0009 up as the executor leave their new tables ungranted and their definers owned by the executor, and step 6 says so; steps 3, 4 and 5 again (idempotent; an already re-owned function is a no-op) make the end state exact", async () => {
+      await up(7); await up(8); await up(9);
       const found = (await endRows()).map(r => `${r.check_name}: ${r.detail}`);
       assert.ok(found.some(x => x.startsWith("missing privilege")) && found.some(x => /owner|definer/i.test(x)), JSON.stringify(found));
       for (const name of ["runtime", "privileges", "reown"] as const) await env!.block(name);
       assert.deepEqual(await endRows(), []);
-      assert.deepEqual(await owners(), [...["authorize", "dispatch", "hold", "release", "settle"].map(c => `ledger_command_${c}:m7s9_command_def`), "ledger_entries_apply_to_reservation:m7s9_reservation_def", "ledger_entries_apply_to_wallet:m7s9_wallet_def", "ledger_package_events_apply:m7s9_package_def", "refinement_slot_events_apply:m7s9_slot_def"]);
+      assert.deepEqual(await owners(), [...["authorize", "dispatch", "hold", "record_close_request", "record_delivery", "release", "settle"].map(c => `ledger_command_${c}:${["authorize", "record_close_request"].includes(c) ? "m7s9_customer_def" : "m7s9_system_def"}`), "ledger_entries_apply_to_reservation:m7s9_reservation_def", "ledger_entries_apply_to_wallet:m7s9_wallet_def", "ledger_package_events_apply:m7s9_package_def", "refinement_slot_events_apply:m7s9_slot_def"]);
     });
 
-    await t.test("S9-B3 (re-own back): reown_back returns the nine definer functions (and the two helpers) to the executor, leaves no usable membership, and even as their owner the executor cannot UPDATE a bucket directly (depth guard)", async () => {
+    await t.test("S9-B3 (re-own back): reown_back returns the eleven definer functions (and the two helpers) to the executor, leaves no usable membership, and even as their owner the executor cannot UPDATE a bucket directly (depth guard)", async () => {
       await env!.block("reown_back");
-      assert.deepEqual(await owners(), [...["authorize", "dispatch", "hold", "release", "settle"].map(c => `ledger_command_${c}:executor`), "ledger_entries_apply_to_reservation:executor", "ledger_entries_apply_to_wallet:executor", "ledger_package_events_apply:executor", "refinement_slot_events_apply:executor"]);
+      assert.deepEqual(await owners(), [...["authorize", "dispatch", "hold", "record_close_request", "record_delivery", "release", "settle"].map(c => `ledger_command_${c}:executor`), "ledger_entries_apply_to_reservation:executor", "ledger_entries_apply_to_wallet:executor", "ledger_package_events_apply:executor", "refinement_slot_events_apply:executor"]);
       assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_proc WHERE pronamespace = 'vynvori_ledger'::regnamespace AND proname LIKE 'ledger_command_%' AND pg_get_userbyid(proowner) <> $1", [exec])).rows[0].n, 0, "the two helpers are back with the executor too");
       const usable = (await admin.query(`SELECT count(*)::int AS n FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid WHERE g.rolname = ANY($1) AND (a.inherit_option OR a.set_option)`, [ROLE_VARIABLES.map(v => env!.vars[v])])).rows[0].n;
       assert.equal(usable, 0, "the transient INHERIT membership was revoked in the same transaction");
@@ -879,9 +897,9 @@ test("S9-B3: migration rollback after the re-own: up -> re-own -> down (DROP wor
       } finally { await admin.query("ROLLBACK"); }
     });
 
-    await t.test("S9-B3 (full): drop_roles, every down 0008 to 0001, every up, then the proposal from step 1: zero rows at steps 1 and 6; undo returns the pre-proposal snapshot", async () => {
+    await t.test("S9-B3 (full): drop_roles, every down 0009 to 0001, every up, then the proposal from step 1: zero rows at steps 1 and 6; undo returns the pre-proposal snapshot", async () => {
       await env!.block("drop_roles");
-      for (let n = 8; n >= 1; n--) await env!.asExec(down(n));
+      for (let n = 9; n >= 1; n--) await env!.asExec(down(n));
       assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_namespace WHERE nspname LIKE 'vynvori_ledger%'")).rows[0].n, 0, "the ledger schemas are gone");
       await applyMigrationsAsExecutor(env!.asExec);
       assert.deepEqual((await admin.query(PRIVILEGE_SNAPSHOT)).rows, before, "up again: the same privileges and owners as the first up");

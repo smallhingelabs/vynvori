@@ -73,7 +73,7 @@ export interface FindOrphanedReservationsOptions {
   readonly olderThan: Date;
 }
 
-// ---- trigger manifest: the exact set of triggers migrations 0002-0008 leave on vynvori_ledger tables -------------------------
+// ---- trigger manifest: the exact set of triggers migrations 0002-0009 leave on vynvori_ledger tables -------------------------
 
 /** Compact trigger shape: B|A (before/after), then the events I U D T. T is a statement trigger; everything else is per row. */
 type Shape = "BI" | "BU" | "BD" | "BT" | "BUD" | "AI";
@@ -109,6 +109,8 @@ const EXPECTED_TRIGGERS: readonly TriggerSpec[] = [
   ...immutable("refinement_slot_events"), own("refinement_slot_events", "bind", "BI"), own("refinement_slot_events", "apply", "AI"), own("refinement_slot_events", "check_complete", "AI", true),
   // 0008
   own("ledger_commands", "definer_kinds_guard", "BI"), own("credit_reservations", "workflow_ref_guard", "BU"),
+  // 0009
+  ...immutable("ledger_evidence_records"), own("ledger_evidence_records", "guard", "BI"), own("ledger_commands", "evidence_kinds_guard", "BI"), own("ledger_package_events", "evidence_bind", "BI"),
 ];
 /** pg_trigger.tgtype bits: ROW 1, BEFORE 2, INSERT 4, DELETE 8, UPDATE 16, TRUNCATE 32. */
 function tgtypeOf(shape: Shape): number {
@@ -120,10 +122,15 @@ const EXPECTED_DEFINERS: ReadonlySet<string> = new Set([
   "ledger_entries_apply_to_wallet", "ledger_entries_apply_to_reservation", "ledger_package_events_apply", "refinement_slot_events_apply",
   // 0008: the five command functions (ADR-0021 S10). ledger_command_begin and ledger_command_record are invoker-rights helpers, not definers.
   "ledger_command_authorize", "ledger_command_dispatch", "ledger_command_release", "ledger_command_settle", "ledger_command_hold",
+  // 0009: the two evidence command functions (ADR-0021 S11).
+  "ledger_command_record_close_request", "ledger_command_record_delivery",
 ]);
 
-/** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0008 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
+/** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0009 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
 const EXPECTED_FUNCTION_BODIES: Readonly<Record<string, string>> = {
+  ledger_command_record_close_request: "c3e22a3422ba2a028ee31d36c912cde5", ledger_command_record_delivery: "037e78da881826027a484ab8832b892e",
+  ledger_commands_evidence_kinds_guard: "c3bbcf98e77554f95b7b59dff4cb1310", ledger_evidence_records_guard: "9fa7b1d0d3102129218b026706a687e1",
+  ledger_package_events_evidence_bind: "6d67c27c9721c2fe4335b445af0cc2f3",
   credit_reservations_check_insert: "ecbee574c173b2ca418c5d84eb289f94", credit_reservations_check_not_pending: "1e598dfe39d4ca05d30aff23133f9842",
   credit_reservations_update_guard: "e8a0d49c95c51e1a0a11661de2cee5d6", credit_reservations_workflow_ref_guard: "37ad2e59429949088231106ef11e02d3",
   ledger_command_authorize: "ce5da2eb2edaf99b934cf48770df464b", ledger_command_begin: "6ea54609ab9116dbb47559132eb1e931",
