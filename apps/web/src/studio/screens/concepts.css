@@ -1,0 +1,53 @@
+/* M6a SM6: styles for ST-09 to ST-11 (screens/concepts.tsx). Imported by the page or route that renders the screen, never by the component.
+   Shared role variables only (--surface, --panel, --foreground, --muted, --rule, --control, --focus, --selected, --on-selected), so both brands read it.
+   Every class is `cs-` prefixed. No animation: progress is text, never motion, a percentage or a countdown. */
+.cs { display: grid; gap: clamp(20px, 3vw, 36px); min-width: 0; }
+.cs-head { display: grid; gap: 10px; justify-items: start; min-width: 0; }
+.cs-head .meta, .cs-head h2, .cs-head p { margin: 0; }
+.cs-head .meta { color: var(--muted); }
+.cs-lede { max-width: 62ch; color: var(--muted); }
+.cs-count { padding: 6px 12px; border: 1px solid var(--rule); background: var(--panel); font-size: 15px; }
+.cs-notice { max-width: 72ch; }
+.cs-notice p, .cs-cases p, .cs-hold, .cs-package, .cs-note, .cs-sample { margin: 0; }
+.cs-cases { display: grid; gap: 10px; max-width: 72ch; }
+.cs-cases h3, .cs-refine h3, .cs-money h3 { margin: 0; color: var(--muted); }
+.cs-cases ul, .cs-refine ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.cs-cases li { display: grid; gap: 6px; padding: 12px 14px; border: 1px solid var(--rule); background: var(--panel); }
+.cs-cards { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(10px, 1.6vw, 22px); align-items: start; }
+.cs-card { min-width: 0; border: 1px solid var(--rule); background: var(--panel); }
+.cs-card[data-selected="true"] { border: 3px solid var(--selected); }
+.cs-card article { display: grid; min-width: 0; }
+.cs-figure { margin: 0; display: grid; gap: 6px; padding: 10px; border-bottom: 1px solid var(--rule); min-width: 0; }
+.cs-art { width: 100%; aspect-ratio: 3 / 4; object-fit: contain; background: var(--surface); }
+.cs-figure figcaption { color: var(--muted); }
+.cs-empty { align-content: start; }
+.cs-hatch { width: 100%; aspect-ratio: 3 / 4; border: 1px dashed var(--control); background: repeating-linear-gradient(135deg, transparent 0 9px, var(--rule) 9px 10px); }
+.cs-desc { margin: 0; color: var(--muted); }
+.cs-body { display: grid; gap: 10px; padding: 14px; min-width: 0; }
+.cs-body p, .cs-body h3 { margin: 0; }
+.cs-slot { color: var(--muted); }
+.cs-title { font-size: 17px; line-height: 1.35; font-weight: 600; overflow-wrap: anywhere; }
+.cs-status { display: flex; flex-wrap: wrap; gap: 6px; }
+.cs-tag { display: inline-block; padding: 2px 8px; border: 1px dashed var(--control); font-size: 13px; line-height: 1.6; }
+.cs-tag[data-saved="true"], .cs-tag-selected { border-style: solid; border-color: var(--foreground); }
+.cs-tag-selected { background: var(--selected); color: var(--on-selected); }
+.cs-reason { font-size: 15px; }
+.cs-facts { display: grid; gap: 8px; margin: 0; }
+.cs-facts > div { display: grid; gap: 2px; min-width: 0; }
+.cs-facts dt { font-size: 13px; line-height: 1.6; color: var(--muted); }
+.cs-facts dd { margin: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.cs-facts code { font-size: 13px; overflow-wrap: anywhere; margin-right: 8px; }
+.cs-facts-wide { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px 24px; }
+.cs-hold, .cs-package { max-width: 72ch; padding: 12px 14px; border: 1px solid var(--rule); background: var(--panel); }
+.cs-refine { display: grid; gap: 8px; max-width: 72ch; }
+.cs-refine li { padding: 8px 0; border-top: 1px solid var(--rule); }
+.cs-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+.cs .cs-action { min-height: 48px; max-width: 100%; }
+.cs .button[aria-disabled="true"] { color: var(--muted); background: var(--panel); border-color: var(--control); cursor: not-allowed; }
+.cs .button[aria-disabled="true"]:hover { background: var(--panel); color: var(--muted); }
+.cs .button[aria-pressed="true"] { border-width: 3px; color: var(--foreground); }
+.cs-note { color: var(--muted); max-width: 72ch; }
+.cs-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.cs-money { display: grid; gap: 10px; padding-top: clamp(16px, 2vw, 24px); border-top: 1px solid var(--rule); }
+.cs-sample { color: var(--muted); }
+@media (max-width: 900px) { .cs-cards { grid-template-columns: minmax(0, 1fr); } .cs-art, .cs-hatch { max-width: 360px; } }
