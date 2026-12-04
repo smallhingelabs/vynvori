@@ -1,19 +1,10 @@
 /** Deliberately contains no environment reads or server credentials. */
-export const featureDefaults = Object.freeze({
-  "identity.central_sso": false,
-  "commerce.checkout_live": false,
-  "payments.live": false,
-  "studio.ai_generation_paid": false,
-  "studio.premium_final": false,
-  "studio.advanced_model_selector": false,
-  "studio.free_promo": false,
-  "credits.purchasing": false,
-  "exports.paid": false,
-  "production.print_release": false,
-  "gallery.publication": false,
-  "assets.production_uploads": false,
-  "shipping.australia_batch": false,
-} as const);
+import { FLAG_KEYS, type FlagKey } from "./flags/registry";
+
+/** A frozen view derived from the flag registry (ADR-0028 D1). Every value is false, in the registry's key order. */
+export const featureDefaults = Object.freeze(
+  Object.fromEntries(FLAG_KEYS.map(key => [key, false])) as { readonly [Key in FlagKey]: false },
+);
 
 export type Feature = keyof typeof featureDefaults;
 export type FeatureFlags = Readonly<Omit<Record<Feature, false>, "identity.central_sso"> & { "identity.central_sso": boolean }>;
