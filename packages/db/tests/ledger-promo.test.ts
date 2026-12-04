@@ -32,7 +32,7 @@ const providerPort = (operationId: string, outcome: HoldResolutionOutcome): Prov
   evidenceFor: async (op: string) => op !== operationId ? null : outcome === "reconciled_delivered"
     ? { transition: "settle", operationId: op, evidenceKind: "persisted_delivered", evidenceRef: "plane-b/promo-delivered", hasVerifiedManifestHash: true, ownerAndRightsVerified: true }
     : { transition: "release", operationId: op, evidenceKind: "verified_zero_charge_failure", evidenceRef: "plane-b/promo-uncharged" },
-});
+} as unknown as ProviderOutcomeEvidencePort);
 const STATES = [...PLANE_C_PROMO_GRAPH.keys()] as PlaneCPromoState[];
 
 // ---- no database needed ---------------------------------------------------------------------------------------------
@@ -344,7 +344,7 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
         for (const kind of accepted) { // each accepted kind is exercised on its own fresh claim
           const fresh = await claimFor(from), freshSeq = (await claimRow(fresh.claimId)).event_seq + 1;
           const ref = kind.startsWith("reconciled_") ? await decide(fresh, kind as HoldResolutionOutcome) : undefined; // SA6: a reconciled event cites its recorded decision
-          await rawEvent(fresh, { seq: freshSeq, from, to, kind, ref });
+          await rawEvent(fresh, { seq: freshSeq, from, to, kind, ...(ref === undefined ? {} : { ref }) });
           assert.deepEqual(await claimRow(fresh.claimId), { state: to, event_seq: freshSeq }, `${from} -> ${to} with ${kind}`);
         }
       }

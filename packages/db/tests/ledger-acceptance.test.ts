@@ -671,7 +671,7 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
         evidenceFor: async (op: string) => op !== operationId ? null : outcome === "reconciled_delivered"
           ? { transition: "settle", operationId: op, evidenceKind: "persisted_delivered", evidenceRef: "plane-b/s9-delivered", hasVerifiedManifestHash: true, ownerAndRightsVerified: true }
           : { transition: "release", operationId: op, evidenceKind: "verified_zero_charge_failure", evidenceRef: "plane-b/s9-uncharged" },
-      });
+      } as unknown as ProviderOutcomeEvidencePort);
       for (const fn of [RESOLVE, DECIDE]) {
         for (const role of [...ROLE_VARIABLES.map(v => vars[v]).filter(r => r !== vars.ledger_system_definer), vars.ledger_runtime_login, vars.ledger_system_login, vars.ledger_checker_login, vars.ledger_reconciliation_login, "public"])
           assert.equal((await admin.query("SELECT has_function_privilege($1, $2::regprocedure, 'EXECUTE') AS x", [role, fn])).rows[0].x, false, `${role} holds no EXECUTE on ${fn}`);
