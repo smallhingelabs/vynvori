@@ -259,3 +259,91 @@ export function evaluate({ policy, state, stdout, exitCode, signal = null, execu
     return { accepted: false, status: "REJECTED", code: error.message, originalAuditExitCode: exitCode };
   }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Flag activation policy (ADR-0028 D5, F3). Pure functions: the caller loads the registry and the activation rows
+// (scripts/flags.mjs does it through tsx) and passes plain data in. They never read the environment or the clock.
+// The VYNVORI_* check above stays as it is: a VYNVORI_* value other than "false" is still rejected.
+// Violations carry a code and a flag key only, never an environment value.
+// ---------------------------------------------------------------------------------------------------------------
+const ROW_KEYS = ["flag", "brand", "deployment", "decision", "evidence", "expires", "note"];
+const ROW_REQUIRED = ["flag", "brand", "deployment", "decision", "evidence", "note"];
+const REAL_DATE = /^\d{4}-\d{2}-\d{2}$/;
+/** The founder's message id (cmsg_ and 40 to 64 letters or digits, case-sensitive) or the exact registry decisions-log form below. */
+const MESSAGE_ID = /^cmsg_[A-Za-z0-9]{40,64}$/;
+const REGISTRY_ROW = /^registry decisions log (\d{4}-\d{2}-\d{2})$/;
+
+/** True only for a real calendar date written YYYY-MM-DD (2026-02-30 is not one). */
+export const isRealDate = value => {
+  if (typeof value !== "string" || !REAL_DATE.test(value)) return false;
+  const time = Date.parse(`${value}T00:00:00Z`);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
+};
+const isDecisionReference = value => {
+  if (typeof value !== "string") return false;
+  const text = value.trim();
+  const registryDate = REGISTRY_ROW.exec(text)?.[1];
+  return MESSAGE_ID.test(text) || (registryDate !== undefined && isRealDate(registryDate));
+};
+const textOf = value => typeof value === "string" && value.trim().length > 0 && value.length <= 500;
+
+/**
+ * Checks the activation rows against the registry. A row must name a registry flag that may open on its brand and
+ * deployment, cite a decision and evidence (including every acceptance row the registry requires for that flag), carry
+ * a valid `expires` where its kind requires one, not be expired, and have every required flag activated for the same
+ * brand and deployment. Returns violations; an empty list means the rows pass.
+ */
+export function validateActivations({ rows, registry, storefronts, deployments, now }) {
+  const violations = [];
+  // Only a registry key is ever echoed; text from a row is never copied into a violation.
+  const add = (code, flag, detail) => violations.push({ code, flag: typeof flag === "string" && Object.hasOwn(registry, flag) ? flag : null, ...(detail ? { detail } : {}) });
+  check(Array.isArray(storefronts) && Array.isArray(deployments) && registry && typeof registry === "object" && now instanceof Date && Number.isFinite(now.getTime()), "FLAG_POLICY_INPUT");
+  if (!Array.isArray(rows)) { add("ACTIVATIONS_NOT_A_LIST", null); return violations; }
+  const today = now.toISOString().slice(0, 10);
+  const seen = new Set();
+  const active = new Set();
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row) || Object.keys(row).some(key => !ROW_KEYS.includes(key)) || ROW_REQUIRED.some(key => !(key in row))) { add("ACTIVATION_ROW_MALFORMED", row?.flag); continue; }
+    const { flag, brand, deployment, decision, evidence, expires } = row;
+    if (typeof flag !== "string" || !Object.hasOwn(registry, flag)) { add("ACTIVATION_UNKNOWN_FLAG", flag); continue; }
+    const definition = registry[flag];
+    if (!storefronts.includes(brand)) add("ACTIVATION_UNKNOWN_BRAND", flag);
+    if (!deployments.includes(deployment)) add("ACTIVATION_UNKNOWN_DEPLOYMENT", flag);
+    if ((definition.brands !== "all" && !definition.brands.includes(brand)) || !definition.deployments.includes(deployment)) add("ACTIVATION_OUT_OF_SCOPE", flag);
+    if (!isDecisionReference(decision)) add("ACTIVATION_DECISION_MISSING", flag);
+    if (!Array.isArray(evidence) || evidence.length === 0 || !evidence.every(textOf)) add("ACTIVATION_EVIDENCE_MISSING", flag);
+    else if (!definition.evidence.every(required => evidence.some(entry => entry.includes(required)))) add("ACTIVATION_EVIDENCE_INCOMPLETE", flag);
+    if (!textOf(row.note)) add("ACTIVATION_NOTE_MISSING", flag);
+    const needsExpiry = definition.kind === "release" || definition.kind === "dev";
+    if (expires === undefined) { if (needsExpiry) add("ACTIVATION_EXPIRES_REQUIRED", flag); }
+    else if (!isRealDate(expires)) add("ACTIVATION_EXPIRES_INVALID", flag);
+    else if (expires < today) add("ACTIVATION_EXPIRED", flag);
+    const id = `${flag}\u0000${brand}\u0000${deployment}`;
+    if (seen.has(id)) add("ACTIVATION_DUPLICATE", flag);
+    seen.add(id);
+    // An expired or malformed row is not a live prerequisite for another flag.
+    if (expires === undefined ? !needsExpiry : isRealDate(expires) && expires >= today) active.add(id);
+  }
+  // Prerequisites resolve: every required flag must itself be activated for the same brand and deployment.
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || typeof row.flag !== "string" || !Object.hasOwn(registry, row.flag)) continue;
+    for (const required of registry[row.flag].requires.flags) {
+      if (!Object.hasOwn(registry, required)) add("ACTIVATION_PREREQUISITE_UNKNOWN", row.flag);
+      else if (!active.has(`${required}\u0000${row.brand}\u0000${row.deployment}`)) add("ACTIVATION_PREREQUISITE_UNRESOLVED", row.flag);
+    }
+    for (const configKey of registry[row.flag].requires.config) if (!/^[A-Z][A-Z0-9_]*$/.test(configKey)) add("ACTIVATION_PREREQUISITE_UNKNOWN", row.flag);
+  }
+  return violations;
+}
+
+/** A flag past its `reviewBy` date fails CI until someone reviews it or removes it. */
+export function validateFlagLifecycle({ registry, now }) {
+  check(registry && typeof registry === "object" && now instanceof Date && Number.isFinite(now.getTime()), "FLAG_POLICY_INPUT");
+  const today = now.toISOString().slice(0, 10);
+  const violations = [];
+  for (const [flag, definition] of Object.entries(registry)) {
+    if (!isRealDate(definition.reviewBy)) violations.push({ code: "FLAG_REVIEW_DATE_INVALID", flag });
+    else if (definition.reviewBy < today) violations.push({ code: "FLAG_REVIEW_OVERDUE", flag, detail: "review or remove this flag" });
+  }
+  return violations;
+}

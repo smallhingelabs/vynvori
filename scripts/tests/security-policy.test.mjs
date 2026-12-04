@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { evaluate, snapshot, digest, sha256, APPROVED_POLICY_SHA256 } from "../security/audit-policy.mjs";
+import { evaluate, snapshot, digest, sha256, APPROVED_POLICY_SHA256, validateActivations, validateFlagLifecycle, isRealDate } from "../security/audit-policy.mjs";
 import { safeEvidence, summarizeAudit } from "../security/run-audit.mjs";
 import { historicalState, REVIEWED_BASELINE } from "./reviewed-security-baseline.mjs";
 
@@ -135,4 +135,111 @@ test("new root npm configuration, shrinkwrap or partial-workspace audit requires
   rejected(call({ state: { ...state, rootConfiguration: { ...state.rootConfiguration, "npm-shrinkwrap.json": sha256("unreviewed graph") } } }), "UNREVIEWED_NPM_CONFIGURATION");
   rejected(call({ env: { NPM_CONFIG_REGISTRY: "https://unreviewed.invalid" } }), "UNREVIEWED_AUDIT_REGISTRY");
   rejected(call({ env: { npm_config_workspaces: "false" } }), "PARTIAL_WORKSPACE_AUDIT");
+});
+
+// ---- Flag activation policy (ADR-0028 D5, F3). Synthetic registry and rows only; the real file is checked in flags-cli.test.mjs. ----
+const STOREFRONTS = ["vynvori", "memeskins"], DEPLOYMENTS = ["local", "ci", "preview", "production"];
+const flagFor = (patch = {}) => ({ kind: "launch-gate", risk: "ux", owner: "M9", description: "synthetic", brands: ["vynvori"], deployments: ["preview"], requires: { flags: [], config: [] }, evidence: ["ACC-01"], reviewBy: "2027-06-30", ...patch });
+const FLAG_REGISTRY = { "synthetic.bad": flagFor({ requires: { flags: ["synthetic.missing"], config: ["not a key"] } }), "synthetic.gate": flagFor(), "synthetic.release": flagFor({ kind: "release" }), "synthetic.child": flagFor({ requires: { flags: ["synthetic.gate"], config: ["SYNTHETIC_KEY"] } }), "synthetic.all": flagFor({ brands: "all", deployments: ["local", "ci", "preview", "production"], evidence: [] }) };
+const FLAG_NOW = new Date("2026-12-04T12:00:00Z");
+const activation = (patch = {}) => ({ flag: "synthetic.gate", brand: "vynvori", deployment: "preview", decision: "cmsg_SyntheticFounderDecision0000000000000000001", evidence: ["ACC-01 executed, CI run https://example.invalid/run/1"], note: "synthetic", ...patch });
+const policyCodes = rows => validateActivations({ rows, registry: FLAG_REGISTRY, storefronts: STOREFRONTS, deployments: DEPLOYMENTS, now: FLAG_NOW }).map(violation => violation.code);
+
+test("flag policy: an empty activation list and a complete row pass", () => {
+  assert.deepEqual(policyCodes([]), []);
+  assert.deepEqual(policyCodes([activation()]), []);
+  assert.deepEqual(policyCodes([activation({ decision: "registry decisions log 2026-12-04" })]), []);
+  assert.deepEqual(policyCodes([activation({ flag: "synthetic.release", expires: "2026-12-31" })]), []);
+  assert.deepEqual(policyCodes([activation({ expires: "2026-12-04" })]), [], "valid through the end of its day");
+  assert.deepEqual(policyCodes([activation(), activation({ flag: "synthetic.child" })]), []);
+});
+
+test("flag policy: each rule fails closed with its own code", () => {
+  const cases = [
+    [[activation({ flag: "synthetic.unknown" })], "ACTIVATION_UNKNOWN_FLAG"],
+    [[activation({ flag: "constructor" })], "ACTIVATION_UNKNOWN_FLAG"],
+    [[activation({ brand: "memeskins" })], "ACTIVATION_OUT_OF_SCOPE"],
+    [[activation({ deployment: "production" })], "ACTIVATION_OUT_OF_SCOPE"],
+    [[activation({ flag: "synthetic.all", brand: "unknown-brand" })], "ACTIVATION_UNKNOWN_BRAND"],
+    [[activation({ flag: "synthetic.all", deployment: "staging" })], "ACTIVATION_UNKNOWN_DEPLOYMENT"],
+    [[activation({ decision: "" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "the founder said yes" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "cmsg_" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "cmsg_placeholder" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "cmsg_xxxxxxxxxx" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "CMSG_SyntheticFounderDecision0000000000000000001" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "registry: founder said yes 2026-12-04 trust me" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "registry decisions log 2026-99-99" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "registry decisions log 2026-12-04 and more" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ brand: ["vynvori"] })], "ACTIVATION_UNKNOWN_BRAND"],
+    [[activation({ deployment: { x: 1 } })], "ACTIVATION_UNKNOWN_DEPLOYMENT"],
+    [[activation({ flag: "synthetic.bad" })], "ACTIVATION_PREREQUISITE_UNKNOWN"],
+    [[activation({ decision: 7 })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ evidence: [] })], "ACTIVATION_EVIDENCE_MISSING"],
+    [[activation({ evidence: [""] })], "ACTIVATION_EVIDENCE_MISSING"],
+    [[activation({ evidence: "ACC-01" })], "ACTIVATION_EVIDENCE_MISSING"],
+    [[activation({ evidence: ["CI run only"] })], "ACTIVATION_EVIDENCE_INCOMPLETE"],
+    [[activation({ note: "" })], "ACTIVATION_NOTE_MISSING"],
+    [[activation({ flag: "synthetic.release" })], "ACTIVATION_EXPIRES_REQUIRED"],
+    [[activation({ expires: "tomorrow" })], "ACTIVATION_EXPIRES_INVALID"],
+    [[activation({ expires: "2026-02-30" })], "ACTIVATION_EXPIRES_INVALID"],
+    [[activation({ expires: "2026-12-03" })], "ACTIVATION_EXPIRED"],
+    [[activation({ flag: "synthetic.release", expires: "2020-01-01" })], "ACTIVATION_EXPIRED"],
+    [[activation(), activation()], "ACTIVATION_DUPLICATE"],
+    [[activation({ flag: "synthetic.child" })], "ACTIVATION_PREREQUISITE_UNRESOLVED"],
+    [[activation({ flag: "synthetic.child", deployment: "preview" }), activation({ flag: "synthetic.gate", brand: "vynvori", deployment: "preview", expires: "2020-01-01" })], "ACTIVATION_PREREQUISITE_UNRESOLVED"],
+    [[{ ...activation(), extra: "field" }], "ACTIVATION_ROW_MALFORMED"],
+    [[(({ note, ...rest }) => rest)(activation())], "ACTIVATION_ROW_MALFORMED"],
+    [[null], "ACTIVATION_ROW_MALFORMED"],
+    [["synthetic.gate"], "ACTIVATION_ROW_MALFORMED"],
+  ];
+  for (const [rows, code] of cases) assert.ok(policyCodes(rows).includes(code), `${code} for ${JSON.stringify(rows)}`);
+  assert.deepEqual(validateActivations({ rows: "nope", registry: FLAG_REGISTRY, storefronts: STOREFRONTS, deployments: DEPLOYMENTS, now: FLAG_NOW }).map(violation => violation.code), ["ACTIVATIONS_NOT_A_LIST"]);
+});
+
+test("flag policy: a prerequisite is resolved only for the same brand and deployment", () => {
+  const registry = { ...FLAG_REGISTRY, "synthetic.gate": flagFor({ brands: "all", deployments: ["preview", "production"] }), "synthetic.child": flagFor({ brands: "all", deployments: ["preview", "production"], requires: { flags: ["synthetic.gate"], config: [] } }) };
+  const run = rows => validateActivations({ rows, registry, storefronts: STOREFRONTS, deployments: DEPLOYMENTS, now: FLAG_NOW }).map(violation => violation.code);
+  assert.deepEqual(run([activation({ flag: "synthetic.gate" }), activation({ flag: "synthetic.child" })]), []);
+  assert.deepEqual(run([activation({ flag: "synthetic.gate", deployment: "production" }), activation({ flag: "synthetic.child" })]), ["ACTIVATION_PREREQUISITE_UNRESOLVED"]);
+  assert.deepEqual(run([activation({ flag: "synthetic.gate", brand: "memeskins" }), activation({ flag: "synthetic.child" })]), ["ACTIVATION_PREREQUISITE_UNRESOLVED"]);
+});
+
+test("flag policy: text from a row that is not a registry key is never echoed", () => {
+  const hostile = "unknown.flag\n::error::injected";
+  const violations = validateActivations({ rows: [activation({ flag: hostile }), { flag: hostile }], registry: FLAG_REGISTRY, storefronts: STOREFRONTS, deployments: DEPLOYMENTS, now: FLAG_NOW });
+  assert.deepEqual(violations.map(violation => violation.code), ["ACTIVATION_UNKNOWN_FLAG", "ACTIVATION_ROW_MALFORMED"]);
+  assert.ok(violations.every(violation => violation.flag === null));
+  assert.ok(!JSON.stringify(violations).includes("injected"));
+});
+
+test("flag policy: violations name the flag and never carry row text", () => {
+  const secret = "synthetic-secret-note-value";
+  const violations = validateActivations({ rows: [activation({ note: secret, decision: secret, evidence: [secret], expires: secret })], registry: FLAG_REGISTRY, storefronts: STOREFRONTS, deployments: DEPLOYMENTS, now: FLAG_NOW });
+  assert.ok(violations.length > 0);
+  assert.ok(!JSON.stringify(violations).includes(secret));
+  assert.ok(violations.every(violation => violation.flag === "synthetic.gate"));
+});
+
+test("flag policy: bad inputs are a programming error, not a pass", () => {
+  assert.throws(() => validateActivations({ rows: [], registry: FLAG_REGISTRY, storefronts: STOREFRONTS, deployments: DEPLOYMENTS, now: new Date(Number.NaN) }), /FLAG_POLICY_INPUT/);
+  assert.throws(() => validateActivations({ rows: [], registry: null, storefronts: STOREFRONTS, deployments: DEPLOYMENTS, now: FLAG_NOW }), /FLAG_POLICY_INPUT/);
+  assert.throws(() => validateFlagLifecycle({ registry: FLAG_REGISTRY, now: new Date(Number.NaN) }), /FLAG_POLICY_INPUT/);
+});
+
+test("flag lifecycle: a flag past its reviewBy date fails with the review-or-remove message", () => {
+  assert.deepEqual(validateFlagLifecycle({ registry: FLAG_REGISTRY, now: FLAG_NOW }), []);
+  assert.deepEqual(validateFlagLifecycle({ registry: FLAG_REGISTRY, now: new Date("2027-06-30T23:59:59Z") }), [], "valid through reviewBy");
+  const late = validateFlagLifecycle({ registry: FLAG_REGISTRY, now: new Date("2027-07-01T00:00:00Z") });
+  assert.deepEqual(late.map(violation => violation.flag).sort(), Object.keys(FLAG_REGISTRY).sort());
+  assert.ok(late.every(violation => violation.code === "FLAG_REVIEW_OVERDUE" && violation.detail === "review or remove this flag"));
+  for (const bad of ["", "soon", "2027-02-30", "2027-06-30T00:00:00Z", undefined]) assert.deepEqual(validateFlagLifecycle({ registry: { x: flagFor({ reviewBy: bad }) }, now: FLAG_NOW }).map(violation => violation.code), ["FLAG_REVIEW_DATE_INVALID"], String(bad));
+  assert.equal(isRealDate("2028-02-29"), true);
+  assert.equal(isRealDate("2027-02-29"), false);
+});
+
+test("the VYNVORI_* false-only check still rejects an enabled operational flag", () => {
+  rejected(call({ env: { VYNVORI_PAYMENTS_LIVE: "true" } }), "OPERATIONAL_FEATURE_ENABLED");
+  rejected(call({ env: { VYNVORI_IDENTITY_CENTRAL_SSO: "1" } }), "OPERATIONAL_FEATURE_ENABLED");
+  assert.equal(call({ env: { VYNVORI_PAYMENTS_LIVE: "false" } }).accepted, true);
 });
