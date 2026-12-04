@@ -332,7 +332,9 @@ test("ledger settlement: settle, reconciliation hold and vendor-cost isolation i
       // at depth 2 through a TEMP trigger passes the owner test, so only the edge list can refuse leaving a terminal state.
       const settledSibling = alice.r[1]!;
       await settle(alice.user, settledSibling.reservationId, settleEvidence(settledSibling.operationId));
-      for (const [from, id, to] of [["reconciliation_hold", target.reservationId, "released"], ["reconciliation_hold", target.reservationId, "settled"], ["reconciliation_hold", target.reservationId, "reserved"], ["reconciliation_hold", target.reservationId, "operator_remedy"],
+      // SA6 (0012): the guard now HAS the two attested edges reconciliation_hold -> settled and -> released (see the controls below and ledger-hold-resolution.test.ts);
+      // every other edge out of a hold, and every edge out of a terminal state, is still refused.
+      for (const [from, id, to] of [["reconciliation_hold", target.reservationId, "reserved"], ["reconciliation_hold", target.reservationId, "operator_remedy"],
         ["settled", settledSibling.reservationId, "released"], ["settled", settledSibling.reservationId, "reconciliation_hold"], ["settled", settledSibling.reservationId, "reserved"]] as const)
         await probe(`the guard itself has no edge ${from} -> ${to}, even for the function owner at depth 2`, async () => {
           await client.query(`CREATE TEMP TABLE s6_owner_probe(x int); CREATE FUNCTION pg_temp.s6_owner_probe_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE vynvori_ledger.credit_reservations SET state = '${to}' WHERE reservation_id = '${id}'; RETURN NEW; END $$; CREATE TRIGGER s6_owner_probe_tg AFTER INSERT ON s6_owner_probe FOR EACH ROW EXECUTE FUNCTION pg_temp.s6_owner_probe_fn()`);
@@ -343,6 +345,14 @@ test("ledger settlement: settle, reconciliation hold and vendor-cost isolation i
         await client.query("INSERT INTO s6_owner_probe VALUES (1)");
         throw Object.assign(new Error("control-ok"), { code: "23000" });
       }, /control-ok/);
+      // SA6 controls: the two attested edges exist in the guard (an owner at depth 2 passes the owner test, exactly as for reserved -> released above, so these
+      // controls show the edge LIST; what stops everyone else is the entry binding, the resolution row and EXECUTE on the one command function).
+      for (const to of ["released", "settled"] as const)
+        await probe(`control (SA6): the guard has the edge reconciliation_hold -> ${to}`, async () => {
+          await client.query(`CREATE TEMP TABLE s6_owner_probe(x int); CREATE FUNCTION pg_temp.s6_owner_probe_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE vynvori_ledger.credit_reservations SET state = '${to}' WHERE reservation_id = '${target.reservationId}'; RETURN NEW; END $$; CREATE TRIGGER s6_owner_probe_tg AFTER INSERT ON s6_owner_probe FOR EACH ROW EXECUTE FUNCTION pg_temp.s6_owner_probe_fn()`);
+          await client.query("INSERT INTO s6_owner_probe VALUES (1)");
+          throw Object.assign(new Error("control-ok"), { code: "23000" });
+        }, /control-ok/);
       assert.equal(await stateOf(target.reservationId), "reconciliation_hold");
       assert.equal(await stateOf(settledSibling.reservationId), "settled");
       const [h1, c1] = [settledSibling.holdUnits, settledSibling.chargeUnits];

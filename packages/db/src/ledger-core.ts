@@ -271,11 +271,12 @@ export async function runLedgerCommand(db: LedgerDb, spec: LedgerCommandSpec, ca
 
 // ---- definer commands (0008, ADR-0021 S10) ------------------------------------------------------------------------------
 
-/** The definer-owned command functions: the five of migration 0008, the two evidence commands of 0009 and the two promo commands of 0011. Only these names can ever reach SQL through runDefinerCommand. */
+/** The definer-owned command functions: the five of migration 0008, the two evidence commands of 0009, the two promo commands of 0011 and the two attested hold-resolution commands of 0012 (SA6). Only these names can ever reach SQL through runDefinerCommand. */
 export type DefinerCommandFunction = "ledger_command_authorize" | "ledger_command_dispatch" | "ledger_command_release" | "ledger_command_settle" | "ledger_command_hold"
-  | "ledger_command_record_close_request" | "ledger_command_record_delivery" | "ledger_command_promo_claim" | "ledger_command_promo_outcome";
+  | "ledger_command_record_close_request" | "ledger_command_record_delivery" | "ledger_command_promo_claim" | "ledger_command_promo_outcome"
+  | "ledger_command_resolve_hold" | "ledger_command_record_promo_decision";
 const DEFINER_COMMAND_FUNCTIONS: ReadonlySet<string> = new Set<DefinerCommandFunction>(["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_release", "ledger_command_settle", "ledger_command_hold",
-  "ledger_command_record_close_request", "ledger_command_record_delivery", "ledger_command_promo_claim", "ledger_command_promo_outcome"]);
+  "ledger_command_record_close_request", "ledger_command_record_delivery", "ledger_command_promo_claim", "ledger_command_promo_outcome", "ledger_command_resolve_hold", "ledger_command_record_promo_decision"]);
 export interface DefinerCommandResult { readonly commandId: string; readonly replayed: boolean }
 
 /**
@@ -290,7 +291,7 @@ export interface DefinerCommandResult { readonly commandId: string; readonly rep
  * (same as runLedgerCommand): once a key is recorded, its effect is never applied twice.
  */
 export async function runDefinerCommand(db: LedgerDb, fn: DefinerCommandFunction, args: readonly unknown[], options: LedgerCommandOptions = {}): Promise<DefinerCommandResult> {
-  if (!DEFINER_COMMAND_FUNCTIONS.has(fn) || !Array.isArray(args) || args.length < 1 || args.length > 9) throw new LedgerError("INVALID_INPUT");
+  if (!DEFINER_COMMAND_FUNCTIONS.has(fn) || !Array.isArray(args) || args.length < 1 || args.length > 10) throw new LedgerError("INVALID_INPUT");
   const lockMs = options.lockTimeoutMs === undefined ? LOCK_TIMEOUT_MS : Math.min(LOCK_TIMEOUT_MS, assertPositiveUnits(options.lockTimeoutMs));
   const placeholders = args.map((_, index) => `$${index + 1}`).join(", ");
   const conn = await acquire(db);

@@ -13,6 +13,7 @@ import * as ledgerEntitlements from "../src/ledger-entitlements";
 import * as ledgerSettlement from "../src/ledger-settlement";
 import * as ledgerEvidence from "../src/ledger-evidence";
 import * as ledgerInvariants from "../src/ledger-invariants";
+import * as ledgerHoldResolution from "../src/ledger-hold-resolution";
 import { holdReservation, settleReservation } from "../src/ledger-settlement";
 import { authorizeQuote, recordWorkflowRef, releaseReservation } from "../src/ledger-reservations";
 import { issueQuote, renewQuote } from "../src/ledger-quotes";
@@ -30,12 +31,12 @@ function walk(dir: string, out: string[] = []): string[] {
   }
   return out;
 }
-const ledgerSources = new Set(["packages/db/src/ledger-core.ts", "packages/db/src/ledger-migrations.ts", "packages/db/src/ledger-quotes.ts", "packages/db/src/ledger-promo.ts", "packages/db/src/ledger-reservations.ts", "packages/db/src/ledger-settlement.ts", "packages/db/src/ledger-evidence.ts", "packages/db/src/ledger-entitlements.ts", "packages/db/src/ledger-invariants.ts"]);
+const ledgerSources = new Set(["packages/db/src/ledger-core.ts", "packages/db/src/ledger-migrations.ts", "packages/db/src/ledger-quotes.ts", "packages/db/src/ledger-promo.ts", "packages/db/src/ledger-reservations.ts", "packages/db/src/ledger-settlement.ts", "packages/db/src/ledger-evidence.ts", "packages/db/src/ledger-entitlements.ts", "packages/db/src/ledger-invariants.ts", "packages/db/src/ledger-hold-resolution.ts"]);
 const files = ["apps", "packages", "services", "scripts"].flatMap(dir => { try { return walk(join(root, dir)); } catch { return []; } });
 
 test("no app or non-test module imports the ledger (D13)", () => {
   assert.ok(files.length > 20, "scanner found the repository sources");
-  const importer = /(@vynvori\/db\/ledger|\bledger-core\b|\bledger-migrations\b|\/ledger-(?:quotes|reservations|settlement|evidence|entitlements|promo|invariants))/;
+  const importer = /(@vynvori\/db\/ledger|\bledger-core\b|\bledger-migrations\b|\/ledger-(?:quotes|reservations|settlement|evidence|entitlements|promo|invariants|hold-resolution))/;
   const offenders = files.map(f => relative(root, f)).filter(f => !ledgerSources.has(f) && importer.test(readFileSync(join(root, f), "utf8")));
   // The only permitted mention outside the ledger sources is the package.json exports map that publishes the subpaths.
   assert.deepEqual(offenders.filter(f => f !== "packages/db/package.json"), []);
@@ -45,7 +46,7 @@ test("no app or non-test module imports the ledger (D13)", () => {
 });
 
 test("packages/db/src exports no numeric constants and nothing that mints or registers credits", () => {
-  for (const [name, module] of Object.entries({ ledgerCore, ledgerMigrations, ledgerQuotes, ledgerPromo, ledgerReservations, ledgerSettlement, ledgerEvidence, ledgerEntitlements, ledgerInvariants })) {
+  for (const [name, module] of Object.entries({ ledgerCore, ledgerMigrations, ledgerQuotes, ledgerPromo, ledgerReservations, ledgerSettlement, ledgerEvidence, ledgerEntitlements, ledgerInvariants, ledgerHoldResolution })) {
     for (const [key, value] of Object.entries(module)) {
       assert.ok(typeof value !== "number" && typeof value !== "bigint", `${name}.${key} must not be a numeric constant`);
       assert.doesNotMatch(key, /mint|synthetic|testing|register.*source|price|rate|package/i, `${name}.${key}`);
@@ -79,6 +80,10 @@ test("ledger-invariants exposes exactly the reviewed API (S8: two read-only chec
   assert.deepEqual(Object.keys(ledgerInvariants).sort(), ["checkWalletInvariants", "findOrphanedReservations"]);
 });
 
+test("ledger-hold-resolution exposes exactly the reviewed API (SA6: two attested commands and one owner-scoped read; no timer, sweeper, retry, grant or amount)", () => {
+  assert.deepEqual(Object.keys(ledgerHoldResolution).sort(), ["getHoldResolution", "recordPromoReconciliationDecision", "resolveReservationHold"]);
+});
+
 test("ledger-settlement and ledger-evidence expose exactly the reviewed API (S6; nothing resolves a hold, grants, or reads vendor cost)", () => {
   assert.deepEqual(Object.keys(ledgerSettlement).sort(), ["holdReservation", "settleReservation"]);
   assert.deepEqual(Object.keys(ledgerEvidence).sort(), ["recordVendorCostEvidence"]);
@@ -99,14 +104,21 @@ test("S6 vendor-cost isolation (static): only ledger-evidence.ts writes or reads
   }
 });
 
-test("S6: settle and hold entries are written only by ledger-settlement.ts, and no TypeScript names reconciliation_hold as a source state", () => {
+test("S6 (as amended by SA6): settle and hold entries are written only by ledger-settlement.ts, and ONLY ledger-hold-resolution.ts names reconciliation_hold, as the one source state of the attested resolution", () => {
   for (const file of dbSrcFiles()) {
     const code = stripComments(readFileSync(join(root, "packages/db/src", file), "utf8"));
     // S8: ledger-invariants.ts is the one READ-ONLY module that must NAME these states and entry kinds (D14: held bucket and hold-state orphans).
     // It is exempt from the two patterns below only because it is proven write-free by the next test; every other file is unchanged.
     if (file === "ledger-invariants.ts") continue;
     if (file !== "ledger-settlement.ts") assert.doesNotMatch(code, /'(settle|hold)'\s*,/, `${file} writes no settle or hold entry`);
-    assert.doesNotMatch(code, /reconciliation_hold/, `${file}: no code path reads or leaves reconciliation_hold (W1 has no remedy; the database guard has no edge out)`);
+    // SA6 (migration 0012): the ONE edge out of reconciliation_hold is the attested resolution; its library module is the single file that names the state
+    // (it only READS it as a precondition; the state moves in the database). Every other module still names it nowhere.
+    if (file === "ledger-hold-resolution.ts") {
+      assert.deepEqual([...code.matchAll(/reconciliation_hold/g)].length, 1, "named exactly once, as a precondition read");
+      assert.doesNotMatch(code, /\b(INSERT|UPDATE|DELETE)\b|SET\s+state|setTimeout|setInterval|\bsleep\b|\bretry\b/i, "the resolution module writes nothing itself and has no timer or retry");
+      continue;
+    }
+    assert.doesNotMatch(code, /reconciliation_hold/, `${file}: no code path reads or leaves reconciliation_hold except the attested resolution (SA6)`);
   }
   for (const key of Object.keys(ledgerSettlement)) assert.doesNotMatch(key, /resolve|unhold|remedy|refund|release/i, key);
 });
@@ -130,7 +142,7 @@ test("S8: ledger-invariants.ts is write-free (static): no DML, DDL, lock, adviso
 
 // ADR-0021 S3 addendum A4: BINDING for every future step. All command kinds implemented anywhere under packages/db/src.
 const KNOWN_LEDGER_COMMAND_KINDS = ["grant_credits", "quote_issue", "quote_renew", "promo_claim", "promo_outcome", "reservation_authorize", "reservation_dispatch", "reservation_release", "reservation_settle", "reservation_hold",
-  "refinement_skip", "refinement_restore", "refinement_pending", "refinement_unknown", "refinement_consume", "bundle_record_delivery", "bundle_open_refinements", "bundle_begin_closure", "bundle_close", "bundle_reopen"];
+  "refinement_skip", "refinement_restore", "refinement_pending", "refinement_unknown", "refinement_consume", "bundle_record_delivery", "bundle_open_refinements", "bundle_begin_closure", "bundle_close", "bundle_reopen", "reservation_hold_resolve", "promo_claim_decision"];
 const dbSrcFiles = () => readdirSync(join(root, "packages/db/src")).filter(f => f.endsWith(".ts"));
 
 test("ledger-promo exposes exactly the reviewed API (S4; a new export must be added here deliberately)", () => {
@@ -169,7 +181,8 @@ test("A4(3) for S5 (S10): no TypeScript file inserts into the authorization, pac
   const core = stripComments(readFileSync(join(root, "packages/db/src/ledger-core.ts"), "utf8"));
   assert.match(core, /FROM \$\{S\}\.\$\{fn\}\(/, "runDefinerCommand calls the function by name");
   assert.match(core, /DEFINER_FUNCTIONS|ledger_command_authorize/, "the reviewed function names are listed in ledger-core.ts");
-  for (const [file, fn] of [["ledger-reservations.ts", "ledger_command_authorize"], ["ledger-reservations.ts", "ledger_command_dispatch"], ["ledger-reservations.ts", "ledger_command_release"], ["ledger-settlement.ts", "ledger_command_settle"], ["ledger-settlement.ts", "ledger_command_hold"]] as const) {
+  for (const [file, fn] of [["ledger-reservations.ts", "ledger_command_authorize"], ["ledger-reservations.ts", "ledger_command_dispatch"], ["ledger-reservations.ts", "ledger_command_release"], ["ledger-settlement.ts", "ledger_command_settle"], ["ledger-settlement.ts", "ledger_command_hold"],
+    ["ledger-hold-resolution.ts", "ledger_command_resolve_hold"], ["ledger-hold-resolution.ts", "ledger_command_record_promo_decision"]] as const) {
     assert.match(readFileSync(join(root, "packages/db/src", file), "utf8"), new RegExp(`"${fn}"`), `${file} calls ${fn}`);
   }
 });
@@ -186,6 +199,19 @@ test("A4(1) for S10: every definer command function takes the wallet lock first,
     assert.ok(begin >= 0, `${fn} calls ledger_command_begin`);
     const before = body.slice(0, begin).replace(/--.*$/gm, "");
     assert.doesNotMatch(before, /\b(?:FROM|INTO|UPDATE)\s+vynvori_ledger\./i, `${fn} reads or writes no ledger table before the wallet lock`);
+  }
+});
+
+test("A4(1) for SA6: both attested command functions take the wallet lock first, through ledger_command_begin, before reading a reservation, claim or resolution", () => {
+  const sql = readFileSync(join(root, "packages/db/ledger-migrations/0012_hold_resolution.sql"), "utf8");
+  for (const fn of ["resolve_hold", "record_promo_decision"]) {
+    const start = sql.indexOf(`CREATE FUNCTION vynvori_ledger.ledger_command_${fn}(`);
+    assert.ok(start >= 0, fn);
+    const next = sql.indexOf("CREATE FUNCTION", start + 10);
+    const body = sql.slice(start, next === -1 ? undefined : next);
+    const begin = body.indexOf("vynvori_ledger.ledger_command_begin(");
+    assert.ok(begin >= 0, `${fn} calls ledger_command_begin`);
+    assert.doesNotMatch(body.slice(0, begin).replace(/--.*$/gm, ""), /\b(?:FROM|INTO|UPDATE)\s+vynvori_ledger\./i, `${fn} reads or writes no ledger table before the wallet lock`);
   }
 });
 
