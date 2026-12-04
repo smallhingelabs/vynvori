@@ -7,6 +7,7 @@
     { "file": "0001_support_schema.sql", "sha256": "0dcdd51094fd10e01e587a3cd68db311e9a723a68c8d91a3748bedc8c08edf8d" },
     { "file": "0002_staff_grants.sql", "sha256": "9d968ea7baac1a98955c86d46dc9a6d63e35b73cbc87fc091baaf6e44e255333" },
     { "file": "0003_cases.sql", "sha256": "e7dccdaac7fbfd440d34e89f65163fe2fc5df025fef138f4b6d6617f97124a88" },
+    { "file": "0004_policy_versions.sql", "sha256": "00b9e7a9490d172c0424b44b5e8902bdabc5c735dd34ac8f09d7aacd2519250e" },
     { "file": "0005_notifications.sql", "sha256": "4f15dd9871b3519b1320e57f7b3ed17d0f0d0687efe5b384b70947e0fcaa5565" }
   ]
 }

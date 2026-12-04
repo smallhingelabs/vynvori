@@ -4,9 +4,13 @@
 //
 // Each builder returns a quote PARSED with the strict public schema, so a contract change fails the suite instead of drifting.
 // Timestamps are the fixed marker instants of ./screens, not a clock and not an expiry policy.
-import { ConceptBundleQuoteV1Schema, PromoSinglePreviewQuoteV1Schema, type CustomerErrorCode } from "@vynvori/contracts";
 import {
-  SYNTHETIC_BUNDLE_MAX_HOLD_UNITS, SYNTHETIC_BUNDLE_QUOTED_UNITS, SYNTHETIC_WALLET_INSUFFICIENT_UNITS, SYNTHETIC_WALLET_SUFFICIENT_UNITS,
+  ConceptBundleQuoteV1Schema, FinalPremiumQuoteV1Schema, FinalStandardQuoteV1Schema, PromoSinglePreviewQuoteV1Schema, PublicOperationV3Schema,
+  type CustomerErrorCode, type PublicOperationV3,
+} from "@vynvori/contracts";
+import {
+  SYNTHETIC_BUNDLE_MAX_HOLD_UNITS, SYNTHETIC_BUNDLE_QUOTED_UNITS, SYNTHETIC_FINAL_MAX_HOLD_UNITS, SYNTHETIC_FINAL_QUOTED_UNITS,
+  SYNTHETIC_WALLET_INSUFFICIENT_UNITS, SYNTHETIC_WALLET_SUFFICIENT_UNITS,
 } from "./amounts";
 import { FIXTURE_INSTANT, FIXTURE_QUOTE_EXPIRES_AT, TERMS_NOT_APPROVED_VERSION } from "./screens";
 
@@ -73,4 +77,52 @@ export function buildPromoQuote(input: SamplePromoQuoteInput) {
     authorizationHint: { quoteId: input.quoteId, checkedAt: FIXTURE_INSTANT, canAuthorize: input.canAuthorize, reasonCodes: [...input.reasonCodes], quoteVersionId: input.quoteVersionId },
     offerKind: "promo_single_preview", directionId: input.directionId, finalRenderIncludedInThisPurchase: false, physicalGarmentIncluded: false,
   });
+}
+
+// ---------- the separate final (SM2b, ADR-0026 D5 items 10 to 12) ----------
+
+/** True when the sample wallet covers the sample final. The final is a separate quote and a separate hold from the bundle. */
+export const sampleWalletCoversFinal = (kind: SampleWalletKind): boolean => walletUnits(kind) >= SYNTHETIC_FINAL_QUOTED_UNITS;
+
+export type SampleFinalQuoteInput = Readonly<{
+  quoteId: string; quoteVersionId: string; tier: "standard" | "premium"; sourceVersionId: string; modelQualificationSnapshotId: string;
+  capabilitySnapshotId: string; pricePolicyVersion: string; wallet: SampleWalletKind; canAuthorize: boolean; reasonCodes: readonly CustomerErrorCode[];
+}>;
+
+/** The separate final quote (offerKind final_standard or final_premium). It carries the refinement-closure notice version the screen shows BEFORE consent. */
+export function buildFinalQuote(input: SampleFinalQuoteInput) {
+  const premium = input.tier === "premium";
+  return (premium ? FinalPremiumQuoteV1Schema : FinalStandardQuoteV1Schema).parse({
+    quoteId: input.quoteId, quoteVersionId: input.quoteVersionId, issuedAt: FIXTURE_INSTANT, expiresAt: FIXTURE_QUOTE_EXPIRES_AT,
+    pricePolicyVersion: input.pricePolicyVersion, capabilitySnapshotId: input.capabilitySnapshotId, creditsQuoted: SYNTHETIC_FINAL_QUOTED_UNITS, maxHoldUnits: SYNTHETIC_FINAL_MAX_HOLD_UNITS,
+    wallet: wallet(input.wallet), consentTextVersion: TERMS_NOT_APPROVED_VERSION,
+    included: [premium ? "premium_final_render" : "standard_final_render"], excluded: [premium ? "standard_final_render" : "premium_final_render", "personalized_garment", "printing", "shipping"],
+    authorizationHint: { quoteId: input.quoteId, checkedAt: FIXTURE_INSTANT, canAuthorize: input.canAuthorize, reasonCodes: [...input.reasonCodes], quoteVersionId: input.quoteVersionId },
+    offerKind: premium ? "final_premium" : "final_standard", sourceVersionId: input.sourceVersionId, modelQualificationSnapshotId: input.modelQualificationSnapshotId,
+    finalRenderIncludedInThisPurchase: true, physicalGarmentIncluded: false, paidTerms: paidTerms(),
+  });
+}
+
+export type SampleFinalOperationInput = Readonly<{
+  state: PublicOperationV3["state"]; operationId: string; quoteId: string; receiptId: string; releaseReceiptId: string; caseId: string | null; persistedVersionId: string | null;
+}>;
+
+/**
+ * One final operation as the customer sees it, with the customer receipt that goes with its state: reserved while it runs, settled only for a
+ * persisted delivery, released for a verified uncharged failure, held for review while the outcome is unknown or unsaved. Parsed with the strict
+ * schema; it carries no provider field.
+ */
+export function buildFinalOperation(input: SampleFinalOperationInput): PublicOperationV3 {
+  const base = { quoteId: input.quoteId, operationId: input.operationId, receiptId: input.receiptId }, caseId = input.caseId ?? "none";
+  switch (input.state) {
+    case "delivered":
+      return PublicOperationV3Schema.parse({ state: "delivered", operationId: input.operationId, persistedVersionId: input.persistedVersionId, receipt: { kind: "settled", ...base, heldUnits: 0, settledUnits: SYNTHETIC_FINAL_QUOTED_UNITS } });
+    case "verified_uncharged_failure":
+      return PublicOperationV3Schema.parse({ state: "verified_uncharged_failure", operationId: input.operationId, receipt: { kind: "released", ...base, receiptId: input.releaseReceiptId, releasedUnits: SYNTHETIC_FINAL_MAX_HOLD_UNITS, heldUnits: 0 } });
+    case "under_review":
+    case "remedy_required":
+      return PublicOperationV3Schema.parse({ state: input.state, operationId: input.operationId, caseId, receipt: { kind: "under_review", ...base, heldUnits: SYNTHETIC_FINAL_MAX_HOLD_UNITS, caseId } });
+    default:
+      return PublicOperationV3Schema.parse({ state: input.state, operationId: input.operationId, receipt: { kind: "reserved", ...base, heldUnits: SYNTHETIC_FINAL_MAX_HOLD_UNITS, settledUnits: 0 } });
+  }
 }

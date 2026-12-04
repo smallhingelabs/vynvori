@@ -44,14 +44,49 @@ export type StoredQuote = Readonly<{
 
 export type PromoOffer = Readonly<{ chosenDirectionId: string | null; quote: StoredQuote | null; claimId: string | null; operationId: string | null; versionId: string | null }>;
 
-/** One scripted operation: the promo (before authorization) or one of the three concept slots (SM2a). */
+/** One scripted operation: the promo (before authorization), one of the three concept slots (SM2a), an included refinement or a final (SM2b). */
 export type OperationRecord = Readonly<{
-  operationId: string; kind: "promo" | "concept"; outcome: ProviderOutcome; step: number;
+  operationId: string; kind: "promo" | "concept" | "refinement" | "final"; outcome: ProviderOutcome; step: number;
   /** Plane B status, moved only through canTransitionPlaneB. */
   planeB: PlaneBStatus; publicState: string; caseId: string | null; persistedVersionId: string | null; claimId: string | null;
   /** SM2a, concept operations only: the slot (1 to 3) and the Plane C command state of its hold (moved only through canTransitionPlaneCCommand). */
   slot?: 1 | 2 | 3; ledger?: PlaneCCommandState;
+  /** SM2b, refinements only: the included slot (1 or 2) and the version it starts from. A refinement holds and settles nothing: it has no `ledger`. */
+  ordinal?: 1 | 2; sourceVersionId?: string;
+  /** SM2b, finals only: the quote that was authorized, the version it renders, and whether this is the first final on an open package or a later, separately purchased revision. */
+  quoteId?: string; attemptKind?: FinalAttemptKind;
 }>;
+
+// ---------- SM2b: refinements, finals, history (ADR-0026 D5 items 9 to 12) ----------
+
+export type FinalAttemptKind = "first_final" | "later_revision";
+export type RefinementState = "available" | "skipped" | "pending" | "unknown" | "used" | "forfeited";
+/** One of the two included refinement slots. The customer projection (RefinementSlotV1) is derived from it; `sourceVersionId` of an open slot is the current selection. */
+export type RefinementRecord = Readonly<{
+  ordinal: 1 | 2; state: RefinementState; sourceVersionId: string | null; operationId: string | null; deliveredVersionId: string | null; closureCause: "final_delivered" | null;
+}>;
+export type FinalTier = "standard" | "premium";
+/** A final quote the customer was shown. `slotsDigest` binds it to the refinement states the closure disclosure described: if they change, the quote is stale. */
+export type StoredFinalQuote = Readonly<{
+  quoteId: string; quoteVersionId: string; tier: FinalTier; sourceVersionId: string; attemptKind: FinalAttemptKind; capabilitySnapshotId: string; pricePolicyVersion: string;
+  modelQualificationSnapshotId: string; slotsDigest: string;
+}>;
+/** A refinement or final version stored on a verified persisted delivery, in the order it was stored. Concepts and the promo preview are read from their operations. */
+export type StoredVersion = Readonly<{ versionId: string; parentVersionId: string; kind: "refinement" | "final"; operationId: string; ordinal: 1 | 2 | null }>;
+
+export type FinishRecord = Readonly<{
+  refinements: readonly [RefinementRecord, RefinementRecord];
+  /** The final quote on screen, or null. Consumed (set to null) when it is authorized. */
+  finalQuote: StoredFinalQuote | null;
+  /** Every final operation, oldest first. The next attempt's operation id and quote id derive from the count. */
+  finalOperationIds: readonly string[];
+  versions: readonly StoredVersion[];
+  /** Versions the customer saved or used (non-financial choices, never a receipt). */
+  savedVersionIds: readonly string[]; usedVersionId: string | null;
+}>;
+
+const openSlot = (ordinal: 1 | 2): RefinementRecord => ({ ordinal, state: "available", sourceVersionId: null, operationId: null, deliveredVersionId: null, closureCause: null });
+export const emptyFinish = (): FinishRecord => ({ refinements: [openSlot(1), openSlot(2)], finalQuote: null, finalOperationIds: [], versions: [], savedVersionIds: [], usedVersionId: null });
 
 /**
  * SM2a: the authorized 3+2 package. Exactly one slot per approved direction, allocated atomically on authorization. `state` is the internal
@@ -69,6 +104,8 @@ export type PackageSlot = Readonly<{ slot: 1 | 2 | 3; directionId: string; opera
 export type CaseRecord = Readonly<{
   caseId: string; kind: "financial_reconciliation" | "quality_issue" | "lost_capability" | "partial_bundle"; state: "open" | "under_review" | "remedy_pending" | "resolved";
   publicMessage: string; operationId: string | null;
+  /** SM2b: a case the customer opened (never a staff case), and the version it is about. Neither is part of the customer projection. */
+  origin?: "customer"; versionId?: string | null;
 }>;
 
 /** What a mock-only simulation control changed (revocation, price policy, top-up). Never reachable from a customer command. */
@@ -87,6 +124,8 @@ export type ProjectRecord = Readonly<{
   simulation: SimulationPatch;
   /** SM2a: the authorized package, or null until a bundle is authorized. */
   bundle: PackageRecord | null;
+  /** SM2b: the two included refinements, the final, the stored versions and the customer's non-financial choices. */
+  finish: FinishRecord;
 }>;
 
 /** One identity-bound promo entitlement claim (Plane C promo machine). A claim in `verified_uncharged_failure` is dead and does not count. */
@@ -95,7 +134,7 @@ export type PromoClaimRecord = Readonly<{ claimId: string; projectId: string; op
 export type EngineFailureCode =
   | "INVALID_COMMAND" | "NOT_FOUND" | "IDEMPOTENCY_CONFLICT" | "STALE_REVISION" | "WRONG_STAGE" | "RIGHTS_ACK_REQUIRED" | "DIRECTOR_UNAVAILABLE" | "PROMO_UNAVAILABLE"
   | "AUTH_REQUIRED" | "PLAN_NOT_APPROVED" | "PLAN_STALE" | "QUOTE_STALE" | "QUOTE_EXPIRED" | "INSUFFICIENT_CREDITS" | "CONCEPT_MODEL_UNQUALIFIED" | "STANDARD_FINAL_UNQUALIFIED"
-  | "DOWNSTREAM_USE_UNAVAILABLE" | "RIGHTS_INELIGIBLE" | "PROMO_ALREADY_USED" | "CLAIM_CONFLICT";
+  | "DOWNSTREAM_USE_UNAVAILABLE" | "RIGHTS_INELIGIBLE" | "PROMO_ALREADY_USED" | "CLAIM_CONFLICT" | "INCLUDED_REFINEMENT_UNAVAILABLE" | "PACKAGE_CLOSURE_PENDING";
 
 /** What the engine returns for every command. A screen is always a parsed StudioScreenV1 and never carries an internal field. */
 export type StudioResult =
@@ -133,7 +172,7 @@ export interface StudioStorePort {
 // ---------- handler plumbing shared by the engine modules ----------
 
 /** An optional read-only view of an earlier screen of the same project (doc 21 `?stage`). It never changes state. */
-export type ScreenView = "brief_review" | "director_review";
+export type ScreenView = "brief_review" | "director_review" | "concepts" | "refinement_1" | "refinement_2" | "final" | "history";
 
 /** What a handler sees. `claims` are this owner's promo claims, read once per command. */
 export type EngineContext = Readonly<{ scope: StudioScope; signedIn: boolean; scenario: Scenario | null; clock: Clock; claims: readonly PromoClaimRecord[] }>;
@@ -164,5 +203,5 @@ const NO_SIMULATION: SimulationPatch = Object.freeze({ capability: Object.freeze
 export const newProjectRecord = (projectId: string, scenarioId: string | null): ProjectRecord => ({
   schemaVersion: 1, projectId, revision: 0, scenarioId, stage: "brief_draft", brief: null, director: null, draft: null, approved: null, planRevision: 0,
   retiredPlanVersionIds: [], promo: { chosenDirectionId: null, quote: null, claimId: null, operationId: null, versionId: null }, bundleQuote: null,
-  operations: {}, cases: [], simulation: NO_SIMULATION, bundle: null,
+  operations: {}, cases: [], simulation: NO_SIMULATION, bundle: null, finish: emptyFinish(),
 });

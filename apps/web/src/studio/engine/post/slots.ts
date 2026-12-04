@@ -8,7 +8,7 @@
 import {
   canTransitionPlaneCBundle, planHasValidConceptSlotMapping, toCustomerPackageState,
   type ConceptCardV1, type ConceptSlotV1, type CustomerBundleFinancialSummaryV1, type CustomerErrorCode, type PackageStateV1, type PlaneCBundleState, type PublicOperationV3,
-  type RefinementSlotV1, type StudioRecoveryProjectionV1,
+  type StudioRecoveryProjectionV1,
 } from "@vynvori/contracts";
 import { bundleView, type SlotKind } from "../../fixtures/screens";
 import { deterministicId } from "../idempotency";
@@ -107,7 +107,7 @@ function reidentifyOperation(shape: Loose, operation: OperationRecord): Loose {
 
 export type BundleProjection = Readonly<{
   cards: readonly ConceptCardV1[]; operations: readonly PublicOperationV3[]; slots: readonly [ConceptSlotV1, ConceptSlotV1, ConceptSlotV1];
-  financials: CustomerBundleFinancialSummaryV1; deliveredCount: 0 | 1 | 2 | 3; packageState: PackageStateV1; refinements: readonly [RefinementSlotV1, RefinementSlotV1] | readonly [];
+  financials: CustomerBundleFinancialSummaryV1; deliveredCount: 0 | 1 | 2 | 3; packageState: PackageStateV1;
   /** The standing customer code the slots call for, or null. A rejected command's own code wins over it. */
   errorCode: CustomerErrorCode | null; recovery: StudioRecoveryProjectionV1 | null;
 }>;
@@ -139,8 +139,6 @@ export function bundleProjection(record: ProjectRecord): BundleProjection {
   const plan = { kind: "bundle_authorized" as const, planVersionId: approved.planVersionId, approvalHash: approved.approvalHash, directions: approved.directions, conceptSlots: slots };
   if (!planHasValidConceptSlotMapping(plan as unknown as Parameters<typeof planHasValidConceptSlotMapping>[0])) throw new Error("Concept slots must map one to one onto the approved directions");
 
-  const open = bundle.state === "open_for_refinements";
-  const refinements = (open ? [1, 2].map(ordinal => ({ state: "available", ordinal, packageId: bundle.packageId, sourceVersionId: bundle.selectedVersionId })) : []) as unknown as BundleProjection["refinements"];
   const states = new Set(operations.map(operation => operation.publicState)), persistenceFailed = operations.some(operation => operation.publicState === "under_review" && operation.outcome === "persistence_failed");
   const errorCode: CustomerErrorCode | null = persistenceFailed ? "ARTIFACT_PERSISTENCE_UNCONFIRMED" : states.has("under_review") ? "PROVIDER_OUTCOME_UNKNOWN" : states.has("remedy_required") ? "CONCEPT_MODEL_UNQUALIFIED" : null;
   const routeCase = held.find(operation => operation.publicState === "remedy_required");
@@ -149,6 +147,6 @@ export function bundleProjection(record: ProjectRecord): BundleProjection {
     customerMessage: "The concept route is unavailable. Your operations and holds are kept, a case is open, and nothing is retried blindly.",
   } as unknown as StudioRecoveryProjectionV1) : null;
   return {
-    cards, operations: cards.map(card => card.operation as PublicOperationV3), slots, financials, deliveredCount: view.deliveredCount, packageState: toCustomerPackageState(bundle.state), refinements, errorCode, recovery,
+    cards, operations: cards.map(card => card.operation as PublicOperationV3), slots, financials, deliveredCount: view.deliveredCount, packageState: toCustomerPackageState(bundle.state), errorCode, recovery,
   };
 }
