@@ -110,8 +110,8 @@ function isOutcomeUnknown(error: unknown): boolean {
   if (typeof (error as { severity?: unknown }).severity === "string") return classifyStatementFailure(error) === "unknown";
   return connectionErrors.has(error); // no server report at all: the client cannot know what the server did
 }
-/** The stable SQLSTATEs the 0008 command functions RAISE (fixed messages, never caller text). Anything else keeps the generic mapping below. */
-const DEFINER_FAILURES: Readonly<Record<string, LedgerFailureCode>> = Object.freeze({ VY001: "NOT_FOUND", VY002: "IDEMPOTENCY_CONFLICT", VY003: "INVALID_TRANSITION", VY004: "INVALID_INPUT", VY005: "EVIDENCE_INVALID" });
+/** The stable SQLSTATEs the definer command functions (0008, 0009, 0011) RAISE (fixed messages, never caller text). Anything else keeps the generic mapping below. */
+const DEFINER_FAILURES: Readonly<Record<string, LedgerFailureCode>> = Object.freeze({ VY001: "NOT_FOUND", VY002: "IDEMPOTENCY_CONFLICT", VY003: "INVALID_TRANSITION", VY004: "INVALID_INPUT", VY005: "EVIDENCE_INVALID", VY006: "DUPLICATE_CAUSE" });
 function mapDefinite(error: unknown): LedgerError {
   if (error instanceof LedgerError || error instanceof LedgerBusinessRejection) return error as LedgerError;
   const { code, constraint } = typeof error === "object" && error !== null ? (error as { code?: unknown; constraint?: unknown }) : {};
@@ -271,11 +271,11 @@ export async function runLedgerCommand(db: LedgerDb, spec: LedgerCommandSpec, ca
 
 // ---- definer commands (0008, ADR-0021 S10) ------------------------------------------------------------------------------
 
-/** The definer-owned command functions: the five of migration 0008 and the two evidence commands of 0009. Only these names can ever reach SQL through runDefinerCommand. */
+/** The definer-owned command functions: the five of migration 0008, the two evidence commands of 0009 and the two promo commands of 0011. Only these names can ever reach SQL through runDefinerCommand. */
 export type DefinerCommandFunction = "ledger_command_authorize" | "ledger_command_dispatch" | "ledger_command_release" | "ledger_command_settle" | "ledger_command_hold"
-  | "ledger_command_record_close_request" | "ledger_command_record_delivery";
+  | "ledger_command_record_close_request" | "ledger_command_record_delivery" | "ledger_command_promo_claim" | "ledger_command_promo_outcome";
 const DEFINER_COMMAND_FUNCTIONS: ReadonlySet<string> = new Set<DefinerCommandFunction>(["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_release", "ledger_command_settle", "ledger_command_hold",
-  "ledger_command_record_close_request", "ledger_command_record_delivery"]);
+  "ledger_command_record_close_request", "ledger_command_record_delivery", "ledger_command_promo_claim", "ledger_command_promo_outcome"]);
 export interface DefinerCommandResult { readonly commandId: string; readonly replayed: boolean }
 
 /**
@@ -290,7 +290,7 @@ export interface DefinerCommandResult { readonly commandId: string; readonly rep
  * (same as runLedgerCommand): once a key is recorded, its effect is never applied twice.
  */
 export async function runDefinerCommand(db: LedgerDb, fn: DefinerCommandFunction, args: readonly unknown[], options: LedgerCommandOptions = {}): Promise<DefinerCommandResult> {
-  if (!DEFINER_COMMAND_FUNCTIONS.has(fn) || !Array.isArray(args) || args.length < 1 || args.length > 8) throw new LedgerError("INVALID_INPUT");
+  if (!DEFINER_COMMAND_FUNCTIONS.has(fn) || !Array.isArray(args) || args.length < 1 || args.length > 9) throw new LedgerError("INVALID_INPUT");
   const lockMs = options.lockTimeoutMs === undefined ? LOCK_TIMEOUT_MS : Math.min(LOCK_TIMEOUT_MS, assertPositiveUnits(options.lockTimeoutMs));
   const placeholders = args.map((_, index) => `$${index + 1}`).join(", ");
   const conn = await acquire(db);
