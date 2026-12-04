@@ -295,7 +295,8 @@ BEGIN
   SELECT a.attempt_no, a.state, a.reason_code INTO v_no, v_state, v_reason
     FROM vynvori_support.notification_attempts a WHERE a.notice_id = NEW.notice_id ORDER BY a.attempt_no DESC LIMIT 1;
   IF NEW.attempt_no <> COALESCE(v_no, 0) + 1 OR NOT vynvori_support.support_notice_attempt_edge_ok(v_state, NEW.state) THEN
-    RAISE EXCEPTION 'an attempt continues the delivery log of its notice' USING ERRCODE = 'integrity_constraint_violation';
+    -- serialization_failure, not an integrity error: two dispatchers that both read the same last attempt meet here, and the loser is told to start again (the command maps it to CONFLICT).
+    RAISE EXCEPTION 'an attempt continues the delivery log of its notice' USING ERRCODE = 'serialization_failure';
   END IF;
   IF (NEW.reason_code = 'claimed' AND v_state IS NOT NULL AND v_state <> 'not_configured')
      OR (NEW.reason_code = 'retry_claimed' AND (v_state IS DISTINCT FROM 'failed' OR v_reason IS DISTINCT FROM 'transport_rejected'))
@@ -453,7 +454,7 @@ BEGIN
   BEGIN
     INSERT INTO vynvori_support.notification_attempts(attempt_id, notice_id, attempt_no, state, reason_code)
       VALUES (pg_catalog.gen_random_uuid(), p_notice_id, COALESCE(v_no, 0) + 1, p_state, p_reason);
-  EXCEPTION WHEN unique_violation THEN
+  EXCEPTION WHEN unique_violation OR serialization_failure THEN
     RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'CONFLICT');
   END;
   RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'attemptNo', COALESCE(v_no, 0) + 1, 'state', p_state);

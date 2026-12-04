@@ -19,11 +19,11 @@ test("support plan loads, pins the reviewed SQL and lists 0001 (schema), 0002 (s
 });
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here (the planSha256 argument alone is circular).
-const GOLDEN_PLAN_JSON_SHA256 = "39165639dae835c2c780b0e3bee57e7433721475646af152a7f78ef19d90e300";
+const GOLDEN_PLAN_JSON_SHA256 = "b969aeadb0f83566ef490c41942fdd49003902a94d1187273153497cf0637a6a";
 const GOLDEN_0001_SQL_SHA256 = "0dcdd51094fd10e01e587a3cd68db311e9a723a68c8d91a3748bedc8c08edf8d";
 const GOLDEN_0002_SQL_SHA256 = "9d968ea7baac1a98955c86d46dc9a6d63e35b73cbc87fc091baaf6e44e255333";
 const GOLDEN_0003_SQL_SHA256 = "e7dccdaac7fbfd440d34e89f65163fe2fc5df025fef138f4b6d6617f97124a88";
-const GOLDEN_0005_SQL_SHA256 = "0872c26acd42909981ae97e17bb6ae492781b9508e9be75a8052f01c2dd8584d";
+const GOLDEN_0005_SQL_SHA256 = "b2d478c22a26a52d00e9ae802b10b2aca8e84756794cc16b72e72102e8aa0b8f";
 const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 test("golden digests pin plan.json and 0001 independently of the loader", () => {
   assert.equal(sha(join(planDir, "plan.json")), GOLDEN_PLAN_JSON_SHA256);
