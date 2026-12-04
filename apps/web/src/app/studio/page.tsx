@@ -5,12 +5,30 @@ import { HOUSE_ART } from "@/components/home/tee";
 import { LinkButton } from "@/components/link-button";
 import { Button } from "@/components/ui/button";
 import { publicPageMetadata } from "@/lib/seo/metadata";
+import { GOLDEN_SCREENS } from "@/studio/fixtures";
+import { SimulationFrame } from "@/studio/frame";
+import { EntryScreen } from "@/studio/screens/entry";
+import "@/studio/screens/entry.css";
+import { studioMockSettings } from "@/studio/settings";
 export const metadata: Metadata = publicPageMetadata("/studio");
+// The M6a mock switch is read per request, so a build never freezes it open or closed. With the switch closed (every deployment) the page below is
+// the same closed preview as before and its HTML is unchanged.
+export const dynamic = "force-dynamic";
 
 const Crops = () => <><i className="crop c1" aria-hidden="true" /><i className="crop c2" aria-hidden="true" /><i className="crop c3" aria-hidden="true" /><i className="crop c4" aria-hidden="true" /></>;
 
-// ST entry. Generation, briefs, sign-in and packages are all closed; the three studies below are house art, never generated output.
+// ST-00. Closed (the default): the preview below. Open (M6A_STUDIO_MOCK, local and CI only): the simulated entry screen from the golden fixture.
 export default function Studio() {
+  const brand = activeBrand();
+  if (!studioMockSettings(process.env, brand).open) return <ClosedPreview />;
+  const shopHref = brand.navigation.main.find(item => item.label === "Shop")?.href;
+  return <SimulationFrame>
+    <div className="studio-surface st-page"><EntryScreen screen={GOLDEN_SCREENS["ST-00"]!} shopHref={shopHref} /></div>
+  </SimulationFrame>;
+}
+
+// Generation, briefs, sign-in and packages are all closed; the three studies below are house art, never generated output.
+function ClosedPreview() {
   // The sample studies are always house art, never generated output. A brand with a catalogue shows its own prints.
   const prints = activeBrand().catalogue?.skins.filter(part => part.retiredIn === undefined).slice(-3).reverse() ?? null;
   const lead = prints?.[0];
