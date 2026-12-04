@@ -32,6 +32,18 @@ export const CASE_COMMANDS = [
 ] as const;
 export const CASE_TABLES = ["support_cases", "case_events", "case_evidence", "case_assignments", "case_intake_keys"] as const;
 
+/** SA5 (migration 0005). The case-event trigger writes the outbox as the function owner, so the rollout MUST grant the owner these tables or every case command fails closed. */
+export const NOTICE_TABLES = ["support_outbox", "notification_attempts"] as const;
+/** The six SECURITY DEFINER notice commands the runtime role may execute (SA5). */
+export const NOTICE_COMMANDS = [
+  "support_notice_enqueue(uuid,integer,text,text,bigint,bigint,bigint)",
+  "support_notice_attempt_record(uuid,text,text,integer)",
+  "support_notice_pending(boolean,integer,integer)",
+  "support_notice_customer_list(uuid,uuid,text,uuid,integer)",
+  "support_notice_staff_log(uuid,uuid,text,text)",
+  "support_notice_find_stale(timestamptz,integer,integer)",
+] as const;
+
 export interface CaseRoles { readonly definer: string; readonly runtime: string; readonly writer: string; readonly all: readonly string[] }
 export const newCaseRoles = (): CaseRoles => {
   const suffix = randomBytes(6).toString("hex");
@@ -46,6 +58,9 @@ export async function prepareCaseRuntime(admin: Client, roles: CaseRoles) {
   for (const role of [roles.runtime, roles.writer, roles.definer]) await admin.query(`GRANT USAGE ON SCHEMA vynvori_support TO ${q(role)}`);
   await admin.query(`GRANT USAGE ON SCHEMA vynvori_identity TO ${q(roles.definer)}`);
   await admin.query(`GRANT SELECT, INSERT, UPDATE ON ${CASE_TABLES.map(table => "vynvori_support." + table).join(", ")} TO ${q(roles.definer)}`);
+  // 0005 may be rolled back inside a test (the 0003 rollback tests do): grant on the notice tables only while they exist.
+  const noticeTables = (await admin.query("SELECT to_regclass('vynvori_support.support_outbox') IS NOT NULL AS present")).rows[0].present as boolean;
+  if (noticeTables) await admin.query(`GRANT SELECT, INSERT ON ${NOTICE_TABLES.map(table => "vynvori_support." + table).join(", ")} TO ${q(roles.definer)}`);
   await admin.query(`GRANT SELECT, INSERT ON vynvori_support.staff_grants, vynvori_support.staff_grant_events, vynvori_support.staff_audit TO ${q(roles.definer)}`);
   await admin.query(`GRANT REFERENCES ON vynvori_identity.profiles TO ${q(roles.definer)}`);
   await admin.query(`GRANT SELECT ON vynvori_support.support_cases TO ${q(roles.writer)}`); // the writer may read, and still may not write
@@ -53,7 +68,7 @@ export async function prepareCaseRuntime(admin: Client, roles: CaseRoles) {
   const functions = (await admin.query(`SELECT p.oid::regprocedure::text AS sig FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE n.nspname = 'vynvori_support' AND NOT (has_function_privilege('public', p.oid, 'EXECUTE') AND p.provolatile IN ('i','s') AND p.prorettype <> 'trigger'::regtype)`)).rows as { sig: string }[];
   for (const { sig } of functions) await admin.query(`ALTER FUNCTION ${sig} OWNER TO ${q(roles.definer)}`);
-  for (const command of CASE_COMMANDS) await admin.query(`GRANT EXECUTE ON FUNCTION vynvori_support.${command} TO ${q(roles.runtime)}`);
+  for (const command of noticeTables ? [...CASE_COMMANDS, ...NOTICE_COMMANDS] : CASE_COMMANDS) await admin.query(`GRANT EXECUTE ON FUNCTION vynvori_support.${command} TO ${q(roles.runtime)}`);
   return functions.length;
 }
 export async function dropCaseRoles(admin: Client, roles: CaseRoles) {

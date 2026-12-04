@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
+import type { NotificationTransportPort, SupportNotificationIntentV1 } from "@vynvori/contracts/support-internal";
 import { addCustomerEvidence, addStaffEvidence, assignCase, openCustomerCase, openSystemCase, transitionCase, type CaseCommandResult } from "../src/support-cases";
+import { dispatchPendingNotices, enqueueNotice, type DispatchOutcome } from "../src/support-notifications";
 import { STORE, TEST_LIMITS, dropCaseRoles, insertProfile, newCaseRoles, poolAsRole, prepareCaseRuntime, seedStaff } from "./support-cases-fixture";
 import { dropSupport, freshSupport, poolBudget, supportTarget } from "./support-fixture";
 
@@ -141,6 +143,65 @@ test("concurrent case commands keep one case per fact, one winner per revision a
       assert.deepEqual(await invariants(), []);
     });
 
+    // ---- SA5: notices (ADR-0027 D9) --------------------------------------------------------------------------------------------------------
+    const noticeInvariants = async () => (await admin.query("SELECT v_case_id, v_invariant FROM vynvori_support.support_notice_invariant_violations()")).rows;
+    const BRANDS = { [STORE]: { brandName: "Vynvori" } };
+
+    await t.test("a duplicate intake raced by many requests leaves exactly one notice, in the same transaction as the one opened event", async () => {
+      const owner = await insertProfile(admin), intakeKey = "notice-" + randomUUID();
+      const results = await Promise.all(Array.from({ length: RACERS }, () => openCustomerCase(db, { ownerProfileId: owner, storefrontId: STORE, subjectRef: "op-notice-1", intakeKey })));
+      assert.ok(results.every(result => result.ok), codes(results).join(","));
+      const more = await Promise.all(Array.from({ length: RACERS }, () => openCustomerCase(db, { ownerProfileId: owner, storefrontId: STORE, subjectRef: "op-notice-1", intakeKey: "other-" + randomUUID() })));
+      assert.ok(more.every(result => result.ok), codes(more).join(","));
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support.support_outbox WHERE recipient_profile_id=$1", [owner])).rows[0].n, 1, "one case, one event, one notice");
+      assert.deepEqual(await noticeInvariants(), []);
+    });
+
+    await t.test("many components enqueueing the same notice at once write one row; the others replay it", async () => {
+      const caseId = await fresh("op-notice-2");
+      const review = await transitionCase(db, { actorProfileId: staff.support, caseId, storefrontId: STORE, toState: "under_review", expectedRevision: 1, reasonCode: "synthetic_review", commandKey: key() }); assert.ok(review.ok);
+      const closed = await transitionCase(db, { actorProfileId: staff.decider, caseId, storefrontId: STORE, toState: "resolved_upheld", expectedRevision: 2, reasonCode: "synthetic_close", commandKey: key() }); assert.ok(closed.ok);
+      const results = await Promise.all(Array.from({ length: RACERS }, () => enqueueNotice(db, { caseId, eventSeq: 3, templateKey: "case_remedied", actor: "case-closer" })));
+      assert.ok(results.every(result => result.ok), JSON.stringify(results.filter(result => !result.ok)));
+      const ok = results.filter((result): result is Extract<typeof result, { ok: true }> => result.ok);
+      assert.equal(new Set(ok.map(result => result.noticeId)).size, 1, "one notice id");
+      assert.equal(ok.filter(result => !result.replayed).length, 1, "exactly one writer");
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support.support_outbox WHERE case_id=$1 AND template_key='case_remedied'", [caseId])).rows[0].n, 1);
+      assert.deepEqual(await noticeInvariants(), []);
+    });
+
+    await t.test("many dispatchers racing over every pending notice claim each one once: the transport is called once per notice and each log reads claimed then sent", async () => {
+      for (let index = 0; index < 4; index++) await fresh("op-notice-3-" + index);
+      const delivered: SupportNotificationIntentV1[] = [];
+      const transport: NotificationTransportPort = { deliver: async intent => { delivered.push(intent); return { state: "sent" }; } };
+      const total = (await admin.query("SELECT count(*)::int AS n FROM vynvori_support.support_outbox")).rows[0].n as number;
+      const reports = await Promise.all(Array.from({ length: RACERS }, () => dispatchPendingNotices(db, { transport, brands: BRANDS, limit: 1000 })));
+      assert.ok(reports.every(report => report.code === "OK"), reports.map(report => report.code).join(","));
+      assert.equal(delivered.length, total, "exactly one delivery per notice, however many dispatchers ran");
+      assert.equal(new Set(delivered.map(intent => intent.caseId + ":" + intent.eventSeq + ":" + intent.templateKey)).size, total);
+      const outcomes = reports.flatMap(report => report.outcomes.map(outcome => outcome.outcome as DispatchOutcome));
+      assert.equal(outcomes.filter(outcome => outcome === "sent").length, total, "every notice was sent by exactly one dispatcher");
+      assert.ok(outcomes.every(outcome => outcome === "sent" || outcome === "skipped"), "a lost race is skipped, never an error: " + [...new Set(outcomes)].join(","));
+      const logs = (await admin.query("SELECT notice_id, string_agg(state || '/' || reason_code, ',' ORDER BY attempt_no) AS log FROM vynvori_support.notification_attempts GROUP BY notice_id")).rows as { log: string }[];
+      assert.equal(logs.length, total); assert.ok(logs.every(row => row.log === "queued/claimed,sent/sent_by_transport"), logs.map(row => row.log).join(" | "));
+      assert.deepEqual(await dispatchPendingNotices(db, { transport, brands: BRANDS, limit: 1000 }), { code: "OK", outcomes: [] });
+      assert.deepEqual(await noticeInvariants(), []);
+    });
+
+    await t.test("case commands racing a dispatcher never leave an event without its notice", async () => {
+      const caseId = await fresh("op-notice-4");
+      const stop = { value: false };
+      const dispatching = (async () => { while (!stop.value) await dispatchPendingNotices(db, { brands: BRANDS, limit: 1000 }); })();
+      try {
+        const results = await Promise.all(Array.from({ length: RACERS }, (_, index) => index % 2 === 0
+          ? transitionCase(db, { actorProfileId: staff.support, caseId, storefrontId: STORE, toState: "under_review", expectedRevision: 1, reasonCode: "synthetic_race", commandKey: key() })
+          : addStaffEvidence(db, { actorProfileId: staff.support, caseId, storefrontId: STORE, kind: "staff_note", body: "note " + index, commandKey: key() }, TEST_LIMITS)));
+        assert.ok(results.some(result => result.ok));
+      } finally { stop.value = true; await dispatching; }
+      assert.deepEqual(await noticeInvariants(), [], "notice and event commit together or not at all");
+    });
+
+    assert.deepEqual(await noticeInvariants(), []);
     assert.deepEqual(await invariants(), []);
     assert.ok(!(await admin.query("SELECT 1 FROM pg_locks WHERE NOT granted")).rows.length, "no lock wait is left behind");
   } finally {
