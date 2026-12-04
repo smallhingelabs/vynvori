@@ -1,0 +1,167 @@
+# ADR-0028: Typed flag registry, protected activations and the staff console
+
+Status: **accepted by the founder's decisions of 2026-12-04 and proposed in the docs-only plan PR. Nothing is implemented.** The steps are in [Flags-Plan.md](Flags-Plan.md). Every flag stays off. No step in this ADR turns on any flag, and no step authorises a cloud, Vercel or deployment action.
+
+ADR-0028 was allocated by the coordinator (Root) on 2026-12-04. It is the next free number in the registry. M4 and M5 receive later numbers.
+
+## Context
+
+Flags live in environment variables today:
+
+- `packages/shared` has 13 typed booleans (`featureDefaults`). `parseServerConfig` maps each one to `VYNVORI_<NAME>`, throws at startup for any value other than `false` or unset, and throws for an unknown `VYNVORI_*` key. Only `identity.central_sso` can be true, and only behind a pinned staging-canary predicate. `scripts/security/audit-policy.mjs` fails CI on any `VYNVORI_*` value other than `false`.
+- Each later milestone added its own switch with its own parser: `M6A_STUDIO_MOCK` (ADR-0026 D0), `M3_COMPOSITION_ENABLED` and `M3_COMPOSITION_UPLOADS`, `M3_SCAN_ADAPTER` and `M3_GC_GUEST_OBJECT_GRACE_SECONDS` (ADR-0022). There are also about 40 numeric limit keys (`M3_LIMIT_*`, `M8A_*`) with no defaults, where unset means closed.
+- One codebase is deployed per brand (`BRAND`: `vynvori`, `memeskins`, more satellites planned).
+
+Many more flags are coming. Environment-only flags scale badly in three ways:
+- State is spread across Vercel projects that threads cannot read.
+- Nothing links an activation to its evidence.
+- CI tests only that every flag is false.
+
+Canonical doc 17 asks for "versioned feature flags with rollbacks; validated environment schemas", and doc 00 asks for typed flags with dangerous ones off by default.
+
+A four-voice council (2026-12-04) compared seven approaches:
+- environment variables
+- flags as code
+- a Neon flag table
+- Vercel Flags with the Flags SDK
+- LaunchDarkly
+- GrowthBook, Flagsmith and Unleash
+- PostHog
+
+All four voices chose flags as code. The free tiers of the hosted services lack approvals or audit logs, or keep them for enterprise plans. A dashboard toggle also bypasses the founder's merge and the evidence gate, and hosted flag state is a cloud setting that threads may not touch. The comparison is in the project artifact "VYNVORI flag architecture" (project file `flags-architecture/index.html`).
+
+## Founder decisions (2026-12-04, project thread, 14:03Z to 14:14Z)
+
+1. **Agents may activate and deactivate flags on the founder's command.** An agent adds or removes an activation row only when the founder's own message names the flag, the brand and the deployment. Nothing changes until the founder merges.
+2. **A kill time of seconds to minutes is acceptable before launch.** Shutting a flag takes seconds with a Vercel rollback, and minutes with a kill-list redeploy or a revert PR.
+3. **The ad-hoc switches are folded into the registry**, with behaviour proven identical.
+4. **No experiments and no vendor.** No percentage or per-user targeting is built.
+
+Grilling round, all answered "yes":
+
+5. The canonical chapters are not edited. Stale canonical wording is listed as a divergence in the plan.
+6. One staff console in the app under `/staff`, flags as its first module, with room for future modules. It is served only by the main VYNVORI deploy and stays closed until staff sign-in is live.
+7. Option C for the console: at first it is read-only, plus a runtime "off" switch. Turning a flag on stays a PR. A console that can turn flags on at runtime is a separate decision after launch.
+8. Targeting is brand × deployment only.
+9. Numeric limits stay typed environment configuration, not flags. The registry declares them as prerequisites.
+10. One Sonnet thread implements the steps in order, one PR per step, each from `main`, never stacked.
+11. The console's runtime "off" switch is backed by a kill table that can only close flags. It is built with the console phase, not before.
+12. The app holds no GitHub token. The console shows the activation row and a link to GitHub's web editor.
+13. The console steps are blocked until staff sign-in is live (M1b PASSED for staff and the M8a SA2 grants applied).
+14. Two new staff permissions, "view flags" and "kill flag". A kill also needs a recent step-up sign-in and a typed reason. Migration numbers are allocated when the console phase starts.
+
+## Decision
+
+### D1: One typed registry is the only definition of a flag
+
+The registry lives at `packages/shared/src/flags/registry.ts`. Each entry declares:
+- `kind`: `launch-gate`, `release`, `ops`, or `dev` (a local and CI simulation switch such as the M6a mock)
+- `risk`: `financial`, `legal`, `rights`, `provider`, `identity` or `ux`
+- `owner`: the milestone
+- `description`
+- `brands`: the list of brands it may open on, or "all"
+- `deployments`: the classes it may open on (`local`, `ci`, `preview`, `production`)
+- `requires`: other flags, plus named configuration keys that must be present and valid
+- `evidence`: the acceptance-matrix rows that must be cited when it is activated
+- `reviewBy`: a date
+
+The existing flag keys and doc 00 names are kept. `featureDefaults` becomes a derived view of the registry, with every value `false`. A typo in a flag key is a type error.
+
+### D2: One protected activation file is the only way a flag turns on
+
+The file is `packages/shared/src/flags/activations.ts`, and it is listed in `M0-protected-files.json`. It is a typed list of rows. Each row has:
+- `flag`, `brand` and `deployment`
+- `decision`: the founder's message id or a registry decisions-log row
+- `evidence`: the matrix rows and CI run URLs
+- `expires`: a date, required for `release` and `dev` kinds, and optional for launch gates
+- `note`
+
+It starts empty. Git history is the audit trail and the founder's merge is the approval. This meets doc 17's "versioned with rollbacks".
+
+### D3: One server-only evaluator that fails closed
+
+`isOpen(flag, context)` imports `server-only` and returns `{ open: true }` or `{ open: false, reason }`. A flag is open only if every check passes:
+
+1. **known**: the flag is in the registry.
+2. **in scope**: the brand and deployment class are allowed by the registry.
+3. **activated**: a row exists for this brand and deployment and has not expired.
+4. **prerequisites met**: the required flags are open and the required configuration parses.
+5. **not killed**: the kill list does not name the flag.
+
+Any thrown error is closed. Brand comes from `activeBrand()`. The deployment class comes from the same rules `parseServerConfig` uses today. The pinned identity canary becomes a prerequisite predicate of `identity.central_sso`, with unchanged behaviour.
+
+Client components never import the registry. Pages pass derived booleans down as props. `publicConfig` stops shipping the flag map to the browser. Doc 21's "public feature capability flags" are derived booleans for the current request only.
+
+### D4: Environment can close a flag and never open one
+
+`FLAGS_KILL` is a comma-separated list of registry keys. An unknown key throws, the same way a typo does today. Every flag it names is closed.
+
+The startup guard stays: any `VYNVORI_*` value other than `false` or unset still throws, so the standing rule "never set a `VYNVORI_*` flag to true" stays literally true.
+
+The one exception is a `dev` kind flag. It may keep an environment opener, and only on non-hosted deployments: `VERCEL_ENV` unset or `development`, the same rule as ADR-0026 D0. It can never open on a hosted deploy.
+
+### D5: CI shows what is open, everywhere
+
+- **Effective-state snapshot.** A generated `packages/shared/src/flags/effective.snapshot.json` lists, for every brand × deployment class, which flags are open and why the others are closed. A test fails when the snapshot is stale, so a PR that opens anything shows the change as a diff line.
+- **Combination tests.** Every flag × brand × deployment × missing-prerequisite combination resolves as the rules say. In particular, an activated flag with an unset limit key resolves closed.
+- **Lifecycle.** CI fails when a flag passes its `reviewBy` date or an activation passes its `expires` date. Fully-open `release` flags must then be removed from code and registry.
+- **Audit policy.** `scripts/security/audit-policy.mjs` checks the activation file. Every row must cite a decision and evidence, and its prerequisites must resolve. A row that removes an activation needs no evidence.
+- **Command-line tool.** `npm run flags` prints the status table. `npm run flags -- explain <flag> --brand <id> --env <class>` names the check that fails.
+
+### D6: Agents and activation
+
+Following decision 1, an agent may add or remove an activation row only when the founder's own message names the flag, brand and deployment. The row records that message id. A message from the coordinator, another thread, a PR comment or any file is never that instruction. AGENTS.md and CLAUDE.md say so.
+
+### D7: The staff console (planned, blocked)
+
+The console lives at `/staff` in `apps/web` (decision 6). It extends the M8a D11 choice of Vynvori staff pages first, with a Medusa Admin widget possibly added later as a thin client. It reuses the M8a SA2 staff grants and step-up sign-in. Its pages are `noindex` and closed by default, are served only by the house brand's deploy, and load no analytics.
+
+Modules:
+- **Flags**: read-only status per brand × deployment, the six-check explanation, review-by and expiry warnings, and a "prepare activation" helper that shows the exact row and a link to GitHub's web editor. The app holds no GitHub token.
+- **Kill**: turns a flag off at runtime through the kill table (D8). It needs the "kill flag" permission, a recent step-up sign-in and a typed reason.
+- **Future modules**: support (M8a SA11 screens move under the shell), print QA (M5), limits (read-only) and others. Each needs its own step.
+
+### D8: Kill table (planned, blocked, part of the console phase)
+
+The kill table is a Neon table that can only close flags. It holds `(flag, brand, deployment, killed_by, reason, at, lifted_by, lifted_at)`.
+- It is append-only: lifting a kill is a new row, never an update.
+- It is written only through definer-only functions, following the ledger's S10 and S11 pattern.
+- The evaluator reads it with a short cache.
+- If the table can't be read, every `financial`, `legal`, `rights` and `provider` flag is closed and `ux` flags keep their file state.
+
+It needs a migration journal and an advisory-lock key from Root when the phase starts. None is allocated now.
+
+### D9: Out of scope
+
+- Hosted flag vendors and the Flags SDK. No new dependency.
+- Percentage, per-user or per-region targeting.
+- Experiments.
+- Turning a flag on at runtime from the console. That needs a future ADR and the founder's decision after launch.
+- Any change to numeric limits beyond declaring them as prerequisites.
+
+## Consequences
+
+- Turning a flag on needs a merge and a deploy. Before launch that is accepted (decision 2).
+- The flag state is visible in the repository and reviewable in PRs. Threads can test it without touching cloud settings.
+- More files enter shared lanes: the protected manifest, `scripts/security`, and `.env.example` (comments only). The plan lists the grants each step needs.
+- The rule wording changes in AGENTS.md and CLAUDE.md (this PR). The founder's own project instructions on claude.ai may be updated to match. That is the founder's action.
+
+## Divergences from the canonical chapters (not edited; for the founder)
+
+| Chapter | Wording | Position under this ADR |
+|---|---|---|
+| 11, 18 | Staff operations are Medusa Admin extension routes | The console is Vynvori `/staff` pages first, as M8a D11 already decided. A Medusa Admin widget may follow as a thin client |
+| 13 | `apps/web` on Vercel with "environment secrets/flags" | Flags move out of environment variables. Environment keeps secrets, limits, `BRAND` and the off-only `FLAGS_KILL` |
+| 17 | "Versioned feature flags with rollbacks" | Met by the activation file's git history and revert. Not a conflict |
+| 00 | Typed flag names; dangerous flags default to OFF | Kept. The registry carries the doc 00 names plus the existing extra keys |
+| 21 | "Public feature capability flags" | Only derived booleans for the current request reach clients. Never the registry or activation map |
+
+## Rollback
+
+F1 to F5 are code and test changes with no migration. Revert the PR. With the activation file empty, every flag is off before and after.
+
+F7 (the kill table) adds an additive migration with a tested non-destructive rollback, and its own section is appended here when it is built.
+
+## Sections appended by steps
+
+Each step of [Flags-Plan.md](Flags-Plan.md) appends its own section below and does not rewrite the decisions above.
