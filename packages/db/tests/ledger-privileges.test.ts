@@ -52,7 +52,9 @@ const S10_COMMANDS = ["vynvori_ledger.ledger_command_authorize(uuid, text, text,
   "vynvori_ledger.ledger_command_release(uuid, text, uuid, text, text, text)", "vynvori_ledger.ledger_command_settle(uuid, text, uuid, text, text, text, boolean, boolean)",
   "vynvori_ledger.ledger_command_hold(uuid, text, uuid, text, text, text, text)",
   // S11 (0009): the two append-only evidence commands, granted like the S10 commands.
-  "vynvori_ledger.ledger_command_record_close_request(uuid, text, uuid, text, text, text)", "vynvori_ledger.ledger_command_record_delivery(uuid, text, uuid, text, text, text)"];
+  "vynvori_ledger.ledger_command_record_close_request(uuid, text, uuid, text, text, text)", "vynvori_ledger.ledger_command_record_delivery(uuid, text, uuid, text, text, text)",
+  // S13 (0011): the two promo commands, granted like the S10 commands.
+  "vynvori_ledger.ledger_command_promo_claim(uuid, text, text)", "vynvori_ledger.ledger_command_promo_outcome(uuid, text, uuid, text, text, text, text, boolean, boolean)"];
 /** Every S5 (0005) trigger function, with a timing at which it can be attached to a TEMP table for the context-check probe. */
 const S5_FUNCTIONS = ["ledger_authorizations_check_insert", "ledger_packages_check_insert", "credit_reservations_check_insert", "credit_reservations_update_guard",
   "credit_reservations_check_not_pending", "ledger_authorizations_check_complete", "ledger_entries_bind_reservation", "ledger_entries_apply_to_reservation",
@@ -86,7 +88,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
       await admin.query(`GRANT USAGE ON SCHEMA vynvori_identity TO ${q(owner)}`);
       await admin.query(`GRANT REFERENCES ON vynvori_identity.profiles TO ${q(owner)}`);
 
-      await t.test("the migration applies as a plain non-superuser owner; exactly eleven definer functions (the four trigger-side writers, the five S10 commands and the two S11 evidence commands), owned by the owner; the trigger-side writers are not executable by the runtime role, the commands only through an explicit EXECUTE grant", async () => {
+      await t.test("the migration applies as a plain non-superuser owner; exactly thirteen definer functions (the four trigger-side writers, the five S10 commands, the two S11 evidence commands and the two S13 promo commands), owned by the owner; the trigger-side writers are not executable by the runtime role, the commands only through an explicit EXECUTE grant", async () => {
         await admin.query(`SET ROLE ${q(owner)}`);
         try { for (const sql of migrationSql()) await admin.query(sql); } finally { await admin.query("RESET ROLE"); }
         // runtime grants as the S9 proposal will shape them (test only; the migration grants nothing)
@@ -122,7 +124,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
         await admin.query(`GRANT SELECT, UPDATE ON vynvori_ledger.wallets TO ${q(rtt)}`);
         assert.equal((await admin.query(`SELECT has_function_privilege($1, '${APPLY}', 'EXECUTE') AS x`, [rt])).rows[0].x, false);
         const definers = (await admin.query("SELECT p.proname, pg_get_userbyid(p.proowner) AS owner FROM pg_proc p WHERE p.pronamespace = 'vynvori_ledger'::regnamespace AND p.prosecdef")).rows;
-        assert.deepEqual(definers.sort((a, b) => a.proname.localeCompare(b.proname)), [...["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_hold", "ledger_command_release", "ledger_command_settle", "ledger_entries_apply_to_reservation", "ledger_entries_apply_to_wallet", "ledger_package_events_apply", "ledger_command_record_close_request", "ledger_command_record_delivery", "refinement_slot_events_apply"].sort((a, b) => a.localeCompare(b)).map(proname => ({ proname, owner }))], "exactly eleven definers: S2's wallet writer, S5's reservation writer, S7's package and slot writers, S10's five command functions");
+        assert.deepEqual(definers.sort((a, b) => a.proname.localeCompare(b.proname)), [...["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_hold", "ledger_command_release", "ledger_command_settle", "ledger_entries_apply_to_reservation", "ledger_entries_apply_to_wallet", "ledger_package_events_apply", "ledger_command_record_close_request", "ledger_command_record_delivery", "ledger_command_promo_claim", "ledger_command_promo_outcome", "refinement_slot_events_apply"].sort((a, b) => a.localeCompare(b)).map(proname => ({ proname, owner }))], "exactly eleven definers: S2's wallet writer, S5's reservation writer, S7's package and slot writers, S10's five command functions");
         for (const fn of S10_COMMANDS) {
           assert.equal((await admin.query("SELECT has_function_privilege($1, $2, 'EXECUTE') AS x", [rt, fn])).rows[0].x, true, `${fn}: granted explicitly above`);
           assert.equal((await admin.query("SELECT has_function_privilege($1, $2, 'EXECUTE') AS x", [rtt, fn])).rows[0].x, false, `${fn}: no EXECUTE through PUBLIC`);
