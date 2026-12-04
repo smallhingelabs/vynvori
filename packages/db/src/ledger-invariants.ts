@@ -25,7 +25,7 @@ export type InvariantCode =
   | "WALLET_BUCKET_MISMATCH" | "WALLET_BUCKET_OUT_OF_RANGE" | "ENTRY_UNBALANCED"
   | "RESERVED_BUCKET_MISMATCH" | "HELD_BUCKET_MISMATCH" | "CONSUMED_BUCKET_MISMATCH"
   | "RESERVATION_TRAIL_MISMATCH" | "ALLOCATION_SUM_MISMATCH" | "AUTHORIZATION_ALLOCATION_MISMATCH"
-  | "PROMO_UNIQUENESS_VIOLATED" | "PROMO_CLAIM_TRAIL_MISMATCH" | "PROMO_EVENT_COMMAND_KIND_MISMATCH" | "SYNTHETIC_GRANT_SOURCE_REGISTERED"
+  | "HOLD_RESOLUTION_MISMATCH" | "PROMO_UNIQUENESS_VIOLATED" | "PROMO_CLAIM_TRAIL_MISMATCH" | "PROMO_EVENT_COMMAND_KIND_MISMATCH" | "SYNTHETIC_GRANT_SOURCE_REGISTERED"
   | "TRIGGER_MISSING" | "TRIGGER_DISABLED" | "TRIGGER_MISMATCH" | "TRIGGER_UNEXPECTED" | "RULE_UNEXPECTED"
   | "FUNCTION_PRIVILEGE_MISMATCH" | "FUNCTION_SEARCH_PATH_UNPINNED" | "FUNCTION_BODY_CHANGED" | "FUNCTION_UNEXPECTED"
   | "UNIQUE_KEY_VIOLATED" | "ENTRY_ORPHANED" | "CONSTRAINT_NOT_VALIDATED" | "INDEX_INVALID" | "ROW_SECURITY_ENABLED" | "SESSION_SETTING_OVERRIDE";
@@ -73,7 +73,7 @@ export interface FindOrphanedReservationsOptions {
   readonly olderThan: Date;
 }
 
-// ---- trigger manifest: the exact set of triggers migrations 0002-0011 leave on vynvori_ledger tables -------------------------
+// ---- trigger manifest: the exact set of triggers migrations 0002-0012 leave on vynvori_ledger tables -------------------------
 
 /** Compact trigger shape: B|A (before/after), then the events I U D T. T is a statement trigger; everything else is per row. */
 type Shape = "BI" | "BU" | "BD" | "BT" | "BUD" | "AI";
@@ -115,6 +115,8 @@ const EXPECTED_TRIGGERS: readonly TriggerSpec[] = [
   own("promo_claim_events", "command_kind_bind", "BI"),
   // 0011
   own("ledger_commands", "promo_kinds_guard", "BI"), own("promo_claims", "definer_guard", "BI"), own("promo_claim_events", "definer_guard", "BI"),
+  // 0012 (M8a SA6)
+  ...immutable("ledger_hold_resolutions"), own("ledger_hold_resolutions", "guard", "BI"), own("ledger_commands", "resolution_kinds_guard", "BI"), own("promo_claim_events", "reconciliation_bind", "BI"),
 ];
 /** pg_trigger.tgtype bits: ROW 1, BEFORE 2, INSERT 4, DELETE 8, UPDATE 16, TRUNCATE 32. */
 function tgtypeOf(shape: Shape): number {
@@ -130,24 +132,29 @@ const EXPECTED_DEFINERS: ReadonlySet<string> = new Set([
   "ledger_command_record_close_request", "ledger_command_record_delivery",
   // 0011: the two promo command functions (ADR-0021 S13).
   "ledger_command_promo_claim", "ledger_command_promo_outcome",
+  // 0012: the two attested hold-resolution command functions (ADR-0021 SA6). ledger_entries_apply_to_reservation stays a definer (listed above).
+  "ledger_command_resolve_hold", "ledger_command_record_promo_decision",
 ]);
 
-/** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0011 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
+/** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0012 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
 const EXPECTED_FUNCTION_BODIES: Readonly<Record<string, string>> = {
   promo_claim_events_command_kind_bind: "cc99c77c4a463784a9b5054d7a2026a8",
+  ledger_command_resolve_hold: "2b7b83d8eb5314158181a6dd3c90f7d7", ledger_command_record_promo_decision: "4f590cef0267505f4753b5144ad522d8",
+  ledger_hold_resolutions_guard: "8be4c7a36110d38133a3c32e33f90884", ledger_commands_resolution_kinds_guard: "60bea4053c738859d9d306fc662565f5",
+  promo_claim_events_reconciliation_bind: "7a76cec9792e52c3864330ba6bf7bec8",
   ledger_command_promo_claim: "522d7948139cca9fc8db58fc872d1b4a", ledger_command_promo_outcome: "80258a58969530a5b7e2a0ce8deff7d3", ledger_commands_promo_kinds_guard: "2ba8f0dcb843b978c1ef217d3b5d2c01",
   promo_claim_events_definer_guard: "4831da7f6f3dd5b542e839d5ac942367", promo_claims_definer_guard: "c6ba48cd51537e4cbcb3dd973234c9b3",
   ledger_command_record_close_request: "c3e22a3422ba2a028ee31d36c912cde5", ledger_command_record_delivery: "037e78da881826027a484ab8832b892e",
   ledger_commands_evidence_kinds_guard: "c3bbcf98e77554f95b7b59dff4cb1310", ledger_evidence_records_guard: "9fa7b1d0d3102129218b026706a687e1",
   ledger_package_events_evidence_bind: "6d67c27c9721c2fe4335b445af0cc2f3",
   credit_reservations_check_insert: "ecbee574c173b2ca418c5d84eb289f94", credit_reservations_check_not_pending: "1e598dfe39d4ca05d30aff23133f9842",
-  credit_reservations_update_guard: "e8a0d49c95c51e1a0a11661de2cee5d6", credit_reservations_workflow_ref_guard: "37ad2e59429949088231106ef11e02d3",
+  credit_reservations_update_guard: "e290a4bcdb218b9d8a5068f265f81c2d", credit_reservations_workflow_ref_guard: "37ad2e59429949088231106ef11e02d3",
   ledger_command_authorize: "ce5da2eb2edaf99b934cf48770df464b", ledger_command_begin: "6ea54609ab9116dbb47559132eb1e931",
   ledger_command_dispatch: "b9a885aa5ad4255a5ee5e1ff65e157c1", ledger_command_hold: "640898cb691dc4651f29b9d6164c896e",
   ledger_command_record: "bb0ba2e317824f463a7454c2626fcde9", ledger_command_release: "49f6e3dbcca9191cc78c06b6b90ffb1b",
   ledger_command_settle: "8d1a8ec46aa16097ae70f060dd99d7a2", ledger_commands_definer_kinds_guard: "93bc34cf560d195ca6b9246ba62913f7", ledger_authorizations_check_complete: "44d0abc587332e5ee082cdcb69fd707c",
-  ledger_authorizations_check_insert: "6f73686ea8cc955bb906a80abded30fd", ledger_entries_apply_to_reservation: "d56fd7686b9f70e9cd52ad7d2c907db8",
-  ledger_entries_apply_to_wallet: "17d47ba36c2232b5eff071ee7ade091d", ledger_entries_bind_reservation: "af64b78049cb923e3c18d45f8402744e",
+  ledger_authorizations_check_insert: "6f73686ea8cc955bb906a80abded30fd", ledger_entries_apply_to_reservation: "92f71e377853fcabe7ae2fed16b57c93",
+  ledger_entries_apply_to_wallet: "17d47ba36c2232b5eff071ee7ade091d", ledger_entries_bind_reservation: "f1aa633c2627178fafcafa45e8876d46",
   ledger_entries_check_command: "e9443d4703633220c760dbc2e55b7996", ledger_package_edge_allowed: "f52967761a6ea8a34b273de81937294d",
   ledger_package_events_apply: "bdb2f558134bc9bfdca22c76f75f4825", ledger_package_events_bind: "ddc31d616056590c79387e25107e87c9",
   ledger_package_events_check_complete: "2d2a9696c80ed688690da6a573d945b5", ledger_packages_check_insert: "efd9af978e982b306096c72e0446138b",
@@ -287,33 +294,65 @@ export async function checkWalletInvariants(db: LedgerDb): Promise<WalletInvaria
           count(e.entry_id) FILTER (WHERE e.entry_kind = 'release')::int AS n_release,
           count(e.entry_id) FILTER (WHERE e.entry_kind = 'settle')::int AS n_settle,
           count(e.entry_id) FILTER (WHERE e.entry_kind = 'hold')::int AS n_hold,
-          count(e.entry_id) FILTER (WHERE e.entry_kind NOT IN ('reserve', 'release', 'settle', 'hold') OR e.user_id <> r.user_id OR NOT (CASE e.entry_kind
+          count(e.entry_id) FILTER (WHERE e.entry_kind = 'hold_settle')::int AS n_hold_settle,
+          count(e.entry_id) FILTER (WHERE e.entry_kind = 'hold_release')::int AS n_hold_release,
+          count(e.entry_id) FILTER (WHERE e.entry_kind NOT IN ('reserve', 'release', 'settle', 'hold', 'hold_settle', 'hold_release') OR e.user_id <> r.user_id OR NOT (CASE e.entry_kind
             WHEN 'reserve' THEN e.delta_reserved = r.hold_units AND e.delta_available = -r.hold_units AND e.delta_held = 0 AND e.delta_consumed = 0
             WHEN 'release' THEN e.delta_available = r.hold_units AND e.delta_reserved = -r.hold_units AND e.delta_held = 0 AND e.delta_consumed = 0
             WHEN 'settle'  THEN e.delta_reserved = -r.hold_units AND e.delta_consumed = r.charge_units AND e.delta_available = r.hold_units - r.charge_units AND e.delta_held = 0
             WHEN 'hold'    THEN e.delta_reserved = -r.hold_units AND e.delta_held = r.hold_units AND e.delta_available = 0 AND e.delta_consumed = 0
+            WHEN 'hold_settle'  THEN e.delta_reserved = 0 AND e.delta_held = -r.hold_units AND e.delta_consumed = r.charge_units AND e.delta_available = r.hold_units - r.charge_units AND e.delta_external = 0
+            WHEN 'hold_release' THEN e.delta_reserved = 0 AND e.delta_held = -r.hold_units AND e.delta_available = r.hold_units AND e.delta_consumed = 0 AND e.delta_external = 0
             ELSE false END))::int AS n_bad_amount
         FROM ${S}.credit_reservations r LEFT JOIN ${S}.ledger_entries e ON e.reservation_id = r.reservation_id
         GROUP BY r.reservation_id, r.user_id, r.state, r.hold_units, r.charge_units
       ), x AS (
         SELECT t.*, CASE
-          WHEN n_reserve = 0 AND n_release + n_settle + n_hold = 0 THEN 'authorization_requested'
-          WHEN n_reserve = 1 AND n_release = 0 AND n_settle = 0 AND n_hold = 0 THEN 'reserved'
-          WHEN n_reserve = 1 AND n_release = 1 AND n_settle = 0 AND n_hold = 0 THEN 'released'
-          WHEN n_reserve = 1 AND n_release = 0 AND n_settle = 1 AND n_hold = 0 THEN 'settled'
-          WHEN n_reserve = 1 AND n_release = 0 AND n_settle = 0 AND n_hold = 1 THEN 'reconciliation_hold'
+          WHEN n_reserve = 0 AND n_release + n_settle + n_hold + n_hold_settle + n_hold_release = 0 THEN 'authorization_requested'
+          WHEN n_reserve = 1 AND n_release = 0 AND n_settle = 0 AND n_hold = 0 AND n_hold_settle = 0 AND n_hold_release = 0 THEN 'reserved'
+          WHEN n_reserve = 1 AND n_release = 1 AND n_settle = 0 AND n_hold = 0 AND n_hold_settle = 0 AND n_hold_release = 0 THEN 'released'
+          WHEN n_reserve = 1 AND n_release = 0 AND n_settle = 1 AND n_hold = 0 AND n_hold_settle = 0 AND n_hold_release = 0 THEN 'settled'
+          WHEN n_reserve = 1 AND n_release = 0 AND n_settle = 0 AND n_hold = 1 AND n_hold_settle = 0 AND n_hold_release = 0 THEN 'reconciliation_hold'
+          -- 0012 (SA6): a hold resolved by an attested decision (hold then exactly one hold_settle or hold_release)
+          WHEN n_reserve = 1 AND n_release = 0 AND n_settle = 0 AND n_hold = 1 AND n_hold_settle = 1 AND n_hold_release = 0 THEN 'settled'
+          WHEN n_reserve = 1 AND n_release = 0 AND n_settle = 0 AND n_hold = 1 AND n_hold_settle = 0 AND n_hold_release = 1 THEN 'released'
           ELSE NULL END AS expected_state
         FROM t)
-      SELECT reservation_id::text AS reservation_id, user_id::text AS user_id, state, expected_state, n_reserve, n_release, n_settle, n_hold, n_bad_amount
+      SELECT reservation_id::text AS reservation_id, user_id::text AS user_id, state, expected_state, n_reserve, n_release, n_settle, n_hold, n_hold_settle, n_hold_release, n_bad_amount
       FROM x WHERE expected_state IS DISTINCT FROM state OR n_bad_amount > 0 OR state = 'authorization_requested'
       ORDER BY reservation_id LIMIT $1`, row => ({
       userId: row["user_id"], subjectId: row["reservation_id"],
       detail: {
         reason: row["state"] === "authorization_requested" ? "committed_authorization_requested" : Number(row["n_bad_amount"]) > 0 ? "entry_amount_mismatch" : "state_trail_mismatch",
         state: text(row["state"]), expectedState: text(row["expected_state"]), reserveEntries: text(row["n_reserve"]), releaseEntries: text(row["n_release"]),
-        settleEntries: text(row["n_settle"]), holdEntries: text(row["n_hold"]), mismatchedEntries: text(row["n_bad_amount"]),
+        settleEntries: text(row["n_settle"]), holdEntries: text(row["n_hold"]), holdSettleEntries: text(row["n_hold_settle"]), holdReleaseEntries: text(row["n_hold_release"]), mismatchedEntries: text(row["n_bad_amount"]),
       },
     }));
+
+    // SA6 (0012): every hold_settle / hold_release entry has exactly the attested resolution it was written under, every reservation resolution has its
+    // entry, and every reconciled_* promo event cites a decision recorded for that claim. Re-derived without trusting the guard triggers.
+    await collect(q, into, "HOLD_RESOLUTION_MISMATCH", `
+      SELECT subject_id, user_id, reason FROM (
+        SELECT e.entry_id::text AS subject_id, e.user_id::text AS user_id, 'entry_without_matching_resolution' AS reason
+        FROM ${S}.ledger_entries e
+        WHERE e.entry_kind IN ('hold_settle', 'hold_release') AND NOT EXISTS (
+          SELECT 1 FROM ${S}.ledger_hold_resolutions h JOIN ${S}.credit_reservations r ON r.reservation_id = h.reservation_id AND r.user_id = h.user_id
+          WHERE h.subject_kind = 'reservation' AND h.reservation_id = e.reservation_id AND h.user_id = e.user_id AND h.command_id = e.command_id
+            AND h.evidence_ref = e.evidence_ref AND h.operation_id = r.operation_id
+            AND h.outcome = CASE e.entry_kind WHEN 'hold_settle' THEN 'reconciled_delivered' ELSE 'reconciled_uncharged_failure' END)
+        UNION ALL
+        SELECT h.resolution_id::text, h.user_id::text, 'resolution_without_entry'
+        FROM ${S}.ledger_hold_resolutions h
+        WHERE h.subject_kind = 'reservation' AND NOT EXISTS (
+          SELECT 1 FROM ${S}.ledger_entries e WHERE e.reservation_id = h.reservation_id AND e.command_id = h.command_id AND e.entry_kind IN ('hold_settle', 'hold_release'))
+        UNION ALL
+        SELECT ev.event_id::text, ev.user_id::text, 'promo_event_without_decision'
+        FROM ${S}.promo_claim_events ev
+        WHERE ev.evidence_kind IN ('reconciled_delivered', 'reconciled_uncharged_failure') AND NOT EXISTS (
+          SELECT 1 FROM ${S}.ledger_hold_resolutions h
+          WHERE h.subject_kind = 'promo_claim' AND h.claim_id = ev.claim_id AND h.user_id = ev.user_id AND h.operation_id = ev.operation_id
+            AND h.outcome = ev.evidence_kind AND h.decision_id::text = ev.evidence_ref)) d
+      ORDER BY reason, subject_id LIMIT $1`, row => ({ userId: row["user_id"], subjectId: row["subject_id"], detail: { reason: text(row["reason"]) } }));
 
     // Allocation sums per quote version (0003 enforces them with deferred triggers; this re-derives them independently).
     await collect(q, into, "ALLOCATION_SUM_MISMATCH", `
@@ -396,7 +435,9 @@ export async function checkWalletInvariants(db: LedgerDb): Promise<WalletInvaria
         UNION ALL SELECT 'ledger_authorizations.quote', count(*)::int FROM ${S}.ledger_authorizations GROUP BY quote_id HAVING count(*) > 1
         UNION ALL SELECT 'credit_reservations.allocation', count(*)::int FROM ${S}.credit_reservations GROUP BY quote_version_id, operation_index HAVING count(*) > 1
         UNION ALL SELECT 'credit_reservations.operation', count(*)::int FROM ${S}.credit_reservations GROUP BY operation_id HAVING count(*) > 1
-        UNION ALL SELECT 'ledger_entries.one_terminal_per_reservation', count(*)::int FROM ${S}.ledger_entries WHERE entry_kind IN ('release', 'settle', 'hold') GROUP BY reservation_id HAVING count(*) > 1) d
+        UNION ALL SELECT 'ledger_entries.one_terminal_per_reservation', count(*)::int FROM ${S}.ledger_entries WHERE entry_kind IN ('release', 'settle', 'hold') GROUP BY reservation_id HAVING count(*) > 1
+        UNION ALL SELECT 'ledger_entries.one_hold_resolution_per_reservation', count(*)::int FROM ${S}.ledger_entries WHERE entry_kind IN ('hold_settle', 'hold_release') GROUP BY reservation_id HAVING count(*) > 1
+        UNION ALL SELECT 'ledger_hold_resolutions.decision', count(*)::int FROM ${S}.ledger_hold_resolutions GROUP BY decision_id HAVING count(*) > 1) d
       ORDER BY key_name, n LIMIT $1`, row => ({ subjectId: row["key_name"], detail: { duplicates: text(row["n"]) } }));
 
     // Entries the wallet and reservation checks cannot reach because they iterate wallets and reservations.

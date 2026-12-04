@@ -129,8 +129,8 @@ export async function claimPromo(db: LedgerDb, input: ClaimPromoInput): Promise<
  * the database enforces the same matrix:
  *   - Illegal edge for the claim's current state (including any move out of a terminal state): persisted INVALID_TRANSITION.
  *   - Wrong evidence kind for that edge, an operation id that is not the claim's, or a delivery without a verified manifest hash and
- *     verified owner/rights: persisted EVIDENCE_INVALID. claim_unknown resolves only through the reconciled_* kinds, which are
- *     caller-asserted here until M6b/M8a bind a reconciliation actor or record (the SEAM in the 0011 function).
+ *     verified owner/rights: persisted EVIDENCE_INVALID. claim_unknown resolves only through the reconciled_* kinds, whose evidenceRef must
+ *     be the id of the attested decision recorded by ledger-hold-resolution.ts (SA6, migration 0012; the database refuses any other reference).
  *   - Absent or foreign claim: NOT_FOUND (same answer for both). A malformed shape is INVALID_INPUT before any SQL.
  * Nothing here retries a provider call, releases anything automatically or touches a wallet.
  */
@@ -145,8 +145,20 @@ export async function markPromoOutcome(db: LedgerDb, input: MarkPromoOutcomeInpu
     ownerAndRightsVerified: input.evidence.ownerAndRightsVerified === true,
   };
   if (!(EVIDENCE_KINDS as readonly string[]).includes(evidence.evidenceKind)) throw new LedgerError("INVALID_INPUT");
-  const result = await runDefinerCommand(db, "ledger_command_promo_outcome", [
-    userId, idempotencyKey, claimId, input.outcome, evidence.operationId, evidence.evidenceKind, evidence.evidenceRef, evidence.hasVerifiedManifestHash, evidence.ownerAndRightsVerified,
-  ]);
+  // SA6 (migration 0012): a reconciled_* kind resolves a claim_unknown claim, and its evidenceRef MUST be the id of the attested decision
+  // recorded by recordPromoReconciliationDecision (ledger-hold-resolution.ts). A ref that is not a decision id can never match, so it is
+  // refused before any SQL; the database trigger promo_claim_events_reconciliation_bind is the authority for the match itself.
+  const reconciled = evidence.evidenceKind === "reconciled_delivered" || evidence.evidenceKind === "reconciled_uncharged_failure";
+  if (reconciled && !UUID.test(evidence.evidenceRef)) throw new LedgerError("EVIDENCE_INVALID");
+  let result: Awaited<ReturnType<typeof runDefinerCommand>>;
+  try {
+    result = await runDefinerCommand(db, "ledger_command_promo_outcome", [
+      userId, idempotencyKey, claimId, input.outcome, evidence.operationId, evidence.evidenceKind, evidence.evidenceRef, evidence.hasVerifiedManifestHash, evidence.ownerAndRightsVerified,
+    ]);
+  } catch (error) {
+    // The binding trigger refuses with integrity_constraint_violation (23000, no constraint name): no decision for this claim and outcome. Nothing was written.
+    if (reconciled && error instanceof LedgerError && error.code === "DATABASE_REJECTED" && error.sqlstate === "23000" && error.constraint === undefined) throw new LedgerError("EVIDENCE_INVALID");
+    throw error;
+  }
   return { claim: await claimOfCommand(asQueryable(db), result.commandId, userId), replayed: result.replayed };
 }

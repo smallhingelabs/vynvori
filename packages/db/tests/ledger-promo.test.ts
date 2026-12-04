@@ -5,6 +5,8 @@ import { readFileSync } from "node:fs";
 import { PLANE_C_PROMO_GRAPH, canTransitionPlaneCPromo, type PlaneCPromoState } from "@vynvori/contracts";
 import { LedgerBusinessRejection, LedgerError } from "../src/ledger-core";
 import { claimPromo, getPromoClaim, markPromoOutcome, type MarkPromoOutcomeInput } from "../src/ledger-promo";
+import { recordPromoReconciliationDecision, type HoldResolutionOutcome } from "../src/ledger-hold-resolution";
+import type { ProviderOutcomeEvidencePort } from "@vynvori/contracts/ledger-internal";
 import { dropLedger, freshLedger, grantSyntheticCredits, ledgerPool, ledgerPoolAs, ledgerTarget, registerSyntheticGrantSource, syntheticProfileWithWallet } from "./ledger-fixture";
 
 /**
@@ -21,9 +23,16 @@ const anyOf = (...codes: string[]) => (e: unknown) => codes.includes((e as { cod
 const key = (label: string) => `${label}-${randomUUID()}`;
 const operation = () => "promo-op-" + randomUUID();
 type Evidence = MarkPromoOutcomeInput["evidence"];
-const evidence = (operationId: string, evidenceKind: Evidence["evidenceKind"], flags: { manifest?: boolean; rights?: boolean } = {}): Evidence =>
-  ({ operationId, evidenceRef: "evidence-" + randomUUID(), evidenceKind, hasVerifiedManifestHash: flags.manifest ?? false, ownerAndRightsVerified: flags.rights ?? false });
-const delivered = (operationId: string, evidenceKind: "persisted_delivered" | "reconciled_delivered") => evidence(operationId, evidenceKind, { manifest: true, rights: true });
+/** SA6 (0012): a reconciled_* kind cites the id of the attested decision as its evidenceRef, so its default ref is a (random, unrecorded) uuid. */
+const evidence = (operationId: string, evidenceKind: Evidence["evidenceKind"], flags: { manifest?: boolean; rights?: boolean } = {}, ref?: string): Evidence =>
+  ({ operationId, evidenceRef: ref ?? (evidenceKind.startsWith("reconciled_") ? randomUUID() : "evidence-" + randomUUID()), evidenceKind, hasVerifiedManifestHash: flags.manifest ?? false, ownerAndRightsVerified: flags.rights ?? false });
+const delivered = (operationId: string, evidenceKind: "persisted_delivered" | "reconciled_delivered", ref?: string) => evidence(operationId, evidenceKind, { manifest: true, rights: true }, ref);
+/** A fake Plane B port: evidence only for the one operation, of the shape the outcome needs (synthetic). */
+const providerPort = (operationId: string, outcome: HoldResolutionOutcome): ProviderOutcomeEvidencePort => ({
+  evidenceFor: async (op: string) => op !== operationId ? null : outcome === "reconciled_delivered"
+    ? { transition: "settle", operationId: op, evidenceKind: "persisted_delivered", evidenceRef: "plane-b/promo-delivered", hasVerifiedManifestHash: true, ownerAndRightsVerified: true }
+    : { transition: "release", operationId: op, evidenceKind: "verified_zero_charge_failure", evidenceRef: "plane-b/promo-uncharged" },
+} as unknown as ProviderOutcomeEvidencePort);
 const STATES = [...PLANE_C_PROMO_GRAPH.keys()] as PlaneCPromoState[];
 
 // ---- no database needed ---------------------------------------------------------------------------------------------
@@ -83,6 +92,12 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
     if (state === "claim_unknown") await move("claim_unknown", evidence(operationId, "outcome_unknown"));
     return { userId, claimId: claim.claimId, operationId };
   };
+  /** SA6: records the attested decision for a claim_unknown claim (the system path then cites its id) and returns the decision id. */
+  const decide = async (c: { userId: string; claimId: string; operationId: string }, outcome: HoldResolutionOutcome) => {
+    const decisionId = randomUUID();
+    await recordPromoReconciliationDecision(pool, { userId: c.userId, component: "support", claimId: c.claimId, decisionId, attestedStaffRef: "staff:synthetic-1", outcome, idempotencyKey: key("decide") }, { providerEvidence: providerPort(c.operationId, outcome) });
+    return decisionId;
+  };
   /** A raw, applied command row so a raw event insert can satisfy the command FK, the applied-command check and (0010) the command-kind binding. */
   const rawCommand = async (userId: string, kind = "promo_outcome") => {
     const commandId = randomUUID();
@@ -90,9 +105,9 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
       [commandId, `${userId}:${kind}`, "raw-probe-" + randomUUID(), "a".repeat(64), userId, kind]);
     return commandId;
   };
-  const rawEvent = async (c: { userId: string; claimId: string; operationId: string }, e: { seq: number; from: string; to: string; kind: string; commandId?: string }) =>
-    client.query("INSERT INTO vynvori_ledger.promo_claim_events(event_id,claim_id,user_id,operation_id,seq,from_state,to_state,evidence_kind,evidence_ref,command_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'raw-evidence',$9)",
-      [randomUUID(), c.claimId, c.userId, c.operationId, e.seq, e.from, e.to, e.kind, e.commandId ?? await rawCommand(c.userId, e.seq === 1 ? "promo_claim" : "promo_outcome")]);
+  const rawEvent = async (c: { userId: string; claimId: string; operationId: string }, e: { seq: number; from: string; to: string; kind: string; commandId?: string; ref?: string }) =>
+    client.query("INSERT INTO vynvori_ledger.promo_claim_events(event_id,claim_id,user_id,operation_id,seq,from_state,to_state,evidence_kind,evidence_ref,command_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$10,$9)",
+      [randomUUID(), c.claimId, c.userId, c.operationId, e.seq, e.from, e.to, e.kind, e.commandId ?? await rawCommand(c.userId, e.seq === 1 ? "promo_claim" : "promo_outcome"), e.ref ?? "raw-evidence"]);
   const claimRow = async (claimId: string) => (await client.query("SELECT state, event_seq FROM vynvori_ledger.promo_claims WHERE claim_id = $1", [claimId])).rows[0] as { state: string; event_seq: number };
   const count = async (table: string) => (await client.query(`SELECT count(*)::int AS n FROM vynvori_ledger.${table}`)).rows[0].n as number;
   const ledgerSnapshot = async () => ({
@@ -198,10 +213,10 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
       await assert.rejects(outcome(unknown, "claim_unknown", evidence(unknown.operationId, "outcome_unknown")), rejection("INVALID_TRANSITION"));
       assert.deepEqual(await claimRow(unknown.claimId), { state: "claim_unknown", event_seq: 2 }, "no refused attempt changed the claim");
       // the two authoritative resolutions
-      const resolvedFailure = await outcome(unknown, "verified_uncharged_failure", evidence(unknown.operationId, "reconciled_uncharged_failure"));
+      const resolvedFailure = await outcome(unknown, "verified_uncharged_failure", evidence(unknown.operationId, "reconciled_uncharged_failure", {}, await decide(unknown, "reconciled_uncharged_failure")));
       assert.equal(resolvedFailure.claim.state, "verified_uncharged_failure"); assert.equal(resolvedFailure.claim.eventSeq, 3);
       const other = await claimFor("claim_unknown");
-      const resolvedDelivery = await outcome(other, "consumed", delivered(other.operationId, "reconciled_delivered"));
+      const resolvedDelivery = await outcome(other, "consumed", delivered(other.operationId, "reconciled_delivered", await decide(other, "reconciled_delivered")));
       assert.equal(resolvedDelivery.claim.state, "consumed");
       // reconciliation kinds do not apply to a claim that was never unknown, and first-hand evidence has its own requirements
       const reserved = await claimFor("claim_reserved");
@@ -245,7 +260,8 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
       const a = await claimPromo(pool, { userId: funded, operationId: fundedOp, idempotencyKey: key("iso-a") });
       const b = await claimPromo(pool, { userId: empty, operationId: emptyOp, idempotencyKey: key("iso-b") });
       await markPromoOutcome(pool, { userId: funded, claimId: a.claim.claimId, idempotencyKey: key("iso-a1"), outcome: "claim_unknown", evidence: evidence(fundedOp, "outcome_unknown") });
-      await markPromoOutcome(pool, { userId: funded, claimId: a.claim.claimId, idempotencyKey: key("iso-a2"), outcome: "consumed", evidence: delivered(fundedOp, "reconciled_delivered") });
+      const decisionA = await decide({ userId: funded, claimId: a.claim.claimId, operationId: fundedOp }, "reconciled_delivered");
+      await markPromoOutcome(pool, { userId: funded, claimId: a.claim.claimId, idempotencyKey: key("iso-a2"), outcome: "consumed", evidence: delivered(fundedOp, "reconciled_delivered", decisionA) });
       await markPromoOutcome(pool, { userId: empty, claimId: b.claim.claimId, idempotencyKey: key("iso-b1"), outcome: "verified_uncharged_failure", evidence: evidence(emptyOp, "verified_zero_charge_failure") });
       await assert.rejects(claimPromo(pool, { userId: funded, operationId: operation(), idempotencyKey: key("iso-a3") }), rejection("PROMO_ALREADY_USED"));
       assert.deepEqual(await ledgerSnapshot(), before, "wallets (incl. xmin/revision), ledger entries, grant sources and quote tables are unchanged");
@@ -322,11 +338,13 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
       ];
       for (const [from, to, accepted] of matrix) {
         const c = await claimFor(from), seq = (await claimRow(c.claimId)).event_seq + 1;
-        for (const kind of kinds.filter(k => !accepted.includes(k))) await assert.rejects(rawEvent(c, { seq, from, to, kind }), sqlCode("23514"), `${from} -> ${to} with ${kind}`);
+        // 0012: the reconciliation-binding BEFORE trigger runs ahead of the CHECK for the two reconciled_* kinds (no decision exists for them), so either refuses.
+        for (const kind of kinds.filter(k => !accepted.includes(k))) await assert.rejects(rawEvent(c, { seq, from, to, kind }), kind.startsWith("reconciled_") ? anyOf("23000", "23514") : sqlCode("23514"), `${from} -> ${to} with ${kind}`);
         assert.deepEqual(await claimRow(c.claimId), { state: from, event_seq: seq - 1 });
         for (const kind of accepted) { // each accepted kind is exercised on its own fresh claim
           const fresh = await claimFor(from), freshSeq = (await claimRow(fresh.claimId)).event_seq + 1;
-          await rawEvent(fresh, { seq: freshSeq, from, to, kind });
+          const ref = kind.startsWith("reconciled_") ? await decide(fresh, kind as HoldResolutionOutcome) : undefined; // SA6: a reconciled event cites its recorded decision
+          await rawEvent(fresh, { seq: freshSeq, from, to, kind, ...(ref === undefined ? {} : { ref }) });
           assert.deepEqual(await claimRow(fresh.claimId), { state: to, event_seq: freshSeq }, `${from} -> ${to} with ${kind}`);
         }
       }
@@ -379,7 +397,7 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
         const unknown = await claimFor("claim_unknown");
         await assert.rejects(rawEvent(unknown, { seq: 3, from: "claim_unknown", to, kind: evidenceKind, commandId: await rawCommand(unknown.userId, "promo_claim") }), bound, `${evidenceKind} cited a promo_claim command`);
         assert.deepEqual(await claimRow(unknown.claimId), { state: "claim_unknown", event_seq: 2 });
-        await rawEvent(unknown, { seq: 3, from: "claim_unknown", to, kind: evidenceKind, commandId: await rawCommand(unknown.userId, "promo_outcome") });
+        await rawEvent(unknown, { seq: 3, from: "claim_unknown", to, kind: evidenceKind, commandId: await rawCommand(unknown.userId, "promo_outcome"), ref: await decide(unknown, evidenceKind) });
         assert.equal((await claimRow(unknown.claimId)).state, to);
       }
 
@@ -399,7 +417,8 @@ test("promo claims: DDL + store behaviour in disposable PostgreSQL", { skip: led
       const { claim } = await claimPromo(pool, { userId, operationId, idempotencyKey: key("bind-claim") });
       const moved = await markPromoOutcome(pool, { userId, claimId: claim.claimId, idempotencyKey: key("bind-outcome"), outcome: "claim_unknown", evidence: evidence(operationId, "outcome_unknown") });
       assert.equal(moved.claim.state, "claim_unknown");
-      const resolved = await markPromoOutcome(pool, { userId, claimId: claim.claimId, idempotencyKey: key("bind-reconcile"), outcome: "consumed", evidence: delivered(operationId, "reconciled_delivered") });
+      const decisionId = await decide({ userId, claimId: claim.claimId, operationId }, "reconciled_delivered");
+      const resolved = await markPromoOutcome(pool, { userId, claimId: claim.claimId, idempotencyKey: key("bind-reconcile"), outcome: "consumed", evidence: delivered(operationId, "reconciled_delivered", decisionId) });
       assert.deepEqual([resolved.claim.state, resolved.claim.eventSeq, resolved.replayed], ["consumed", 3, false]);
       const rows = (await client.query(`SELECT e.seq, c.command_kind FROM vynvori_ledger.promo_claim_events e JOIN vynvori_ledger.ledger_commands c ON c.command_id = e.command_id WHERE e.claim_id = $1 ORDER BY e.seq`, [claim.claimId])).rows;
       assert.deepEqual(rows, [{ seq: 1, command_kind: "promo_claim" }, { seq: 2, command_kind: "promo_outcome" }, { seq: 3, command_kind: "promo_outcome" }]);

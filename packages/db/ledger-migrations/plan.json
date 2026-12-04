@@ -14,6 +14,7 @@
     { "file": "0008_definer_commands.sql", "sha256": "c92f5f439267aafad451daf4221233289c41d0b9292eb2f17b9b0c72ee21d4c5" },
     { "file": "0009_close_delivery_evidence.sql", "sha256": "ea59fccf89dfe1abf4e54aa37b098ea776375ed0ff656f098133ab91f057c1dd" },
     { "file": "0010_promo_event_command_kinds.sql", "sha256": "1dd0658e1894db4504835ef8cbc8b24696ae7a793831a01f7bf4158532674df0" },
-    { "file": "0011_definer_promo_commands.sql", "sha256": "2f783f7f9ea06ef50350ead34e0933c993fdd3d945f4a9957df3737e164fe58d" }
+    { "file": "0011_definer_promo_commands.sql", "sha256": "2f783f7f9ea06ef50350ead34e0933c993fdd3d945f4a9957df3737e164fe58d" },
+    { "file": "0012_hold_resolution.sql", "sha256": "9ee09a89c2cc9f3a43d37dadb1d43f763d9844583a24c680265c854a5f09621f" }
   ]
 }
