@@ -76,7 +76,7 @@ BEGIN
   IF v_event.event_id IS NULL OR v_case.case_id IS NULL OR v_case.kind <> 'quarantine_review' OR v_case.storefront_id <> NEW.storefront_id
      OR v_case.subject_ref <> NEW.asset_ref::text OR v_event.event_kind <> 'state_changed' OR v_event.actor_kind <> 'staff'
      OR v_event.audit_id IS DISTINCT FROM NEW.audit_id OR v_event.actor_ref <> NEW.grant_id::text OR v_event.reason_code <> NEW.reason_code
-     OR v_event.to_state <> CASE NEW.outcome WHEN 'confirmed_threat' THEN 'resolved_upheld' ELSE 'resolved_not_upheld' END THEN
+     OR v_event.to_state <> (CASE NEW.outcome WHEN 'confirmed_threat' THEN 'resolved_upheld' ELSE 'resolved_not_upheld' END) THEN
     RAISE EXCEPTION 'a quarantine decision must hang off the staff event that closed its quarantine_review case' USING ERRCODE = 'integrity_constraint_violation';
   END IF;
   RETURN NEW;
