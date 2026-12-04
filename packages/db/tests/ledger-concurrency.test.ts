@@ -364,6 +364,23 @@ test("100-way concurrent grants in disposable PostgreSQL", { skip: ledgerTarget.
       assert.equal(await commandCount(b, "bundle_close_request", "applied"), 2);
     });
 
+    await t.test("S14: two users race ONE close-request source event id (50 calls each) -> exactly one user holds it; every call of the other is IDEMPOTENCY_CONFLICT, never a database error", async () => {
+      const [a, c] = [await opened("c3a"), await opened("c3c")];
+      const sourceEventId = `s14-shared-close-source-${randomUUID()}`;
+      const calls = Array.from({ length: IN_FLIGHT }, (_, i) => {
+        const b = i % 2 === 0 ? a : c;
+        return { userId: b.userId, run: recordCloseRequest(pool, { userId: b.userId, packageId: b.packageId, idempotencyKey: `s14-evidence-c3-${pad(i)}`, actor: syntheticActor(b.userId), sourceEventId }) };
+      });
+      const settled = await Promise.allSettled(calls.map(call => call.run));
+      const winners = new Set(settled.flatMap((r, i) => r.status === "fulfilled" ? [calls[i]!.userId] : []));
+      assert.equal(winners.size, 1, "exactly one user got the source event");
+      const winner = [...winners][0]!;
+      assert.ok(settled.every((r, i) => r.status === "fulfilled" ? calls[i]!.userId === winner : codeOf(r) === "IDEMPOTENCY_CONFLICT"), "every call of the losing user is IDEMPOTENCY_CONFLICT");
+      assert.equal(new Set(fulfilledOf(settled).map(r => r.evidenceId)).size, 1, "the winner's calls all see one row");
+      assert.equal(Number((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_evidence_records WHERE source_event_id = $1", [sourceEventId])).rows[0].n), 1);
+      assert.equal(await evidenceCount(winner === a.userId ? c : a, "explicit_close_request"), 0, "the losing package holds no close request");
+    });
+
     await t.test("S14: 100 closures begun from 5 recorded requests under distinct keys -> exactly one closure begins, citing one request; the rest INVALID_TRANSITION", async () => {
       const b = await opened("c2"), actor = syntheticActor(b.userId);
       const requests: Awaited<ReturnType<typeof recordCloseRequest>>[] = [];
@@ -389,7 +406,8 @@ test("100-way concurrent grants in disposable PostgreSQL", { skip: ledgerTarget.
       assert.equal(winners.length, 1, "exactly one dispatch marker");
       assert.ok(settled.filter(r => r.status === "rejected").every(r => codeOf(r) === "INVALID_TRANSITION"));
       const row = (await client.query("SELECT workflow_ref FROM vynvori_ledger.credit_reservations WHERE reservation_id = $1", [target.reservationId])).rows[0];
-      assert.equal(row.workflow_ref, winners[0]!.workflowRef, "the stored ref is the winner's and was set once");
+      const winnerIndex = settled.findIndex(r => r.status === "fulfilled");
+      assert.equal(row.workflow_ref, `wf/s14-${winnerIndex}`, "the stored ref is the winning call's own ref, set once");
       assert.equal(Number((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_commands WHERE user_id = $1 AND command_kind = 'reservation_dispatch' AND outcome = 'applied'", [userId])).rows[0].n), 1);
       await assertWalletConsistent(userId);
     });
