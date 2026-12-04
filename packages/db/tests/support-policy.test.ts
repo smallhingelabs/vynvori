@@ -20,6 +20,7 @@ import { databaseFor, dropSupport, freshSupport, supportPool, supportTarget } fr
 const here = (relative: string) => fileURLToPath(new URL(relative, import.meta.url));
 const migrationSql = () => readFileSync(here("../support-migrations/0004_policy_versions.sql"), "utf8");
 const rollbackSql = () => readFileSync(here("../support-migrations/rollback/0004_policy_versions.down.sql"), "utf8");
+const rollback5Sql = () => readFileSync(here("../support-migrations/rollback/0005_notifications.down.sql"), "utf8"); // 0005 (SA5) sits above 0004: it goes first
 const strip = (sql: string) => sql.split("\n").filter(line => !line.trim().startsWith("--")).join("\n");
 type Row = Record<string, unknown>;
 const sqlMessage = (pattern: RegExp) => (error: unknown) => pattern.test((error as Error).message);
@@ -498,6 +499,10 @@ test("0004 policy: journal, empty tables, definer set, privileges, approval stat
 
     await t.test("rollback refuses while any policy row exists and below READ COMMITTED, deletes nothing; on an empty database it removes exactly 0004 and up -> down -> up works", async () => {
       const before = await counts();
+      await assert.rejects(admin.query(rollbackSql()), sqlMessage(/later support migration is applied/), "0005 (notifications, SA5) is journaled above 0004 and goes first");
+      // This database holds notices (its cases wrote them), so 0005 cannot be rolled back here. To reach 0004's own guards, hide its journal row for the checks below and put it back.
+      const notices = (await admin.query("SELECT sha256 FROM vynvori_support_migrations.applied WHERE file = '0005_notifications.sql'")).rows[0].sha256 as string;
+      await admin.query("DELETE FROM vynvori_support_migrations.applied WHERE file = '0005_notifications.sql'");
       await assert.rejects(admin.query(rollbackSql()), sqlMessage(/rows exist in the policy tables/));
       assert.deepEqual(await counts(), before, "nothing was deleted");
       await admin.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
@@ -506,9 +511,11 @@ test("0004 policy: journal, empty tables, definer set, privileges, approval stat
       await admin.query("INSERT INTO vynvori_support_migrations.applied(file, sha256) VALUES ('0009_later.sql', repeat('c',64))");
       await assert.rejects(admin.query(rollbackSql()), sqlMessage(/later support migration is applied/));
       await admin.query("DELETE FROM vynvori_support_migrations.applied WHERE file = '0009_later.sql'");
+      await admin.query("INSERT INTO vynvori_support_migrations.applied(file, sha256) VALUES ('0005_notifications.sql', $1)", [notices]);
 
       await admin.end();
       admin = await freshSupport("policy");
+      await admin.query(rollback5Sql());
       await admin.query(rollbackSql());
       assert.deepEqual((await admin.query("SELECT file FROM vynvori_support_migrations.applied ORDER BY file")).rows.map(row => row.file), ["0001_support_schema.sql", "0002_staff_grants.sql", "0003_cases.sql"]);
       for (const table of ["support_policy_versions", "policy_approvals"]) assert.equal(await scalar("SELECT to_regclass($1)", ["vynvori_support." + table]), null, table + " is gone");
@@ -517,7 +524,7 @@ test("0004 policy: journal, empty tables, definer set, privileges, approval stat
       assert.notEqual(await scalar("SELECT to_regclass('vynvori_support.support_cases')"), null, "the case tables remain");
       await assert.rejects(admin.query(rollbackSql()), sqlMessage(/is not applied/), "a second rollback refuses");
       const result = await applySupportMigrations(admin, { database: databaseFor("policy"), role: "synthetic", planSha256: supportMigrationPlan().digest });
-      assert.equal(result.applied, 1);
+      assert.equal(result.applied, 2, "0004 and 0005 apply again");
       assert.equal(await scalar("SELECT count(*)::int FROM vynvori_support.support_policy_versions"), 0);
       assert.equal(await scalar("SELECT count(*)::int FROM vynvori_support.policy_approvals"), 0);
     });

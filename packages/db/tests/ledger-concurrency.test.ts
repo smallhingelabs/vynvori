@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { Client } from "pg";
-import { grantSyntheticCredits, databaseFor, dropLedger, freshLedger, ledgerPool, ledgerTarget, registerSyntheticGrantSource, syntheticProfileWithWallet } from "./ledger-fixture";
+import { grantSyntheticCredits, databaseFor, dropLedger, freshLedger, ledgerPool, ledgerTarget, registerSyntheticGrantSource, syntheticActor, syntheticProfileWithWallet } from "./ledger-fixture";
 import { getWalletSummary } from "../src/ledger-core";
+import { beginBundleClosure, getBundleState, listBundleEvidence, openRefinements, recordBundleDelivery, recordCloseRequest, recordDeliveryEvent } from "../src/ledger-entitlements";
 import { assessQuoteForAuthorization, issueQuote, renewQuote } from "../src/ledger-quotes";
 import { authorizeQuote, recordWorkflowRef, releaseReservation } from "../src/ledger-reservations";
 import { holdReservation, settleReservation } from "../src/ledger-settlement";
@@ -253,6 +255,171 @@ test("100-way concurrent grants in disposable PostgreSQL", { skip: ledgerTarget.
       assert.equal((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_entries WHERE reservation_id = $1 AND entry_kind = 'settle'", [target.reservationId])).rows[0].n, 1);
       assert.equal((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_commands WHERE user_id = $1 AND command_kind = 'reservation_settle'", [userId])).rows[0].n, 1);
       await assertWalletConsistent(userId);
+    });
+
+    // ---- S14 (ADR-0021 S11 addendum limit 5 and S10 command path): the evidence and dispatch commands race only through the owner's wallet lock, then the package row ----
+    const codeOf = (r: PromiseSettledResult<unknown>) => r.status === "rejected" ? (r.reason as { code?: string }).code : undefined;
+    const fulfilledOf = <T,>(settled: PromiseSettledResult<T>[]) => settled.filter((r): r is PromiseFulfilledResult<T> => r.status === "fulfilled").map(r => r.value);
+    const pad = (i: number) => String(i).padStart(4, "0");
+    const evTerms = { customerConsentTermsVersion: "cc-1", expiryTermsVersion: "ex-1", partialRemedyTermsVersion: "pr-1", rightsNoticeVersion: "rn-1", qualityRemedyTermsVersion: "qr-1", refinementClosureNoticeVersion: "rcn-1" };
+    type Bundle = { userId: string; packageId: string };
+    const newBundle = async (label: string): Promise<Bundle> => {
+      const userId = await syntheticProfileWithWallet(client);
+      await grantSyntheticCredits(pool, { userId, grantSourceId: source, sourceRef: `s14-funds-${label}`, units: SYNTHETIC_BUNDLE_HOLD });
+      const auth = await authorizeIn(userId, await issueTestQuote(pool, userId, "bundle", `s14-${label}-${randomUUID()}`, { paidTerms: evTerms }), `s14-authorize-${label}`);
+      return { userId, packageId: auth.packageId! };
+    };
+    const deliveryIn = (b: Bundle, label: string, i: number, over: Record<string, string> = {}) =>
+      recordDeliveryEvent(pool, { userId: b.userId, component: "delivery-worker", packageId: b.packageId, idempotencyKey: `s14-evidence-${label}-${pad(i)}`, sourceEventId: `s14-evt-${label}-${b.packageId}-${i}`, artifactRef: `s14-art-${label}-${b.packageId}-${i}`, ...over });
+    const bundleCommand = { component: "studio" };
+    const evidenceCount = async (b: Bundle, kind?: string) => Number((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_evidence_records WHERE package_id = $1 AND ($2::text IS NULL OR evidence_kind = $2)", [b.packageId, kind ?? null])).rows[0].n);
+    const commandCount = async (b: Bundle, kind: string, outcome: string) => Number((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_commands WHERE user_id = $1 AND command_kind = $2 AND outcome = $3", [b.userId, kind, outcome])).rows[0].n);
+    const opened = async (label: string): Promise<Bundle> => {
+      const b = await newBundle(label);
+      for (let i = 1; i <= 3; i++) await deliveryIn(b, `${label}-seed`, i);
+      await recordBundleDelivery(pool, { userId: b.userId, ...bundleCommand, packageId: b.packageId, idempotencyKey: `s14-evidence-seed-delivered-${label}` });
+      await openRefinements(pool, { userId: b.userId, ...bundleCommand, packageId: b.packageId, idempotencyKey: `s14-evidence-seed-open-${label}` });
+      return b;
+    };
+
+    await t.test("S14: 100 delivery events with distinct keys, source events and artifacts on one package -> exactly three recorded, 97 INVALID_TRANSITION; the count is three and no more", async () => {
+      const b = await newBundle("d1");
+      const settled = await Promise.allSettled(Array.from({ length: IN_FLIGHT }, (_, i) => deliveryIn(b, "d1", i)));
+      assert.equal(fulfilledOf(settled).length, 3, "exactly three delivery events are recorded");
+      assert.ok(settled.filter(r => r.status === "rejected").every(r => codeOf(r) === "INVALID_TRANSITION"), "every other event is INVALID_TRANSITION");
+      assert.equal(await evidenceCount(b, "delivery_event"), 3);
+      assert.equal(await commandCount(b, "bundle_delivery_event", "applied"), 3);
+      assert.equal(await commandCount(b, "bundle_delivery_event", "rejected"), IN_FLIGHT - 3, "each rejection is persisted under its own key");
+      const done = await recordBundleDelivery(pool, { userId: b.userId, ...bundleCommand, packageId: b.packageId, idempotencyKey: "s14-evidence-d1-record" });
+      assert.equal(done.state, "delivered_3_of_3");
+      assert.deepEqual((await client.query("SELECT artifact_count, evidence_ref FROM vynvori_ledger.ledger_package_events WHERE package_id = $1 AND to_state = 'delivered_3_of_3'", [b.packageId])).rows, [{ artifact_count: 3, evidence_ref: "delivery-events:3" }]);
+    });
+
+    await t.test("S14: 100 identical delivery events (same key, same fact) -> one evidence row and one command; every caller sees the same row", async () => {
+      const b = await newBundle("d2");
+      const results = await Promise.all(Array.from({ length: IN_FLIGHT }, () => deliveryIn(b, "d2", 1, { idempotencyKey: "s14-evidence-d2-same-key" })));
+      assert.equal(new Set(results.map(r => r.evidenceId)).size, 1);
+      assert.equal(await evidenceCount(b), 1);
+      assert.equal(await commandCount(b, "bundle_delivery_event", "applied"), 1);
+      assert.equal((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_commands WHERE user_id = $1 AND command_kind = 'bundle_delivery_event'", [b.userId])).rows[0].n, 1);
+    });
+
+    await t.test("S14: 100 deliveries of ONE source event under distinct keys -> one evidence row, never a second count; every caller sees that row", async () => {
+      const b = await newBundle("d3");
+      const results = await Promise.all(Array.from({ length: IN_FLIGHT }, (_, i) => deliveryIn(b, "d3", 1, { idempotencyKey: `s14-evidence-d3-${pad(i)}` })));
+      assert.equal(new Set(results.map(r => r.evidenceId)).size, 1);
+      assert.equal(await evidenceCount(b), 1);
+      assert.equal(await commandCount(b, "bundle_delivery_event", "applied"), 1, "a replay under another key records no second command");
+    });
+
+    await t.test("S14: 100 distinct source events for ONE artifact -> the artifact counts once; the rest INVALID_TRANSITION and write no evidence", async () => {
+      const b = await newBundle("d4");
+      const settled = await Promise.allSettled(Array.from({ length: IN_FLIGHT }, (_, i) => deliveryIn(b, "d4", i, { artifactRef: "s14-d4-one-artifact" })));
+      assert.equal(fulfilledOf(settled).length, 1);
+      assert.ok(settled.filter(r => r.status === "rejected").every(r => codeOf(r) === "INVALID_TRANSITION"));
+      assert.equal(await evidenceCount(b), 1);
+    });
+
+    await t.test("S14: two users race ONE source event id (50 calls each) -> exactly one user holds it; every call of the other is IDEMPOTENCY_CONFLICT, never a database error", async () => {
+      const [a, c] = [await newBundle("d5a"), await newBundle("d5c")];
+      const sourceEventId = `s14-shared-source-${randomUUID()}`;
+      const calls = Array.from({ length: IN_FLIGHT }, (_, i) => {
+        const b = i % 2 === 0 ? a : c;
+        return { userId: b.userId, run: deliveryIn(b, "d5", i, { sourceEventId, artifactRef: `s14-d5-art-${b.packageId}`, idempotencyKey: `s14-evidence-d5-${pad(i)}` }) };
+      });
+      const settled = await Promise.allSettled(calls.map(call => call.run));
+      const winners = new Set(settled.flatMap((r, i) => r.status === "fulfilled" ? [calls[i]!.userId] : []));
+      assert.equal(winners.size, 1, "exactly one user got the source event");
+      const winner = [...winners][0]!;
+      assert.ok(settled.every((r, i) => r.status === "fulfilled" ? calls[i]!.userId === winner : codeOf(r) === "IDEMPOTENCY_CONFLICT"), "every call of the losing user is IDEMPOTENCY_CONFLICT");
+      assert.equal(new Set(fulfilledOf(settled).map(r => r.evidenceId)).size, 1, "the winner's calls all see one row");
+      assert.equal(Number((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_evidence_records WHERE source_event_id = $1", [sourceEventId])).rows[0].n), 1);
+      assert.equal(await evidenceCount(winner === a.userId ? c : a), 0, "the losing package holds no evidence");
+    });
+
+    await t.test("S14: three delivery events race 30 recordBundleDelivery commands -> every package event carries the count the evidence derived; the state only moves forward", async () => {
+      const b = await newBundle("d6");
+      const settled = await Promise.allSettled([
+        ...[1, 2, 3].map(i => deliveryIn(b, "d6", i)),
+        ...Array.from({ length: 30 }, (_, i) => recordBundleDelivery(pool, { userId: b.userId, ...bundleCommand, packageId: b.packageId, idempotencyKey: `s14-evidence-d6-record-${pad(i)}` })),
+      ]);
+      assert.equal(settled.slice(0, 3).filter(r => r.status === "fulfilled").length, 3, "the three delivery events are recorded");
+      assert.ok(settled.slice(3).filter(r => r.status === "rejected").every(r => codeOf(r) === "INVALID_TRANSITION"), "a losing record command is INVALID_TRANSITION");
+      const events = (await client.query("SELECT to_state, artifact_count, evidence_ref FROM vynvori_ledger.ledger_package_events WHERE package_id = $1 AND to_state IN ('partial','delivered_3_of_3') ORDER BY (to_state = 'delivered_3_of_3'), package_event_id", [b.packageId])).rows;
+      assert.ok(events.every(e => e.evidence_ref === `delivery-events:${e.artifact_count}` && e.artifact_count >= 0 && e.artifact_count <= 3), "evidence_ref is derived from the count");
+      assert.ok(events.length >= 1 && events.length <= 2 && events.every((e, i) => i === 0 || e.artifact_count >= events[i - 1].artifact_count), "at most partial then delivered, and the count never goes down");
+      assert.ok(events.filter(e => e.to_state === "delivered_3_of_3").every(e => e.artifact_count === 3), "completion needs three");
+      if ((await getBundleState(pool, b.userId, b.packageId)).state !== "delivered_3_of_3") await recordBundleDelivery(pool, { userId: b.userId, ...bundleCommand, packageId: b.packageId, idempotencyKey: "s14-evidence-d6-final" });
+      assert.equal((await getBundleState(pool, b.userId, b.packageId)).state, "delivered_3_of_3");
+      assert.equal((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_package_events WHERE package_id = $1 AND to_state = 'delivered_3_of_3'", [b.packageId])).rows[0].n, 1, "completed once");
+    });
+
+    await t.test("S14: 100 identical close requests (same key) and 100 requests of one source event under distinct keys -> one evidence row each", async () => {
+      const b = await opened("c1"), actor = syntheticActor(b.userId);
+      const same = await Promise.all(Array.from({ length: IN_FLIGHT }, () => recordCloseRequest(pool, { userId: b.userId, packageId: b.packageId, idempotencyKey: "s14-evidence-c1-same-key", actor, sourceEventId: "s14-c1-source-a" })));
+      assert.equal(new Set(same.map(r => r.evidenceId)).size, 1);
+      const events = await Promise.all(Array.from({ length: IN_FLIGHT }, (_, i) => recordCloseRequest(pool, { userId: b.userId, packageId: b.packageId, idempotencyKey: `s14-evidence-c1-${pad(i)}`, actor, sourceEventId: "s14-c1-source-b" })));
+      assert.equal(new Set(events.map(r => r.evidenceId)).size, 1);
+      assert.equal(await evidenceCount(b, "explicit_close_request"), 2, "two source events, two rows");
+      assert.equal(await commandCount(b, "bundle_close_request", "applied"), 2);
+    });
+
+    await t.test("S14: two users race ONE close-request source event id (50 calls each) -> exactly one user holds it; every call of the other is IDEMPOTENCY_CONFLICT, never a database error", async () => {
+      const [a, c] = [await opened("c3a"), await opened("c3c")];
+      const sourceEventId = `s14-shared-close-source-${randomUUID()}`;
+      const calls = Array.from({ length: IN_FLIGHT }, (_, i) => {
+        const b = i % 2 === 0 ? a : c;
+        return { userId: b.userId, run: recordCloseRequest(pool, { userId: b.userId, packageId: b.packageId, idempotencyKey: `s14-evidence-c3-${pad(i)}`, actor: syntheticActor(b.userId), sourceEventId }) };
+      });
+      const settled = await Promise.allSettled(calls.map(call => call.run));
+      const winners = new Set(settled.flatMap((r, i) => r.status === "fulfilled" ? [calls[i]!.userId] : []));
+      assert.equal(winners.size, 1, "exactly one user got the source event");
+      const winner = [...winners][0]!;
+      assert.ok(settled.every((r, i) => r.status === "fulfilled" ? calls[i]!.userId === winner : codeOf(r) === "IDEMPOTENCY_CONFLICT"), "every call of the losing user is IDEMPOTENCY_CONFLICT");
+      assert.equal(new Set(fulfilledOf(settled).map(r => r.evidenceId)).size, 1, "the winner's calls all see one row");
+      assert.equal(Number((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_evidence_records WHERE source_event_id = $1", [sourceEventId])).rows[0].n), 1);
+      assert.equal(await evidenceCount(winner === a.userId ? c : a, "explicit_close_request"), 0, "the losing package holds no close request");
+    });
+
+    await t.test("S14: 100 closures begun from 5 recorded requests under distinct keys -> exactly one closure begins, citing one request; the rest INVALID_TRANSITION", async () => {
+      const b = await opened("c2"), actor = syntheticActor(b.userId);
+      const requests: Awaited<ReturnType<typeof recordCloseRequest>>[] = [];
+      for (let i = 0; i < 5; i++) requests.push(await recordCloseRequest(pool, { userId: b.userId, packageId: b.packageId, idempotencyKey: `s14-evidence-c2-request-${i}`, actor, sourceEventId: `s14-c2-source-${i}` }));
+      const settled = await Promise.allSettled(Array.from({ length: IN_FLIGHT }, (_, i) =>
+        beginBundleClosure(pool, { userId: b.userId, ...bundleCommand, packageId: b.packageId, idempotencyKey: `s14-evidence-c2-begin-${pad(i)}`, trigger: { kind: "explicit_close_request", closeRequestEvidenceId: requests[i % 5]!.evidenceId } })));
+      assert.equal(fulfilledOf(settled).length, 1, "exactly one closure begins");
+      assert.ok(settled.filter(r => r.status === "rejected").every(r => codeOf(r) === "INVALID_TRANSITION"));
+      assert.equal((await getBundleState(pool, b.userId, b.packageId)).state, "closure_pending");
+      const rows = (await client.query("SELECT close_request_evidence_id FROM vynvori_ledger.ledger_package_events WHERE package_id = $1 AND to_state = 'closure_pending'", [b.packageId])).rows;
+      assert.equal(rows.length, 1); assert.ok(requests.some(r => r.evidenceId === rows[0].close_request_evidence_id), "the closure cites one of the recorded requests");
+      assert.equal((await listBundleEvidence(pool, b.userId, b.packageId)).filter(e => e.kind === "explicit_close_request").length, 5, "the five requests are untouched");
+    });
+
+    await t.test("S14: 100 dispatches of one reservation under distinct keys and refs -> exactly one marker is written; the rest are rejected; the winner's ref stays", async () => {
+      const userId = await syntheticProfileWithWallet(client);
+      await grantSyntheticCredits(pool, { userId, grantSourceId: source, sourceRef: "s14-dispatch-funds", units: SYNTHETIC_BUNDLE_HOLD });
+      const auth = await authorizeIn(userId, await issueTestQuote(pool, userId, "bundle", "s14-dispatch-quote"), "s14-dispatch-authorize");
+      const target = auth.reservations[0]!;
+      const settled = await Promise.allSettled(Array.from({ length: IN_FLIGHT }, (_, i) =>
+        recordWorkflowRef(pool, { userId, component: "workflow", reservationId: target.reservationId, workflowRef: `wf/s14-${i}`, idempotencyKey: `s14-evidence-dispatch-${pad(i)}` })));
+      const winners = fulfilledOf(settled);
+      assert.equal(winners.length, 1, "exactly one dispatch marker");
+      assert.ok(settled.filter(r => r.status === "rejected").every(r => codeOf(r) === "INVALID_TRANSITION"));
+      const row = (await client.query("SELECT workflow_ref FROM vynvori_ledger.credit_reservations WHERE reservation_id = $1", [target.reservationId])).rows[0];
+      const winnerIndex = settled.findIndex(r => r.status === "fulfilled");
+      assert.equal(row.workflow_ref, `wf/s14-${winnerIndex}`, "the stored ref is the winning call's own ref, set once");
+      assert.equal(Number((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_commands WHERE user_id = $1 AND command_kind = 'reservation_dispatch' AND outcome = 'applied'", [userId])).rows[0].n), 1);
+      await assertWalletConsistent(userId);
+    });
+
+    await t.test("S14: 100 identical dispatches (same key and ref) -> one marker and one command; every caller sees the dispatched reservation", async () => {
+      const userId = await syntheticProfileWithWallet(client);
+      await grantSyntheticCredits(pool, { userId, grantSourceId: source, sourceRef: "s14-dispatch-same-funds", units: SYNTHETIC_BUNDLE_HOLD });
+      const auth = await authorizeIn(userId, await issueTestQuote(pool, userId, "bundle", "s14-dispatch-same-quote"), "s14-dispatch-same-authorize");
+      const target = auth.reservations[0]!;
+      const results = await Promise.all(Array.from({ length: IN_FLIGHT }, () => recordWorkflowRef(pool, { userId, component: "workflow", reservationId: target.reservationId, workflowRef: "wf/s14-same", idempotencyKey: "s14-evidence-dispatch-same-key" })));
+      assert.ok(results.every(r => r.workflowRef === "wf/s14-same"));
+      assert.equal(Number((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_commands WHERE user_id = $1 AND command_kind = 'reservation_dispatch'", [userId])).rows[0].n), 1);
     });
 
     await t.test("A2 fail-safe: two raw connections (no runLedgerCommand, no wallet lock) race to insert version k+1 directly -> exactly one succeeds, never a duplicate, never a gap", async () => {
