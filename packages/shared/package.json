@@ -6,6 +6,7 @@
   "exports": {
     "./public": "./src/public.ts",
     "./server": "./src/server.ts",
+    "./flags": "./src/flags/evaluate.ts",
     "./infrastructure": "./src/infrastructure.ts"
   },
   "scripts": {

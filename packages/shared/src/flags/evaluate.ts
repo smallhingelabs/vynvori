@@ -9,6 +9,7 @@ import { DEPLOYMENT_CLASSES, type DeploymentClass, type FlagDefinition, STOREFRO
 
 type Env = Readonly<Record<string, string | undefined>>;
 
+export type { ActivationRow };
 export type ClosedReason = "unknown_flag" | "out_of_scope" | "not_activated" | "expired" | "prerequisite_missing" | "killed" | "error";
 export type FlagDecision = Readonly<{ open: true }> | Readonly<{ open: false; reason: ClosedReason }>;
 
@@ -47,8 +48,27 @@ export const defaultFlagDeps: FlagDeps = Object.freeze({
   activations: realActivations,
   predicates: Object.freeze({ "identity.central_sso": (ctx: FlagContext) => pinnedIdentityCanary(ctx.env) }),
   // The identity opener predates ADR-0028: VYNVORI_IDENTITY_CENTRAL_SSO=true opens it, but only under the pinned canary.
-  envOpeners: Object.freeze({ "identity.central_sso": Object.freeze({ key: "VYNVORI_IDENTITY_CENTRAL_SSO", allowed: (ctx: FlagContext) => pinnedIdentityCanary(ctx.env) }) }),
+  envOpeners: Object.freeze({
+    "identity.central_sso": Object.freeze({ key: "VYNVORI_IDENTITY_CENTRAL_SSO", allowed: (ctx: FlagContext) => pinnedIdentityCanary(ctx.env) }),
+    // The M6a mock keeps its opener (ADR-0026 D0, ADR-0028 D4): exactly "true", and only on a non-hosted run. The registry scope
+    // (local and ci) already excludes every hosted deploy; this predicate says so a second time.
+    "studio.mock": Object.freeze({ key: "M6A_STUDIO_MOCK", allowed: (ctx: FlagContext) => ctx.deployment === "local" || ctx.deployment === "ci" }),
+  }),
 });
+
+/**
+ * Environment keys that used to open a flag and no longer do. Setting one to anything, even "false", is an error, so a
+ * deploy cannot silently change from open to closed (ADR-0028 F4). The message names the key and never its value.
+ */
+export const RETIRED_ENV_OPENERS: Readonly<Record<string, string>> = Object.freeze({
+  M3_COMPOSITION_ENABLED: "composition.enabled",
+  M3_COMPOSITION_UPLOADS: "composition.uploads",
+});
+export function assertNoRetiredOpeners(env: Env): void {
+  for (const [key, flag] of Object.entries(RETIRED_ENV_OPENERS)) {
+    if (env[key] !== undefined) throw new Error(`${key} is retired and no longer opens ${flag}. Remove it and use an activation row (ADR-0028).`);
+  }
+}
 
 /** Brand of this deploy, from BRAND. Unset means the default brand. Any other value must be a known brand, else null (closed). */
 function brandFrom(env: Env): StorefrontId | null {

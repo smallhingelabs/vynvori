@@ -1,17 +1,21 @@
-// The closure switch of the M6a mock Studio (ADR-0026 D0, constraint 1 of M6a-Plan).
+// The closure switch of the M6a mock Studio (ADR-0026 D0, constraint 1 of M6a-Plan), now a registry flag (`studio.mock`, ADR-0028 F4).
 //
 // Closed by default. The mock is open only when ALL of these hold:
-//   1. M6A_STUDIO_MOCK is exactly the string "true" (any other value, "TRUE" and " true" included, is closed);
-//   2. the host is not a deployment: VERCEL_ENV is unset or "development". "production" is closed as the plan says; "preview" and
-//      any other value are closed too, so the switch cannot open on any hosted deploy by accident (a deliberate tightening of the
-//      plan's wording, recorded in the ADR);
+//   1. the flag evaluator opens `studio.mock`: through its environment opener (M6A_STUDIO_MOCK is exactly the string "true",
+//      so "TRUE" and " true" are closed) or a live activation row, on a non-hosted run only (registry scope: local and ci);
+//   2. the host is not a deployment: VERCEL_ENV is unset or "development". "production", "preview" and any other value are
+//      closed, so the switch cannot open on any hosted deploy by accident (a deliberate tightening of the plan's wording);
 //   3. the active brand's search state is not launch-approved (`seo.launchApproved` is false); and
 //   4. the brand id is a valid storefront id.
-// Anything else, including an environment object that cannot be read, is closed. A closed deployment behaves exactly as main does today:
-// every mock page calls notFound() and every mock route answers the same uniform 404.
+// FLAGS_KILL closes it too. Anything else, including an environment object that cannot be read, is closed. A closed deployment
+// behaves exactly as main does today: every mock page calls notFound() and every mock route answers the same uniform 404.
 //
-// Pure and deterministic: no clock, no randomness, no network, no import of identity, database, commerce or provider code.
-// It is not one of the project's feature flags: packages/shared rejects unknown keys of the flag prefix and requires the real flags to equal false.
+// The result and its reason codes are the same as before ADR-0028. The reason of a closed result is chosen in the old order:
+// a missing switch first, then hosting, then the brand. Pure apart from the clock the evaluator reads for expiry dates: no
+// randomness, no network, no import of identity, database, commerce or provider code.
+// Only M6A_STUDIO_MOCK opens the mock from the environment; a prefixed spelling of the switch is not honoured.
+import { contextFromEnv, defaultFlagDeps, type FlagContext, type FlagDeps, isOpen } from "@vynvori/shared/flags";
+import { BRANDS } from "../brands";
 import { isStorefrontId } from "./scope";
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -19,18 +23,33 @@ type BrandLike = Readonly<{ id: string; seo: Readonly<{ launchApproved: boolean 
 
 export const STUDIO_MOCK_ENV_KEY = "M6A_STUDIO_MOCK" as const;
 
-export type StudioMockClosedReason = "switch_not_true" | "hosted_deployment" | "brand_launch_approved" | "invalid_brand" | "unreadable_environment";
+export type StudioMockClosedReason = "switch_not_true" | "hosted_deployment" | "brand_launch_approved" | "invalid_brand" | "unreadable_environment" | "killed";
 export type StudioMockSettings =
   | Readonly<{ open: false; reason: StudioMockClosedReason }>
   | Readonly<{ open: true; storefrontId: string }>;
 
 const closed = (reason: StudioMockClosedReason): StudioMockSettings => Object.freeze({ open: false as const, reason });
 
-export function studioMockSettings(env: Env, brand: BrandLike): StudioMockSettings {
+// The evaluator knows only the registered storefronts (the keys of the brand registry); the mock's own brand check (valid id,
+// not launch-approved) stays here.
+const registeredBrand = (id: unknown): FlagContext["brand"] => typeof id === "string" && Object.hasOwn(BRANDS, id) ? (id as NonNullable<FlagContext["brand"]>) : null;
+
+export function studioMockSettings(env: Env, brand: BrandLike, flags: FlagDeps = defaultFlagDeps): StudioMockSettings {
   try {
-    if (env[STUDIO_MOCK_ENV_KEY] !== "true") return closed("switch_not_true");
-    const hosting = env.VERCEL_ENV;
-    if (hosting !== undefined && hosting !== "development") return closed("hosted_deployment");
+    const switchOn = env[STUDIO_MOCK_ENV_KEY] === "true";
+    const brandId = registeredBrand(brand.id);
+    const context: FlagContext = { ...contextFromEnv(env), brand: brandId };
+    const decision = isOpen("studio.mock", context, flags);
+    const hosting = env.VERCEL_ENV, hosted = hosting !== undefined && hosting !== "development";
+    if (!decision.open) {
+      // The old order of answers: no switch first, then hosting, then the brand. Anything else the evaluator closes is closed too.
+      if (!switchOn) return closed("switch_not_true");
+      if (decision.reason === "killed") return closed("killed");
+      if (hosted) return closed("hosted_deployment");
+      if (brand.seo.launchApproved !== false) return closed("brand_launch_approved");
+      return closed(brandId === null ? "invalid_brand" : "unreadable_environment");
+    }
+    if (hosted) return closed("hosted_deployment");
     if (brand.seo.launchApproved !== false) return closed("brand_launch_approved");
     if (!isStorefrontId(brand.id)) return closed("invalid_brand");
     return Object.freeze({ open: true as const, storefrontId: brand.id });

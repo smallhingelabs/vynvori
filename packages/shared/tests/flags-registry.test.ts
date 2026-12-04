@@ -10,8 +10,12 @@ import { DEPLOYMENT_CLASSES, FLAG_KINDS, FLAG_OWNERS, FLAG_RISKS, STOREFRONT_IDS
 const ORIGINAL_FEATURE_DEFAULTS = '{"identity.central_sso":false,"commerce.checkout_live":false,"payments.live":false,"studio.ai_generation_paid":false,"studio.premium_final":false,"studio.advanced_model_selector":false,"studio.free_promo":false,"credits.purchasing":false,"exports.paid":false,"production.print_release":false,"gallery.publication":false,"assets.production_uploads":false,"shipping.australia_batch":false}';
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
-test("featureDefaults is unchanged byte for byte, frozen, and all false", () => {
-  assert.equal(JSON.stringify(featureDefaults), ORIGINAL_FEATURE_DEFAULTS);
+// F4 folded three ad-hoc switches into the registry. They are appended, so the original 13 keys keep their exact text and order.
+const FOLDED = ["studio.mock", "composition.enabled", "composition.uploads"];
+test("featureDefaults keeps its original 13 entries byte for byte, then the folded switches; frozen, and all false", () => {
+  const original = Object.fromEntries(Object.entries(featureDefaults).slice(0, 13));
+  assert.equal(JSON.stringify(original), ORIGINAL_FEATURE_DEFAULTS);
+  assert.deepEqual(Object.keys(featureDefaults).slice(13), FOLDED);
   assert.ok(Object.isFrozen(featureDefaults));
   for (const [flag, value] of Object.entries(featureDefaults)) assert.equal(value, false, flag);
 });
@@ -20,7 +24,7 @@ test("registry keys equal featureDefaults keys, in the same order, with no dupli
   assert.deepEqual(Object.keys(flagRegistry), Object.keys(featureDefaults));
   assert.deepEqual([...FLAG_KEYS], Object.keys(featureDefaults));
   assert.equal(new Set(FLAG_KEYS).size, FLAG_KEYS.length);
-  assert.equal(FLAG_KEYS.length, 13);
+  assert.equal(FLAG_KEYS.length, 13 + FOLDED.length);
 });
 
 test("every flag defines every field with a valid value", () => {
@@ -41,16 +45,20 @@ test("every flag defines every field with a valid value", () => {
   }
 });
 
-test("scope stays empty unless the scope already exists in code, so every flag is unscoped or pinned", () => {
+// Scopes that already exist in code: the identity canary (preview on staging.vynvori.com), the composition API on that same
+// canary, and the mock, which runs only off a hosted deploy. Every other flag has no approved scope yet.
+const SCOPED_IN_CODE: Record<string, { brands: unknown; deployments: unknown }> = {
+  "identity.central_sso": { brands: ["vynvori"], deployments: ["preview"] },
+  "composition.enabled": { brands: ["vynvori"], deployments: ["preview"] },
+  "composition.uploads": { brands: ["vynvori"], deployments: ["preview"] },
+  "studio.mock": { brands: "all", deployments: ["local", "ci"] },
+};
+test("scope stays empty unless the scope already exists in code, and no flag may open in production", () => {
   for (const key of FLAG_KEYS) {
     const flag = flagRegistry[key];
-    if (key === "identity.central_sso") {
-      assert.deepEqual(flag.brands, ["vynvori"]);
-      assert.deepEqual(flag.deployments, ["preview"]);
-      continue;
-    }
-    assert.deepEqual(flag.brands, [], `${key} brands`);
-    assert.deepEqual(flag.deployments, [], `${key} deployments`);
+    const expected = SCOPED_IN_CODE[key] ?? { brands: [], deployments: [] };
+    assert.deepEqual({ brands: flag.brands, deployments: flag.deployments }, expected, key);
+    assert.ok(!flag.deployments.includes("production"), `${key} is not scoped to production`);
   }
 });
 
@@ -73,7 +81,7 @@ test("the registry is deeply frozen and resolves only its own keys", () => {
     assert.throws(() => { (flag as { kind: string }).kind = "dev"; }, TypeError);
     assert.equal(isFlagKey(key), true);
   }
-  for (const unknown of ["", "constructor", "__proto__", "toString", "hasOwnProperty", "studio.mock", "PAYMENTS.LIVE"]) assert.equal(isFlagKey(unknown), false, unknown);
+  for (const unknown of ["", "constructor", "__proto__", "toString", "hasOwnProperty", "studio.mocks", "PAYMENTS.LIVE"]) assert.equal(isFlagKey(unknown), false, unknown);
 });
 
 test("the registry module reads no environment and imports only its types", () => {
