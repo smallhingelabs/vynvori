@@ -72,7 +72,7 @@ test("ledger-reservations exposes exactly the reviewed API (S5; no settle, hold,
 });
 
 test("ledger-entitlements exposes exactly the reviewed API (S7: slot and bundle-transition commands; no grant, settle, hold or credit-moving export)", () => {
-  assert.deepEqual(Object.keys(ledgerEntitlements).sort(), ["beginBundleClosure", "closeBundleWithForfeiture", "consumeRefinementSlot", "getBundleState", "markRefinementPending", "markRefinementUnknown", "openRefinements", "recordBundleDelivery", "reopenBundleAfterUnchargedFinal", "restoreRefinementSlot", "skipRefinementSlot"]);
+  assert.deepEqual(Object.keys(ledgerEntitlements).sort(), ["beginBundleClosure", "closeBundleWithForfeiture", "consumeRefinementSlot", "getBundleState", "listBundleEvidence", "markRefinementPending", "markRefinementUnknown", "openRefinements", "recordBundleDelivery", "recordCloseRequest", "recordDeliveryEvent", "reopenBundleAfterUnchargedFinal", "restoreRefinementSlot", "skipRefinementSlot"]);
 });
 
 test("ledger-invariants exposes exactly the reviewed API (S8: two read-only checks; no repair, release or resolve export)", () => {

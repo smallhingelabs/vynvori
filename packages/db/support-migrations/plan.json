@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "purpose": "vynvori-support",
+  "requires": ["vynvori_identity"],
+  "journalSchema": "vynvori_support_migrations",
+  "migrations": [
+    { "file": "0001_support_schema.sql", "sha256": "0dcdd51094fd10e01e587a3cd68db311e9a723a68c8d91a3748bedc8c08edf8d" }
+  ]
+}

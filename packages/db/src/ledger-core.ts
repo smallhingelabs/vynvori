@@ -271,9 +271,11 @@ export async function runLedgerCommand(db: LedgerDb, spec: LedgerCommandSpec, ca
 
 // ---- definer commands (0008, ADR-0021 S10) ------------------------------------------------------------------------------
 
-/** The five definer-owned command functions of migration 0008. Only these names can ever reach SQL through runDefinerCommand. */
-export type DefinerCommandFunction = "ledger_command_authorize" | "ledger_command_dispatch" | "ledger_command_release" | "ledger_command_settle" | "ledger_command_hold";
-const DEFINER_COMMAND_FUNCTIONS: ReadonlySet<string> = new Set<DefinerCommandFunction>(["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_release", "ledger_command_settle", "ledger_command_hold"]);
+/** The definer-owned command functions: the five of migration 0008 and the two evidence commands of 0009. Only these names can ever reach SQL through runDefinerCommand. */
+export type DefinerCommandFunction = "ledger_command_authorize" | "ledger_command_dispatch" | "ledger_command_release" | "ledger_command_settle" | "ledger_command_hold"
+  | "ledger_command_record_close_request" | "ledger_command_record_delivery";
+const DEFINER_COMMAND_FUNCTIONS: ReadonlySet<string> = new Set<DefinerCommandFunction>(["ledger_command_authorize", "ledger_command_dispatch", "ledger_command_release", "ledger_command_settle", "ledger_command_hold",
+  "ledger_command_record_close_request", "ledger_command_record_delivery"]);
 export interface DefinerCommandResult { readonly commandId: string; readonly replayed: boolean }
 
 /**
