@@ -76,8 +76,10 @@ BEGIN
     RAISE EXCEPTION 'trigger function fired from an unexpected context' USING ERRCODE = 'integrity_constraint_violation';
   END IF;
   PERFORM vynvori_composition.m3_lock_asset(NEW.composition_id, NEW.asset_id);
-  SELECT a.sha256 INTO v_sha FROM vynvori_composition.assets a WHERE a.composition_id = NEW.composition_id AND a.id = NEW.asset_id;
-  IF v_sha IS NULL OR v_sha <> NEW.asset_sha256 THEN
+  SELECT a.sha256 INTO v_sha FROM vynvori_composition.assets a JOIN vynvori_composition.compositions c ON c.id = a.composition_id
+    WHERE a.composition_id = NEW.composition_id AND a.id = NEW.asset_id
+      AND a.storefront_id IS NOT DISTINCT FROM NEW.decided_storefront AND c.storefront_id IS NOT DISTINCT FROM NEW.decided_storefront;
+  IF v_sha IS NULL OR v_sha IS DISTINCT FROM NEW.asset_sha256 THEN
     RAISE EXCEPTION 'quarantine decision does not match the asset row' USING ERRCODE = 'check_violation';
   END IF;
   SELECT e.to_status, e.seq, e.reason_code INTO v_status, v_seq, v_reason FROM vynvori_composition.asset_scan_events e
@@ -111,10 +113,12 @@ ALTER TABLE vynvori_composition.asset_quarantine_decisions ENABLE ALWAYS TRIGGER
 ALTER TABLE vynvori_composition.asset_quarantine_decisions ENABLE ALWAYS TRIGGER asset_quarantine_decisions_no_truncate;
 
 -- ---------------------------------------------------------------------------------------------------------------
--- The scan-event edge check from 0002, replaced. Every 0002 rule is kept word for word; the only addition is the guarded edge
--- quarantined -> pending. The rollback restores the 0002 body exactly.
+-- The scan-event edge check from 0002, replaced. Every 0002 rule is kept word for word; the additions are the guarded edge
+-- quarantined -> pending and a pinned search_path (security review: the 0002 function ran its = and <> through the inserting role's
+-- search_path, so a role with INSERT and CREATE on any schema could shadow an operator and forge any edge, including -> clean).
+-- The rollback restores the 0002 definition exactly.
 -- ---------------------------------------------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION vynvori_composition.check_scan_event() RETURNS trigger LANGUAGE plpgsql AS $fn$
+CREATE OR REPLACE FUNCTION vynvori_composition.check_scan_event() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
   current_status text;
   previous_seq integer;
@@ -217,7 +221,7 @@ BEGIN
 
   -- Absent, foreign owner, other storefront and untagged are the same NOT_FOUND: nothing about the asset is revealed.
   SELECT a.sha256 INTO v_sha FROM vynvori_composition.assets a JOIN vynvori_composition.compositions c ON c.id = a.composition_id
-    WHERE a.id = p_asset_id AND a.composition_id = v_composition AND c.owner_user_id = p_owner AND a.storefront_id = p_storefront;
+    WHERE a.id = p_asset_id AND a.composition_id = v_composition AND c.owner_user_id = p_owner AND a.storefront_id = p_storefront AND c.storefront_id = p_storefront;
   IF NOT FOUND THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'NOT_FOUND'); END IF;
 
   SELECT e.to_status, e.seq, e.reason_code INTO v_status, v_seq, v_reason FROM vynvori_composition.asset_scan_events e

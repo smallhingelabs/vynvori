@@ -8,6 +8,6 @@
     { "file": "0002_asset_access_and_limits.sql", "sha256": "f066494fcbce66f4851340aafcbd0b5c6b3d01116f0db63623a7ca9479e113c8" },
     { "file": "0003_storefront_tag.sql", "sha256": "6bc9d157dd25c7e349b8989d5d68718ec76321aa33af111da8da183af118daf2" },
     { "file": "0004_guest_object_removals.sql", "sha256": "e59cc7f3b8dbb4cf04ff5f917527fac8003e39d10568f0bdaf082166ee2f12fd" },
-    { "file": "0005_quarantine_release.sql", "sha256": "f5afed19e7b5f3ce115bc920f30811ab49292593ef3762641d7df5fb6ca6033a" }
+    { "file": "0005_quarantine_release.sql", "sha256": "0cf9a0087e406345579ebc405fe2296a802599e6ffc3c35ef8cdbded20f64e8a" }
   ]
 }

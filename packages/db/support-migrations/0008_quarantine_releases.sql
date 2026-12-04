@@ -73,10 +73,11 @@ BEGIN
   END IF;
   SELECT * INTO v_event FROM vynvori_support.case_events e WHERE e.event_id = NEW.event_id AND e.case_id = NEW.case_id;
   SELECT * INTO v_case FROM vynvori_support.support_cases c WHERE c.case_id = NEW.case_id;
-  IF v_event.event_id IS NULL OR v_case.case_id IS NULL OR v_case.kind <> 'quarantine_review' OR v_case.storefront_id <> NEW.storefront_id
-     OR v_case.subject_ref <> NEW.asset_ref::text OR v_event.event_kind <> 'state_changed' OR v_event.actor_kind <> 'staff'
-     OR v_event.audit_id IS DISTINCT FROM NEW.audit_id OR v_event.actor_ref <> NEW.grant_id::text OR v_event.reason_code <> NEW.reason_code
-     OR v_event.to_state <> (CASE NEW.outcome WHEN 'confirmed_threat' THEN 'resolved_upheld' ELSE 'resolved_not_upheld' END) THEN
+  -- IS DISTINCT FROM throughout (security review): a NULL on either side must fail the check, never pass it.
+  IF v_event.event_id IS NULL OR v_case.case_id IS NULL OR v_case.kind IS DISTINCT FROM 'quarantine_review' OR v_case.storefront_id IS DISTINCT FROM NEW.storefront_id
+     OR v_case.subject_ref IS DISTINCT FROM NEW.asset_ref::text OR v_event.event_kind IS DISTINCT FROM 'state_changed' OR v_event.actor_kind IS DISTINCT FROM 'staff'
+     OR v_event.audit_id IS DISTINCT FROM NEW.audit_id OR v_event.actor_ref IS DISTINCT FROM NEW.grant_id::text OR v_event.reason_code IS DISTINCT FROM NEW.reason_code
+     OR v_event.to_state IS DISTINCT FROM (CASE NEW.outcome WHEN 'confirmed_threat' THEN 'resolved_upheld' ELSE 'resolved_not_upheld' END) THEN
     RAISE EXCEPTION 'a quarantine decision must hang off the staff event that closed its quarantine_review case' USING ERRCODE = 'integrity_constraint_violation';
   END IF;
   RETURN NEW;

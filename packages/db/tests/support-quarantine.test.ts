@@ -48,7 +48,7 @@ test("pure: composition 0005 is additive, grants nothing, pins every new functio
   assert.equal([...code.matchAll(/SECURITY DEFINER/g)].length, 1, "exactly one definer: quarantine_decision_record");
   assert.equal([...code.matchAll(/CREATE TABLE vynvori_composition\.\w+ ?\(/g)].length, 1);
   assert.equal([...code.matchAll(/CREATE FUNCTION vynvori_composition\.\w+\(/g)].length, 3);
-  assert.equal([...code.matchAll(/LANGUAGE plpgsql (SECURITY DEFINER )?SET search_path = pg_catalog, pg_temp/g)].length, 3, "the three new functions pin search_path");
+  assert.equal([...code.matchAll(/LANGUAGE plpgsql (SECURITY DEFINER )?SET search_path = pg_catalog, pg_temp/g)].length, 4, "the three new functions and the replaced check_scan_event pin search_path");
   assert.equal([...code.matchAll(/ENABLE ALWAYS TRIGGER/g)].length, 4, "every decision-table guard fires under session_replication_role = replica");
   const inserts = [...code.matchAll(/INSERT INTO vynvori_composition\.asset_scan_events[^;]*;/g)].map(match => match[0]);
   assert.equal(inserts.length, 1);
@@ -66,13 +66,15 @@ test("pure: composition 0005 is additive, grants nothing, pins every new functio
 
 test("pure: composition 0005 rollback restores the 0002 check_scan_event body word for word", () => {
   const body = (sql: string) => {
-    const match = /CREATE (?:OR REPLACE )?FUNCTION vynvori_composition\.check_scan_event\(\) RETURNS trigger LANGUAGE plpgsql AS \$fn\$([\s\S]*?)\$fn\$/.exec(sql);
+    const match = /CREATE (?:OR REPLACE )?FUNCTION vynvori_composition\.check_scan_event\(\) RETURNS trigger LANGUAGE plpgsql (?:SET search_path = pg_catalog, pg_temp )?AS \$fn\$([\s\S]*?)\$fn\$/.exec(sql);
     assert.ok(match);
     return match[1];
   };
   const original = body(read("../composition-migrations/0002_asset_access_and_limits.sql"));
   assert.equal(body(COMPOSITION_0005_DOWN()), original);
   assert.notEqual(body(COMPOSITION_0005()), original, "0005 changes the body (the guarded edge)");
+  assert.match(COMPOSITION_0005(), /check_scan_event\(\) RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS/, "0005 pins the trigger's search_path");
+  assert.match(COMPOSITION_0005_DOWN(), /check_scan_event\(\) RETURNS trigger LANGUAGE plpgsql AS \$fn\$/, "the rollback restores the 0002 definition, without the pin");
 });
 
 test("pure: support 0008 is additive, grants nothing, has one definer command and names the composition store only through its definer", () => {
@@ -303,6 +305,9 @@ test("SA9 quarantine release across composition 0005 and support 0008 under dedi
         [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()]), sqlCode("42501"), "only the support definer may call the composition definer");
       await assert.rejects(runtime.query("INSERT INTO vynvori_support.quarantine_decisions(decision_id) VALUES ($1)", [randomUUID()]), sqlCode("42501"));
       await assert.rejects(runtime.query("SELECT 1 FROM vynvori_composition.asset_quarantine_decisions"), sqlCode("42501"));
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_auth_members WHERE roleid IN ($1::regrole, $2::regrole)", [roles.compositionOwner, roles.caseRoles.definer])).rows[0].n, 0,
+        "no role is a member of either definer owner (membership would pass the write guards)");
+      assert.deepEqual((await admin.query("SELECT proconfig FROM pg_proc WHERE oid = 'vynvori_composition.check_scan_event()'::regprocedure")).rows[0].proconfig, ["search_path=pg_catalog, pg_temp"]);
       const columns = (await admin.query(`SELECT column_name FROM information_schema.columns WHERE (table_schema, table_name) IN (('vynvori_support','quarantine_decisions'),('vynvori_composition','asset_quarantine_decisions'))`)).rows;
       assert.ok(!columns.some(row => /email|amount|price|cents|currency|credit|balance|refund|cost/i.test(String(row.column_name))));
     });
@@ -453,6 +458,31 @@ test("SA9 quarantine release across composition 0005 and support 0008 under dedi
         await assert.rejects(forgedDecision(admin, asset), sqlMessage(/quarantined at the named episode/), "the released asset is no longer quarantined");
         await assert.rejects(forgedEdge(admin, "quarantine-decision:" + recordId), sqlMessage(/not allowed/), "a decision for another asset cannot be cited");
       } finally { await admin.query("RESET ROLE"); }
+      // Operator shadowing (security review finding 1, reproduced against the 0002 definition): a scan writer that may also CREATE in some
+      // schema defines its own text "=" and puts that schema first. The pinned search_path of the 0005 trigger ignores it.
+      const shadow = roles.compositionOwner.replace("m8a_qown_", "m8a_qshd_");
+      await admin.query(`CREATE ROLE ${q(shadow)} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB`);
+      try {
+        await admin.query(`CREATE SCHEMA ${q(shadow)} AUTHORIZATION ${q(shadow)}`);
+        await admin.query(`GRANT USAGE ON SCHEMA vynvori_composition TO ${q(shadow)}`);
+        await admin.query(`GRANT SELECT ON vynvori_composition.compositions, vynvori_composition.assets TO ${q(shadow)}`);
+        await admin.query(`GRANT SELECT, INSERT ON vynvori_composition.asset_scan_events, vynvori_composition.asset_scan_attempts TO ${q(shadow)}`);
+        await admin.query(`SET ROLE ${q(shadow)}`);
+        try {
+          await admin.query(`CREATE FUNCTION ${q(shadow)}.always(text, text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true'`);
+          await admin.query(`CREATE OPERATOR ${q(shadow)}.= (LEFTARG = text, RIGHTARG = text, FUNCTION = ${q(shadow)}.always)`);
+          await admin.query(`SET search_path = ${q(shadow)}, pg_catalog`);
+          assert.equal((await admin.query("SELECT 'a'::text = 'b'::text AS shadowed")).rows[0].shadowed, true, "the shadow operator is live in this session");
+          const attempt = randomUUID();
+          await admin.query("INSERT INTO vynvori_composition.asset_scan_attempts(attempt_id, asset_id, composition_id, started_at, lease_expires_at, finished_at, outcome) VALUES ($1,$2,$3, now() - interval '2 minutes', now() - interval '1 minute', now(), 'completed')",
+            [attempt, fresh.assetId, fresh.compositionId]);
+          await assert.rejects(admin.query(`INSERT INTO vynvori_composition.asset_scan_events(asset_id, composition_id, seq, from_status, to_status, asset_sha256, attempt_id, scanner_id, engine_version, definitions_version, evidence_ref)
+            VALUES ($1,$2,2,'quarantined','clean',$3,$4,'forged','1','1','evidence://forged')`, [fresh.assetId, fresh.compositionId, fresh.hash, attempt]), sqlMessage(/not allowed/), "quarantined -> clean stays impossible");
+        } finally { await admin.query("RESET search_path"); await admin.query("RESET ROLE"); }
+      } finally {
+        await admin.query(`DROP OWNED BY ${q(shadow)}`).catch(() => undefined);
+        await admin.query(`DROP ROLE IF EXISTS ${q(shadow)}`).catch(() => undefined);
+      }
       await admin.query("SET session_replication_role = replica");
       try {
         await assert.rejects(forgedDecision(admin), sqlMessage(/written only by quarantine_decision_record/), "replica mode");
@@ -539,6 +569,7 @@ test("SA9 quarantine release across composition 0005 and support 0008 under dedi
       const restored = (await admin.query("SELECT md5(prosrc) AS h FROM pg_proc WHERE oid = 'vynvori_composition.check_scan_event()'::regprocedure")).rows[0].h as string;
       const original = /FUNCTION vynvori_composition\.check_scan_event\(\) RETURNS trigger LANGUAGE plpgsql AS \$fn\$([\s\S]*?)\$fn\$/.exec(read("../composition-migrations/0002_asset_access_and_limits.sql"))![1]!;
       assert.equal(restored, createHash("md5").update(original).digest("hex"), "the live trigger body is the 0002 body again");
+      assert.equal((await admin.query("SELECT proconfig FROM pg_proc WHERE oid = 'vynvori_composition.check_scan_event()'::regprocedure")).rows[0].proconfig, null, "and its 0002 configuration (no pinned path)");
       // Support 0008 back while composition 0005 is absent: the command answers UNAVAILABLE and writes nothing.
       assert.equal((await applySupportMigrations(admin, { database: databaseFor("quarantine"), role: "synthetic", planSha256: supportMigrationPlan().digest })).applied, 1);
       await admin.query(`ALTER FUNCTION ${DECIDE_SIG} OWNER TO ${q(roles.caseRoles.definer)}`);
