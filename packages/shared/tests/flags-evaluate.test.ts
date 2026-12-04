@@ -77,7 +77,11 @@ test("expiry: a row is valid through the end of its UTC day; release and dev kin
   assert.deepEqual(isOpen("gate", at("2026-12-04T00:00:00Z"), dated("gate")), { open: true }, "launch gates may omit expires");
   for (const flag of ["rel", "dev"]) assert.deepEqual(isOpen(flag, at("2026-12-04T00:00:00Z"), dated(flag)), { open: false, reason: "expired" }, `${flag} needs expires`);
   assert.deepEqual(isOpen("rel", at("2026-12-04T00:00:00Z"), dated("rel", "2026-12-31")), { open: true });
-  for (const bad of ["tomorrow", "2026-13-45", "2026-12-04T00:00:00Z", "", "12/04/2026"]) assert.deepEqual(isOpen("gate", at("2026-12-04T00:00:00Z"), dated("gate", bad)), { open: false, reason: "expired" }, JSON.stringify(bad));
+  for (const bad of ["tomorrow", "2026-13-45", "2026-12-04T00:00:00Z", "", "12/04/2026", "2026-02-30", "2026-04-31", "2026-12-00", "2027-02-29"]) assert.deepEqual(isOpen("gate", at("2026-12-04T00:00:00Z"), dated("gate", bad)), { open: false, reason: "expired" }, JSON.stringify(bad));
+  // An invalid clock never keeps an expiring row alive.
+  assert.deepEqual(isOpen("gate", at("not a date"), dated("gate", "2026-12-31")), { open: false, reason: "expired" });
+  assert.deepEqual(isOpen("gate", ctx("vynvori", "preview", {}, new Date(Number.NaN)), dated("gate", "2020-01-01")), { open: false, reason: "expired" });
+  assert.deepEqual(isOpen("gate", at("2028-02-29T12:00:00Z"), dated("gate", "2028-02-29")), { open: true }, "a real leap day is valid");
   // A live row still opens when an older row for the same flag has expired.
   const two = deps(registry, [row("gate" as FlagKey, "vynvori", "preview", { expires: "2020-01-01" }), row("gate" as FlagKey, "vynvori", "preview")]);
   assert.deepEqual(isOpen("gate", at("2026-12-04T00:00:00Z"), two), { open: true });
@@ -169,6 +173,16 @@ test("parseServerConfig routes every feature through the evaluator and keeps the
   // Environment can never open a flag by itself.
   for (const flag of FLAG_KEYS) assert.equal(parseServerConfig({ FLAGS_KILL: flag }).features[flag], false);
   assert.ok(Object.isFrozen(enrolled.features));
+});
+
+test("an environment value alone never opens any flag in the evaluator, with or without the canary", () => {
+  for (const flag of FLAG_KEYS) {
+    const key = `VYNVORI_${flag.replaceAll(".", "_").toUpperCase()}`;
+    for (const brand of STOREFRONT_IDS) for (const deployment of DEPLOYMENT_CLASSES) for (const base of [{}, CANARY, configEnv]) {
+      const decision = isOpen(flag, ctx(brand, deployment, { ...base, [key]: "true" }));
+      assert.equal(decision.open, flag === "identity.central_sso" && brand === "vynvori" && deployment === "preview" && base === CANARY, `${flag} ${brand} ${deployment}`);
+    }
+  }
 });
 
 test("FLAGS_KILL: whitespace and an empty list are fine, an unknown key throws without echoing it", () => {

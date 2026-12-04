@@ -100,8 +100,10 @@ function activationState(flag: FlagDefinition, key: string, ctx: FlagContext, ro
       return "active";
     }
     // A malformed date is treated as expired. A row is valid through the end of its `expires` day in UTC.
-    const end = ISO_DATE.test(row.expires) ? Date.parse(`${row.expires}T00:00:00Z`) + DAY_MS : Number.NaN;
-    if (Number.isNaN(end) || ctx.now.getTime() >= end) { sawExpired = true; continue; }
+    // An impossible calendar day (2026-02-30) is malformed, not rolled forward. An invalid `now` also counts as expired.
+    const start = ISO_DATE.test(row.expires) ? Date.parse(`${row.expires}T00:00:00Z`) : Number.NaN;
+    const valid = !Number.isNaN(start) && new Date(start).toISOString().slice(0, 10) === row.expires;
+    if (!valid || !(ctx.now.getTime() < start + DAY_MS)) { sawExpired = true; continue; }
     return "active";
   }
   return sawExpired ? "expired" : "none";
