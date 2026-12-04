@@ -6,8 +6,9 @@
 // request are not business decisions and are not stored. The engine has no clock of its own: time is an injected value, and the
 // simulation moves only on the explicit `advance` command.
 //
-// SM1 handles brief, Director, plan approval, the offer, the promo, the bundle quote and `advance` for the Director job and the promo. The
-// commands of SM2a and SM2b answer a plain "not built yet" rejection until those steps replace this dispatch entry by entry.
+// SM1 handles brief, Director, plan approval, the offer, the promo, the bundle quote and `advance` for the Director job and the promo. SM2a adds
+// authorize_bundle, select_version and `advance` for the three concept slots. The commands of SM2b answer a plain "not built yet" rejection
+// until that step replaces this dispatch entry by entry.
 import type { QuoteViewV3 } from "@vynvori/contracts";
 import { studioScope, type StudioScope } from "../scope";
 import { createMemoryStudioStore } from "./memory-store";
@@ -16,7 +17,10 @@ import { SCENARIOS, type Scenario } from "../fixtures/scenarios";
 import { saveBrief } from "./brief";
 import { advanceDirector, approvePlan, startDirector } from "./director";
 import { canonicalJson, deterministicId, replayDecision, requestHash } from "./idempotency";
-import { advancePromo, authorizePromo, quotePromo } from "./promo";
+import { authorizePromo, quotePromo } from "./promo";
+import { authorizeBundle } from "./post/authorize";
+import { advanceOperation } from "./post/outcomes";
+import { selectVersion } from "./post/select";
 import { customerCodeFor, entryScreen, projectScreen } from "./projection";
 import { promoQuoteView, quoteBundle, scenarioById, LATE_REVOCATION_SCENARIOS, environmentFor } from "./quote";
 import {
@@ -57,8 +61,10 @@ export type StudioEngineOptions = Readonly<{ store?: StudioStorePort; clock?: Cl
 /** The clock used when a caller injects none: one fixed marker instant, so a replay is byte-identical. */
 export const FIXED_CLOCK: Clock = Object.freeze({ nowIso: () => "2000-01-01T00:00:00.000Z" });
 
-/** Commands SM1 implements. The rest belong to SM2a and SM2b. */
-const SM1_KINDS: ReadonlySet<string> = new Set(["save_brief", "start_director", "approve_plan", "quote_promo", "authorize_promo", "quote_bundle", "advance"]);
+/** Commands SM1 and SM2a implement. The rest belong to SM2b. */
+const BUILT_KINDS: ReadonlySet<string> = new Set([
+  "save_brief", "start_director", "approve_plan", "quote_promo", "authorize_promo", "quote_bundle", "advance", "authorize_bundle", "select_version",
+]);
 const RETRIES = 4;
 
 export function createStudioEngine(options: StudioEngineOptions = {}): StudioEngine {
@@ -76,7 +82,7 @@ export function createStudioEngine(options: StudioEngineOptions = {}): StudioEng
   const currentScreen = async (ctx: EngineContext, record: ProjectRecord | null): Promise<StudioScreenV1 | null> => (record ? projectScreen(ctx, record) : null);
 
   function run(ctx: EngineContext, command: MockStudioCommand, record: ProjectRecord | null, newProjectId: string): Outcome {
-    if (!SM1_KINDS.has(command.kind)) return reject("WRONG_STAGE", "This action is not built yet in this simulation.");
+    if (!BUILT_KINDS.has(command.kind)) return reject("WRONG_STAGE", "This action is not built yet in this simulation.");
     if (command.kind === "save_brief") return saveBrief(ctx, record, newProjectId, command.brief);
     if (!record) return reject("NOT_FOUND", "Unknown project.");
     switch (command.kind) {
@@ -85,7 +91,9 @@ export function createStudioEngine(options: StudioEngineOptions = {}): StudioEng
       case "quote_promo": return quotePromo(ctx, record, { directionId: command.directionId });
       case "authorize_promo": return authorizePromo(ctx, record, { quoteId: command.quoteId });
       case "quote_bundle": return quoteBundle(ctx, record, { approvedPlanVersionId: command.approvedPlanVersionId, directionIds: command.directionIds });
-      case "advance": return record.director?.jobId === command.operationId ? advanceDirector(record) : advancePromo(ctx, record, command.operationId);
+      case "authorize_bundle": return authorizeBundle(ctx, record, { quoteId: command.quoteId });
+      case "select_version": return selectVersion(ctx, record, { versionId: command.versionId });
+      case "advance": return record.director?.jobId === command.operationId ? advanceDirector(record) : advanceOperation(ctx, record, command.operationId);
       default: return reject("WRONG_STAGE", "This action is not built yet in this simulation.");
     }
   }

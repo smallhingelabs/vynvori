@@ -1,4 +1,4 @@
-// Projection: ProjectRecord -> parsed StudioScreenV1 for ST-00 to ST-08 (ADR-0026 D6). SM2a and SM2b add ST-09 to ST-17 in one dispatch each.
+// Projection: ProjectRecord -> parsed StudioScreenV1 for ST-00 to ST-11 (ADR-0026 D6). SM2a added ST-09 to ST-11 in one dispatch; SM2b adds ST-12 to ST-17.
 //
 // The engine returns ONLY screens parsed with the strict public schema, so an unknown field, a stage that disagrees with its screen id or a
 // missing field fails here, not in a browser. Receipts carry customer units only. No money, no currency, no provider field, no percentage.
@@ -10,6 +10,7 @@ import { briefDisplay, briefVersionId } from "./brief";
 import { promoStatusOf, promoView } from "./offers";
 import { planProjection } from "./plan";
 import { promoOperationView } from "./promo";
+import { bundleProjection, type BundleProjection } from "./post/slots";
 import { availabilityOf, bundleQuoteView, environmentFor, type Environment } from "./quote";
 import type { EngineContext, EngineFailureCode, ProjectRecord, ScreenView } from "./store";
 import { OFFER_DISCLOSURES } from "./offers";
@@ -25,17 +26,22 @@ export type ProjectionOptions = Readonly<{ view?: ScreenView; errorCode?: Custom
 
 const projectRoute = (projectId: string) => `/studio/projects/${projectId}`;
 
-function planState(record: ProjectRecord): PlanStateV1 {
+function planState(record: ProjectRecord, bundle: BundleProjection | null): PlanStateV1 {
+  if (record.approved && bundle) {
+    // The three slots map one to one onto the approved directions; bundleProjection checked it through planHasValidConceptSlotMapping.
+    return { kind: "bundle_authorized", planVersionId: record.approved.planVersionId, approvalHash: record.approved.approvalHash, directions: planProjection(record.projectId, { kind: "approved", plan: record.approved }).directions, conceptSlots: [...bundle.slots] } as PlanStateV1;
+  }
   if (record.approved) return { kind: "approved", planVersionId: record.approved.planVersionId, approvalHash: record.approved.approvalHash, directions: planProjection(record.projectId, { kind: "approved", plan: record.approved }).directions, conceptSlots: [] };
   return record.draft ? { kind: "unapproved", draftPlanId: record.draft.draftPlanId, conceptSlots: [] } : { kind: "unapproved", conceptSlots: [] };
 }
 
 function statusOf(ctx: EngineContext, record: ProjectRecord, env: Environment, allowed: readonly SafeActionV1[], errorCode: CustomerErrorCode | null): StudioStatusV3 {
-  const quoteId = record.promo.quote?.quoteId ?? "";
+  const quoteId = record.promo.quote?.quoteId ?? "", bundle = record.bundle ? bundleProjection(record) : null;
+  const promoOperations = Object.values(record.operations).filter(operation => operation.kind === "promo").map(operation => promoOperationView(operation, quoteId));
   return {
-    schemaVersion: "studio-status.v3", projectId: record.projectId as StudioStatusV3["projectId"], plan: planState(record), deliveredConceptCount: 0, packageState: null,
-    promoStatus: promoStatusOf(promoView(ctx, record)), customerOperations: Object.values(record.operations).map(operation => promoOperationView(operation, quoteId)),
-    bundleFinancials: null, capabilities: availabilityOf(env), allowedActions: [...allowed], currentErrorCode: errorCode, refinements: [],
+    schemaVersion: "studio-status.v3", projectId: record.projectId as StudioStatusV3["projectId"], plan: planState(record, bundle), deliveredConceptCount: bundle?.deliveredCount ?? 0, packageState: bundle?.packageState ?? null,
+    promoStatus: promoStatusOf(promoView(ctx, record)), customerOperations: [...promoOperations, ...(bundle?.operations ?? [])],
+    bundleFinancials: bundle?.financials ?? null, capabilities: availabilityOf(env), allowedActions: [...allowed], currentErrorCode: errorCode ?? bundle?.errorCode ?? null, refinements: [...(bundle?.refinements ?? [])] as StudioStatusV3["refinements"],
   };
 }
 
@@ -46,6 +52,18 @@ function screenOf(ctx: EngineContext, record: ProjectRecord, env: Environment, s
     supportCases: record.cases.map(({ caseId, kind, state, publicMessage }) => ({ caseId, kind, state, publicMessage })), history: [],
     ...(recovery === undefined ? {} : { recovery }), screenId, stage, ...shape,
   });
+}
+
+/**
+ * ST-09 to ST-11: the three concept cards, each with its own customer-safe receipt, and the package's aggregate summary. ST-11 (all three
+ * stored) is where choosing opens; the refinement actions are offered only while the package is open for refinements (SM2b runs them).
+ */
+function conceptScreen(ctx: EngineContext, record: ProjectRecord, env: Environment, screenId: string, stage: string, route: string, errorCode: CustomerErrorCode | null): StudioScreenV1 {
+  const bundle = bundleProjection(record);
+  const allowed: SafeActionV1[] = screenId === "ST-11"
+    ? ["select_concept", ...(record.bundle?.state === "open_for_refinements" ? (["skip_refinement", "authorize_refinement"] as const) : []), "open_support"]
+    : ["view_partial", "open_support"];
+  return screenOf(ctx, record, env, screenId, stage, route, { conceptCards: bundle.cards, bundleFinancials: bundle.financials }, allowed, errorCode ?? bundle.errorCode, bundle.recovery ?? undefined);
 }
 
 /** The screens that need no project: the entry (ST-00) and the two empty brief forms (ST-01 and ST-02). */
@@ -105,7 +123,16 @@ export function projectScreen(ctx: EngineContext, record: ProjectRecord, options
       const allowed: SafeActionV1[] = quote.quote === null ? ["open_support"] : quote.canAuthorize ? ["inspect_quote", "authorize_bundle"] : ["inspect_quote"];
       return screenOf(ctx, record, env, "ST-08", "concept_quote", route, { quote: quote.quote }, allowed, errorCode ?? quote.errorCode);
     }
+    case "bundle_authorized":
+    case "concepts_running":
+      return conceptScreen(ctx, record, env, "ST-09", "concepts_running", route, errorCode);
+    case "concepts_partial":
+      return conceptScreen(ctx, record, env, "ST-10", "concepts_partial", route, errorCode);
+    case "concepts_ready":
+    case "selected_concept":
+    case "refinements_open":
+      return conceptScreen(ctx, record, env, "ST-11", "concepts_review", route, errorCode);
     default:
-      throw new Error(`Stage ${record.stage} has no screen before M6a SM2a`);
+      throw new Error(`Stage ${record.stage} has no screen before M6a SM2b`);
   }
 }
