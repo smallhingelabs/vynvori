@@ -11,18 +11,19 @@ import { assertDisposableTarget, assertServerIsDisposableSynthetic, databaseFor,
 const planDir = new URL("../support-migrations", import.meta.url).pathname;
 const code = (c: string) => (e: unknown) => e instanceof SupportMigrationError && e.code === c;
 
-test("support plan loads, pins the reviewed SQL and lists 0001 (schema), 0002 (staff grants, SA2) and 0003 (cases, SA3)", () => {
+test("support plan loads, pins the reviewed SQL and lists 0001 (schema), 0002 (staff grants, SA2), 0003 (cases, SA3) and 0004 (policy versions, SA4)", () => {
   const plan = supportMigrationPlan();
-  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_support_schema.sql", "0002_staff_grants.sql", "0003_cases.sql"]);
+  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_support_schema.sql", "0002_staff_grants.sql", "0003_cases.sql", "0004_policy_versions.sql"]);
   assert.match(plan.digest, /^[a-f0-9]{64}$/); assert.deepEqual(plan.plan.requires, ["vynvori_identity"]);
   assert.equal(plan.plan.purpose, "vynvori-support"); assert.equal(plan.plan.journalSchema, "vynvori_support_migrations");
 });
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here (the planSha256 argument alone is circular).
-const GOLDEN_PLAN_JSON_SHA256 = "fc578bff557205d5881fc30ffbd294ae9804d3ff9335cc3272e53bbcf2c2f849";
+const GOLDEN_PLAN_JSON_SHA256 = "a4f43679a0e1d5ed550510ab01518f150a7aa922f91e749c840c377d54f5caf3";
 const GOLDEN_0001_SQL_SHA256 = "0dcdd51094fd10e01e587a3cd68db311e9a723a68c8d91a3748bedc8c08edf8d";
 const GOLDEN_0002_SQL_SHA256 = "9d968ea7baac1a98955c86d46dc9a6d63e35b73cbc87fc091baaf6e44e255333";
 const GOLDEN_0003_SQL_SHA256 = "e7dccdaac7fbfd440d34e89f65163fe2fc5df025fef138f4b6d6617f97124a88";
+const GOLDEN_0004_SQL_SHA256 = "00b9e7a9490d172c0424b44b5e8902bdabc5c735dd34ac8f09d7aacd2519250e";
 const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 test("golden digests pin plan.json and 0001 independently of the loader", () => {
   assert.equal(sha(join(planDir, "plan.json")), GOLDEN_PLAN_JSON_SHA256);
@@ -33,6 +34,8 @@ test("golden digests pin plan.json and 0001 independently of the loader", () => 
   assert.equal(supportMigrationPlan().migrations[1]!.sha256, GOLDEN_0002_SQL_SHA256);
   assert.equal(sha(join(planDir, "0003_cases.sql")), GOLDEN_0003_SQL_SHA256);
   assert.equal(supportMigrationPlan().migrations[2]!.sha256, GOLDEN_0003_SQL_SHA256);
+  assert.equal(sha(join(planDir, "0004_policy_versions.sql")), GOLDEN_0004_SQL_SHA256);
+  assert.equal(supportMigrationPlan().migrations[3]!.sha256, GOLDEN_0004_SQL_SHA256);
 });
 
 test("0001 is additive: one CREATE SCHEMA vynvori_support and nothing else (no grants, drops, tables, functions, roles, rows, identity, ledger, composition or Medusa)", () => {
@@ -134,15 +137,16 @@ test("support migration journal: apply, replay, drift, rollback guards, up-down-
   const down1 = readFileSync(join(planDir, "rollback/0001_support_schema.down.sql"), "utf8");
   const down2 = readFileSync(join(planDir, "rollback/0002_staff_grants.down.sql"), "utf8");
   const down3 = readFileSync(join(planDir, "rollback/0003_cases.down.sql"), "utf8");
-  const downAll = down3 + "\n" + down2 + "\n" + down1; // reverse order: 0003, then 0002, then 0001
+  const down4 = readFileSync(join(planDir, "rollback/0004_policy_versions.down.sql"), "utf8");
+  const downAll = down4 + "\n" + down3 + "\n" + down2 + "\n" + down1; // reverse order: 0004, 0003, 0002, then 0001
   const schemas = async () => (await client.query("SELECT nspname FROM pg_namespace WHERE nspname LIKE 'vynvori_support%' ORDER BY 1")).rows.map(r => r.nspname);
   try {
     await t.test("fresh apply created the support schema and the journal, and nothing else in it", async () => {
       assert.deepEqual(await schemas(), ["vynvori_support", "vynvori_support_migrations"]);
       assert.deepEqual((await client.query("SELECT file, sha256 FROM vynvori_support_migrations.applied ORDER BY file")).rows, plan.migrations.map(m => ({ file: m.file, sha256: m.sha256 })));
-      // 0001 itself creates nothing; the only objects are the ones 0002 (SA2, staff grants) adds: three tables and eleven functions; 0003 (SA3, cases) adds five tables and twenty-seven functions.
-      assert.deepEqual((await client.query("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='vynvori_support' AND c.relkind='r' ORDER BY 1")).rows.map(r => r.relname), ["case_assignments", "case_events", "case_evidence", "case_intake_keys", "staff_audit", "staff_grant_events", "staff_grants", "support_cases"]);
-      assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='vynvori_support'")).rows[0].n, 38, "eleven staff functions and twenty-seven case functions");
+      // 0001 itself creates nothing; the only objects are the ones 0002 (SA2, staff grants) adds: three tables and eleven functions; 0003 (SA3, cases) adds five tables and twenty-seven functions; 0004 (SA4, policy) adds two tables and seven functions.
+      assert.deepEqual((await client.query("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='vynvori_support' AND c.relkind='r' ORDER BY 1")).rows.map(r => r.relname), ["case_assignments", "case_events", "case_evidence", "case_intake_keys", "policy_approvals", "staff_audit", "staff_grant_events", "staff_grants", "support_cases", "support_policy_versions"]);
+      assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='vynvori_support'")).rows[0].n, 45, "eleven staff, twenty-seven case and seven policy functions");
     });
     await t.test("replay applies nothing; journal drift is HISTORY_OR_SCHEMA_DRIFT", async () => {
       assert.equal((await applySupportMigrations(client, expected)).applied, 0);
@@ -159,13 +163,14 @@ test("support migration journal: apply, replay, drift, rollback guards, up-down-
       assert.deepEqual(await schemas(), ["vynvori_support", "vynvori_support_migrations"], "a refused rollback leaves both schemas intact");
       await client.query("DROP FUNCTION vynvori_support.synthetic_probe()");
     });
-    await t.test("0001 down refuses while 0002 and 0003 are applied; 0003, 0002 then 0001 down remove both schemas; a second down says schema not present; apply re-applies both", async () => {
-      await assert.rejects(client.query(down1), /refusing rollback/, "0002 and 0003 must be rolled back first");
+    await t.test("0001 down refuses while 0002, 0003 and 0004 are applied; 0004, 0003, 0002 then 0001 down remove both schemas; a second down says schema not present; apply re-applies both", async () => {
+      await assert.rejects(client.query(down1), /refusing rollback/, "0002, 0003 and 0004 must be rolled back first");
       await assert.rejects(client.query(down2), /refusing rollback/, "0003 must be rolled back before 0002");
+      await assert.rejects(client.query(down3), /refusing rollback/, "0004 must be rolled back before 0003");
       await client.query(downAll);
       assert.deepEqual(await schemas(), []);
       await assert.rejects(client.query(down1), /schema not present/);
-      assert.equal((await applySupportMigrations(client, expected)).applied, 3);
+      assert.equal((await applySupportMigrations(client, expected)).applied, 4);
       assert.deepEqual(await schemas(), ["vynvori_support", "vynvori_support_migrations"]);
     });
     await t.test("the rollback does not touch the identity schema or any other journal", async () => {
@@ -173,7 +178,7 @@ test("support migration journal: apply, replay, drift, rollback guards, up-down-
       await client.query("INSERT INTO vynvori_identity.profiles(id,issuer,subject) VALUES($1,'https://synthetic.invalid','support-rollback-probe')", [profile]);
       await client.query(downAll);
       assert.equal((await client.query("SELECT count(*)::int AS n FROM vynvori_identity.profiles WHERE id=$1", [profile])).rows[0].n, 1);
-      assert.equal((await applySupportMigrations(client, expected)).applied, 3);
+      assert.equal((await applySupportMigrations(client, expected)).applied, 4);
     });
     await t.test("the in-transaction identity check rejects a different database or role than expected", async () => {
       await assert.rejects(applySupportMigrations(client, { ...expected, database: databaseFor("fixture") }), code("TARGET_REJECTED"));
