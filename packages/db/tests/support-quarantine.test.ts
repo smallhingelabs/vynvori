@@ -465,6 +465,29 @@ test("SA9 quarantine release across composition 0005 and support 0008 under dedi
       assert.equal((await latestEvent(admin, fresh.assetId)).to_status, "quarantined");
     });
 
+    await t.test("lock first: the decision waits on the asset lock (composition, then asset) that a scan writer holds, before it reads the scan status", async () => {
+      const owner = await insertProfile(admin);
+      const asset = await seedAsset(admin, owner, STORE, "timeout");
+      const c = await quarantineCase(owner, asset.assetId);
+      const holder = await storePool.connect();
+      let pending: Promise<unknown> | undefined;
+      try {
+        await holder.query("BEGIN");
+        await holder.query("SELECT vynvori_composition.m3_lock_asset($1, $2)", [asset.compositionId, asset.assetId]);
+        pending = decide(c.caseId, c.revision, "released_for_rescan");
+        let waiting = 0;
+        for (let i = 0; i < 100 && waiting === 0; i++) {
+          waiting = (await admin.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE usename IS NOT NULL AND wait_event_type = 'Lock' AND wait_event = 'advisory' AND query LIKE '%support_quarantine_decide%'")).rows[0].n;
+          if (waiting === 0) await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        assert.equal(waiting, 1, "the decision is parked on the advisory lock the scan writer holds");
+        assert.equal((await latestEvent(admin, asset.assetId)).to_status, "quarantined", "nothing was written while it waits");
+      } finally { await holder.query("ROLLBACK").catch(() => undefined); holder.release(); }
+      const result = await pending as { ok: boolean };
+      assert.ok(result.ok, JSON.stringify(result));
+      assert.equal((await latestEvent(admin, asset.assetId)).to_status, "pending");
+    });
+
     await t.test("race: concurrent decisions on one case (SA3 keeps one open case per subject) produce exactly one release; the same key twice replays", async () => {
       const owner = await insertProfile(admin);
       const asset = await seedAsset(admin, owner, STORE, "timeout");
