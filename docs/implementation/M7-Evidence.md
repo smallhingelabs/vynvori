@@ -120,9 +120,27 @@ Local = local PostgreSQL 16 feedback only (every `ledger-*.test.ts` file passed,
 | The S8 checker reports drift in any 0009 trigger, definer or function body, and no longer reports the shape check as unvalidated on a clean database | `ledger-invariants.test.ts` | feedback: pass | PENDING_CI |
 | The reviewed API of `ledger-entitlements` exposes exactly the evidence functions | `ledger-isolation.test.ts` "ledger-entitlements exposes exactly the reviewed API" | feedback: pass | PENDING_CI |
 
+## S14: concurrency for the evidence and dispatch commands (no migration)
+
+Closes the gap named in the ADR-0021 S11 addendum, limit 5 ("No 100-way test exists for the two new commands"). S14 adds tests and this section only: no migration, no table, no role, no grant, no flag, no dependency, no change to `packages/db/src`. All rows are in `ledger-concurrency.test.ts` (one disposable database, up to 110 pooled connections, 100 commands in flight, every unit value synthetic). Local = local PostgreSQL 16 feedback only (the whole file: 26 pass, 0 fail, three consecutive runs); CI stays `PENDING_CI` until the `db-integration` job runs this branch.
+
+| Check | Tests | Local | CI |
+|---|---|---|---|
+| 100 delivery events (distinct keys, source events and artifacts) on one package: exactly three are recorded, 97 are `INVALID_TRANSITION` and each is persisted under its own key; completion then derives count 3 and `delivery-events:3` | `ledger-concurrency.test.ts` "S14: 100 delivery events with distinct keys" | feedback: pass | PENDING_CI |
+| 100 identical delivery events (same key and fact): one evidence row, one command, one shared result | "S14: 100 identical delivery events" | feedback: pass | PENDING_CI |
+| 100 deliveries of one source event under distinct keys: one evidence row and one applied command, never a second count | "S14: 100 deliveries of ONE source event" | feedback: pass | PENDING_CI |
+| 100 distinct source events for one artifact: the artifact counts once, the rest `INVALID_TRANSITION` | "S14: 100 distinct source events for ONE artifact" | feedback: pass | PENDING_CI |
+| Two users race one source event id (50 calls each): exactly one user holds it, every call of the other is `IDEMPOTENCY_CONFLICT` (never a database error), one evidence row in total | "S14: two users race ONE source event id" | feedback: pass | PENDING_CI |
+| Three delivery events race 30 `recordBundleDelivery` commands: every package event carries the count derived from the evidence (`evidence_ref = delivery-events:<count>`), the count never goes down, completion needs three and happens once | "S14: three delivery events race 30 recordBundleDelivery" | feedback: pass | PENDING_CI |
+| 100 identical close requests, and 100 requests of one source event under distinct keys: one evidence row each | "S14: 100 identical close requests" | feedback: pass | PENDING_CI |
+| 100 closures begun from five recorded requests: exactly one closure begins, citing one request; the other 99 are `INVALID_TRANSITION`; the five requests are untouched | "S14: 100 closures begun from 5 recorded requests" | feedback: pass | PENDING_CI |
+| 100 dispatches of one reservation under distinct keys and refs: exactly one marker, the winner's ref stays, one applied command; 100 identical dispatches: one marker and one command | "S14: 100 dispatches of one reservation", "S14: 100 identical dispatches" | feedback: pass | PENDING_CI |
+
+Mutation check (executed locally, not committed): removing the delivery-count cap from `ledger_command_record_delivery` (0009 line 299) and the per-package artifact unique index made "S14: 100 delivery events with distinct keys" fail; "S14: 100 distinct source events for ONE artifact" kept passing because the function checks the artifact itself before the index. The index is a backstop, as the ADR says. The migration was restored with `git checkout`.
+
 ## NOT RUN
 
-- **Concurrent evidence commands.** No 100-way test of `bundle_delivery_event` or `bundle_close_request` exists. The wallet-then-package lock order serializes the commands of one user and the unique constraints are the backstop. `NOT_RUN` as a concurrency proof; see the ADR-0021 S11 addendum, limit 6.
+- **Concurrent evidence commands: closed by S14 below as local feedback; CI still `PENDING_CI`.** The 100-way tests of `bundle_delivery_event`, `bundle_close_request` and the dispatch marker exist in `ledger-concurrency.test.ts`. Until the CI `db-integration` log shows them `ok`, they are `NOT_RUN` as a concurrency proof. Still without a 100-way test: the refinement-slot commands (`skip`, `restore`, `markPending`, `markUnknown`, `consume`) and `openRefinements`.
 - **Every Postgres-backed row above, locally.** The local PostgreSQL 16 results stay feedback only. The evidence is the CI
   `db-integration` column.
 - **D06-R02, D06-R06, D06-R08, D06-R09: NOT_IN_W1.** No Medusa capture, refund, redemption or export path exists in wave 1.
