@@ -104,6 +104,17 @@ async function evidenceFromPort(port: ProviderOutcomeEvidencePort | undefined, o
   return evidence;
 }
 
+/** The operation id and evidence reference of an existing resolution of this subject, or null. Used only so a replay needs no provider port. */
+async function recordedEvidence(db: LedgerDb, userId: string, subject: { readonly reservationId: string } | { readonly claimId: string }): Promise<{ readonly operationId: string; readonly evidenceRef: string } | null> {
+  try {
+    const found = await readOnAny(db, q => getHoldResolution(q, userId, subject));
+    return { operationId: found.operationId, evidenceRef: found.evidenceRef };
+  } catch (error) {
+    if (error instanceof LedgerError && error.code === "NOT_FOUND") return null;
+    throw error;
+  }
+}
+
 export interface ResolveHoldInput {
   /** The user the internal caller expects to own the subject (expectedUserId, D11). A mismatch is NOT_FOUND. */
   readonly userId: string;
@@ -138,10 +149,13 @@ export async function resolveReservationHold(db: LedgerDb, input: ResolveReserva
   void assertComponent(input.component); // shape-checked: the actor is a named internal component; the database call is authorized by EXECUTE, not by a name
   const staffRef = assertToken(input.attestedStaffRef), outcome = assertOutcome(input.outcome), idempotencyKey = assertIdempotencyKey(input.idempotencyKey);
   const reservation = await readOnAny(db, q => getReservation(q, userId, reservationId));
-  // A cheap early answer for the common mistake; the function re-checks the state under the row lock and is the authority.
-  if (reservation.state !== "reconciliation_hold") throw new LedgerError("INVALID_TRANSITION");
-  const evidence = await evidenceFromPort(deps.providerEvidence, reservation.operationId, outcome);
-  const delivered = evidence.transition === "settle";
+  // A resolved subject answers from its own record (so a retry under the original key replays even if the response was lost and the
+  // provider port is gone); an unresolved one that is not held is refused here without persisting anything; a held one needs the port.
+  // The function re-checks everything under the row lock and is the authority.
+  const recorded = await recordedEvidence(db, userId, { reservationId });
+  if (!recorded && reservation.state !== "reconciliation_hold") throw new LedgerError("INVALID_TRANSITION");
+  const evidence = recorded ?? await evidenceFromPort(deps.providerEvidence, reservation.operationId, outcome);
+  const delivered = outcome === "reconciled_delivered";
   await runDefinerCommand(db, "ledger_command_resolve_hold", [userId, idempotencyKey, reservationId, outcome, decisionId, staffRef, evidence.operationId, evidence.evidenceRef, delivered, delivered]);
   return readOnAny(db, async q => ({ reservation: await getReservation(q, userId, reservationId), resolution: await getHoldResolution(q, userId, { reservationId }) }));
 }
@@ -159,9 +173,10 @@ export async function recordPromoReconciliationDecision(db: LedgerDb, input: Rec
   const staffRef = assertToken(input.attestedStaffRef), outcome = assertOutcome(input.outcome), idempotencyKey = assertIdempotencyKey(input.idempotencyKey);
   const claim = await readOnAny(db, q => getPromoClaim(q, userId));
   if (claim.claimId !== claimId) throw new LedgerError("NOT_FOUND");
-  if (claim.state !== "claim_unknown") throw new LedgerError("INVALID_TRANSITION");
-  const evidence = await evidenceFromPort(deps.providerEvidence, claim.operationId, outcome);
-  const delivered = evidence.transition === "settle";
+  const recorded = await recordedEvidence(db, userId, { claimId });
+  if (!recorded && claim.state !== "claim_unknown") throw new LedgerError("INVALID_TRANSITION");
+  const evidence = recorded ?? await evidenceFromPort(deps.providerEvidence, claim.operationId, outcome);
+  const delivered = outcome === "reconciled_delivered";
   const result = await runDefinerCommand(db, "ledger_command_record_promo_decision", [userId, idempotencyKey, claimId, outcome, decisionId, staffRef, evidence.operationId, evidence.evidenceRef, delivered, delivered]);
   const resolution = await readOnAny(db, q => getHoldResolution(q, userId, { claimId }));
   return { resolution, replayed: result.replayed };
