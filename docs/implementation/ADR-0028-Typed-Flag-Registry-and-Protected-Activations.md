@@ -235,3 +235,25 @@ F4 known limits recorded after security review:
 - **Expiry governs rows only.** The `studio.mock` environment opener (`M6A_STUDIO_MOCK=true`) is not subject to a row's `expires`. It is limited to non-hosted runs (`local` and `ci`) and to brands that are not launch-approved, so it cannot open on any deployment.
 - **A leftover retired key stops the app.** If `M3_COMPOSITION_ENABLED` or `M3_COMPOSITION_UPLOADS` is defined in any environment, `parseServerConfig` throws at startup. That fails closed but takes the whole app down, not only composition. The founder confirmed on 2026-12-04 that no Vercel project sets them.
 - **Stale comment in `.env.example`.** The scan adapter line still names the two retired switches. F5 corrects it under the founder's grant (comments only).
+
+### F5: Environment template, runbook and README pointer (implemented)
+
+Files: `.env.example` (founder grant of 2026-12-04, comments only), `docs/implementation/Flags-Runbook.md` (new), `README.md` (one pointer line), this ADR. No code, test, dependency, workflow, `security/**` or `scripts/security/**` change. Starting commit `69c62f0`.
+
+- **`.env.example`.** The thirteen `VYNVORI_*=false` assignments become commented key names (`# VYNVORI_...=`) with a header that says they accept only `false` or unset and that a flag opens only through the activation file. `# FLAGS_KILL=` is added with a one-line explanation. The scan adapter comment no longer names `M3_COMPOSITION_ENABLED` and `M3_COMPOSITION_UPLOADS`; it points to the `composition.*` flags and says the old switches stop startup if set. The file holds no value.
+- **Effect of commenting the lines.** `parseServerConfig` treats an unset `VYNVORI_*` key the same as `false`, so copying the file no longer sets anything. The startup guard is unchanged.
+- **Runbook.** `Flags-Runbook.md` covers reading `npm run flags`, asking for an activation, the contents of an activation pull request, the three ways to shut a flag with their speed and owner, and retiring a flag.
+- **Pinned `.env.example` hashes.** `security/*.json` still lists historical hashes of `.env.example` from earlier baselines. Nothing enforces them against the current file (`security:audit` and `smoke:security` pass), and no policy file was edited.
+- **Not in this step.** `npm run security:audit` does not yet run the activation and lifecycle checks; they run in `npm test` (see F3). The `/staff` console and kill table (F6 to F8) stay blocked.
+
+### Summary of F1 to F5
+
+| Step | PR | What it delivered |
+|---|---|---|
+| F1 | #130 | Typed registry for the 13 flags, derived `featureDefaults` |
+| F2 | #131 | Protected activation file (empty), evaluator, `FLAGS_KILL`, effective-state snapshot |
+| F3 | #132 | Activation and lifecycle rules in the audit policy, `npm run flags` |
+| F4 | #133 | `studio.mock`, `composition.enabled`, `composition.uploads` folded in; retired env openers |
+| F5 | this PR | Environment template, runbook, README pointer |
+
+Every flag is closed and the activation file is empty at the end of F5. The open questions for the founder are listed in the PR reports: retiring the legacy identity opener, and wiring the flag checks into `security:audit`.

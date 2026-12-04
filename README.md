@@ -5,6 +5,7 @@ M0 Next.js application foundation from the approved Monumental Atelier reference
 - [Canonical technical blueprint](docs/technical/00-master-specification.md): chapters 00–25, published Phase 6E corrections and reference contracts, preserved byte-for-byte.
 - [Editable Design Release 1.1.1 reference](design/reference/README.md): approved Monumental Atelier, Archivo, original logo, customer journey and interactive scenario laboratory.
 - [Original brand assets](logo/): supplied logo variants and brand sheet.
+- [Feature flags](docs/implementation/Flags-Runbook.md): how a flag opens, how to read `npm run flags`, and how to shut one ([ADR-0028](docs/implementation/ADR-0028-Typed-Flag-Registry-and-Protected-Activations.md)).
 - [M0 implementation/evidence](docs/implementation/M0.md), [architecture decision](docs/implementation/ADR-0001-M0-foundation.md), [security review](docs/implementation/M0-security-review.md).
 
 ## Development
