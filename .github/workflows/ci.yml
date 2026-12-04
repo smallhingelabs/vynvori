@@ -11,7 +11,8 @@ name: CI
 #                   Postgres-backed suite with CI_REQUIRE_PG_TESTS=1, the M1b identity harness and the Medusa boot test
 #   container       Medusa and image-processing images built and exercised locally (no registry, no credentials)
 #   browser         production web build in Chromium, Firefox and WebKit, one check per engine
-#   brand-memeskins production web build with BRAND=memeskins plus an HTTP smoke test of its closed (noindex) state
+#   brand-memeskins production web build with BRAND=memeskins, an HTTP smoke test of its closed (noindex) state and its browser
+#                   spec set (scripts/browser-memeskins.mjs) in Chromium, Firefox and WebKit
 #
 # Docs-only changes run only `changes` and `integrity`; every other job reports "skipped", which a required check accepts.
 on:
@@ -382,12 +383,15 @@ jobs:
     # The `build` and `browser` jobs cover the default brand only. A satellite brand is a second deploy of the same app, so
     # this job builds and starts it with BRAND=memeskins and checks over HTTP what must hold for every brand today: the
     # routes render, the brand's own pages exist, its icons are its own, and indexing is closed everywhere (header, meta
-    # tag, robots.txt, empty sitemap, no canonical URL, no JSON-LD). No database, no browser engine, no second Postgres
-    # connection: it never touches the db-integration budget. The default-brand harness assertions are not repeated here.
+    # tag, robots.txt, empty sitemap, no canonical URL, no JSON-LD). It then runs the brand's browser spec set against the
+    # same build, one engine after the other: the peel strip, the catalogue and its filters, a part's explainer, the drops log,
+    # the 404 and the empty bag, each with focus, keyboard and axe checks. No database and no second Postgres connection:
+    # it never touches the db-integration budget. The default-brand harness assertions are not repeated here.
     needs: changes
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Smoke test about 1 min; each engine about 2-3 min of spec; the three engine installs and the build add a few minutes.
+    timeout-minutes: 25
     env:
       BRAND: memeskins
     steps:
@@ -469,3 +473,34 @@ jobs:
             if [ "$failures" -eq 0 ]; then echo 'All checks passed. Indexing is closed; nothing here changes a flag.'; else echo "$failures check(s) failed. See the job log."; fi
           } >> "$GITHUB_STEP_SUMMARY"
           [ "$failures" -eq 0 ]
+      - name: Install browser engines
+        id: engines
+        run: npx playwright install --with-deps chromium firefox webkit
+      # One step per engine, so each reports even when another fails. The spec starts and stops its own server.
+      - name: Browser specs (chromium)
+        run: node scripts/browser-memeskins.mjs
+        env:
+          M0_BROWSER: chromium
+          M0_EVIDENCE_DIR: ${{ runner.temp }}/memeskins-browser-chromium
+      - name: Browser specs (firefox)
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        run: node scripts/browser-memeskins.mjs
+        env:
+          M0_BROWSER: firefox
+          M0_EVIDENCE_DIR: ${{ runner.temp }}/memeskins-browser-firefox
+      - name: Browser specs (webkit)
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        run: node scripts/browser-memeskins.mjs
+        env:
+          M0_BROWSER: webkit
+          M0_EVIDENCE_DIR: ${{ runner.temp }}/memeskins-browser-webkit
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        with:
+          name: memeskins-browser
+          path: |
+            ${{ runner.temp }}/memeskins-browser-chromium
+            ${{ runner.temp }}/memeskins-browser-firefox
+            ${{ runner.temp }}/memeskins-browser-webkit
+          if-no-files-found: warn
+          retention-days: 14

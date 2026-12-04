@@ -1,0 +1,190 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "pg";
+import { applySupportMigrations, supportMigrationPlan, SupportMigrationError } from "../src/support-migrations";
+import { assertDisposableTarget, assertServerIsDisposableSynthetic, databaseFor, dropSupport, freshSupport, poolBudget, POOL_CAPS, resolveSupportTestUrl, supportPool, supportTarget } from "./support-fixture";
+
+const planDir = new URL("../support-migrations", import.meta.url).pathname;
+const code = (c: string) => (e: unknown) => e instanceof SupportMigrationError && e.code === c;
+
+test("support plan loads, pins the reviewed SQL and lists 0001 (schema only)", () => {
+  const plan = supportMigrationPlan();
+  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_support_schema.sql"]);
+  assert.match(plan.digest, /^[a-f0-9]{64}$/); assert.deepEqual(plan.plan.requires, ["vynvori_identity"]);
+  assert.equal(plan.plan.purpose, "vynvori-support"); assert.equal(plan.plan.journalSchema, "vynvori_support_migrations");
+});
+
+// Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here (the planSha256 argument alone is circular).
+const GOLDEN_PLAN_JSON_SHA256 = "c0f989d9fe200ea3e557e4914de192e9661cab64ac2692d0758f90210b6111e5";
+const GOLDEN_0001_SQL_SHA256 = "0dcdd51094fd10e01e587a3cd68db311e9a723a68c8d91a3748bedc8c08edf8d";
+const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+test("golden digests pin plan.json and 0001 independently of the loader", () => {
+  assert.equal(sha(join(planDir, "plan.json")), GOLDEN_PLAN_JSON_SHA256);
+  assert.equal(sha(join(planDir, "0001_support_schema.sql")), GOLDEN_0001_SQL_SHA256);
+  assert.equal(supportMigrationPlan().digest, GOLDEN_PLAN_JSON_SHA256);
+  assert.equal(supportMigrationPlan().migrations[0]!.sha256, GOLDEN_0001_SQL_SHA256);
+});
+
+test("0001 is additive: one CREATE SCHEMA vynvori_support and nothing else (no grants, drops, tables, functions, roles, rows, identity, ledger, composition or Medusa)", () => {
+  const sql = readFileSync(join(planDir, "0001_support_schema.sql"), "utf8").replace(/--.*$/gm, "");
+  assert.doesNotMatch(sql, /\b(GRANT|REVOKE|DROP|TRUNCATE|ALTER|INSERT|DELETE|UPDATE|CASCADE|CREATE\s+(TABLE|FUNCTION|TRIGGER|ROLE|EXTENSION|USER|INDEX|VIEW|TYPE)|vynvori_identity|vynvori_ledger|vynvori_composition|medusa)\b/i);
+  assert.deepEqual(sql.split(";").map(s => s.trim()).filter(Boolean).map(s => s.replace(/\s+/g, " ")), ["CREATE SCHEMA vynvori_support"]);
+});
+
+test("0001 rollback guards on the same lock as the runner, refuses while objects exist, has no CASCADE on the data schema and no data deletion", () => {
+  const down = readFileSync(join(planDir, "rollback/0001_support_schema.down.sql"), "utf8").replace(/--.*$/gm, "");
+  assert.match(down, /pg_advisory_xact_lock\(742110, 8\)/, "runner lock key 8");
+  assert.match(down, /refusing rollback/);
+  assert.doesNotMatch(down, /\b(TRUNCATE|DELETE\s+FROM|GRANT)\b/i);
+  const cascades = [...down.matchAll(/DROP\s+SCHEMA\s+(\w+)(\s+CASCADE)?/gi)].map(m => [m[1], !!m[2]]);
+  assert.deepEqual(cascades, [["vynvori_support", false], ["vynvori_support_migrations", true]], "only the journal schema is dropped with CASCADE");
+  assert.match(readFileSync(join(import.meta.dirname, "../src/support-migrations.ts"), "utf8"), /pg_advisory_xact_lock\(742110,8\)/, "the runner takes the same key");
+});
+
+test("plan validation: requires must be exactly the identity schema; files unique and strictly increasing", () => {
+  const variant = (mutate: (plan: Record<string, unknown>) => void) => {
+    const dir = mkdtempSync(join(tmpdir(), "support-plan-")); cpSync(planDir, dir, { recursive: true });
+    const plan = JSON.parse(readFileSync(join(dir, "plan.json"), "utf8")); mutate(plan); writeFileSync(join(dir, "plan.json"), JSON.stringify(plan));
+    cpSync(join(dir, "0001_support_schema.sql"), join(dir, "0002_second_step.sql"));
+    return dir;
+  };
+  const entry = (file: string) => ({ file, sha256: GOLDEN_0001_SQL_SHA256 });
+  assert.ok(supportMigrationPlan(variant(() => undefined)), "baseline copy loads");
+  for (const requires of [[], ["vynvori_identity", "extra"], ["other"], "vynvori_identity"]) assert.throws(() => supportMigrationPlan(variant(p => { p["requires"] = requires; })), code("PLAN_INVALID"), JSON.stringify(requires));
+  assert.throws(() => supportMigrationPlan(variant(p => { p["migrations"] = [entry("0001_support_schema.sql"), entry("0001_support_schema.sql")]; })), code("PLAN_INVALID"), "duplicate");
+  assert.throws(() => supportMigrationPlan(variant(p => { p["migrations"] = [entry("0002_second_step.sql"), entry("0001_support_schema.sql")]; })), code("PLAN_INVALID"), "decreasing");
+  assert.ok(supportMigrationPlan(variant(p => { p["migrations"] = [entry("0001_support_schema.sql"), entry("0002_second_step.sql")]; })).migrations.length === 2, "increasing is accepted");
+});
+
+test("tampered SQL, plan or file name is PLAN_INVALID", () => {
+  const dir = mkdtempSync(join(tmpdir(), "support-plan-")); cpSync(planDir, dir, { recursive: true });
+  writeFileSync(join(dir, "0001_support_schema.sql"), readFileSync(join(dir, "0001_support_schema.sql"), "utf8") + "\nCREATE TABLE vynvori_support.x();");
+  assert.throws(() => supportMigrationPlan(dir), code("PLAN_INVALID"));
+  const other = mkdtempSync(join(tmpdir(), "support-plan-")); cpSync(planDir, other, { recursive: true });
+  const raw = JSON.parse(readFileSync(join(other, "plan.json"), "utf8")); raw.purpose = "other";
+  writeFileSync(join(other, "plan.json"), JSON.stringify(raw)); assert.throws(() => supportMigrationPlan(other), code("PLAN_INVALID"));
+  raw.purpose = "vynvori-support"; raw.journalSchema = "vynvori_ledger_migrations";
+  writeFileSync(join(other, "plan.json"), JSON.stringify(raw)); assert.throws(() => supportMigrationPlan(other), code("PLAN_INVALID"), "a journal shared with another milestone is not the reviewed plan");
+  raw.journalSchema = "vynvori_support_migrations"; raw.migrations[0].file = "../0001_support_schema.sql";
+  writeFileSync(join(other, "plan.json"), JSON.stringify(raw)); assert.throws(() => supportMigrationPlan(other), code("PLAN_INVALID"));
+  assert.throws(() => supportMigrationPlan(mkdtempSync(join(tmpdir(), "support-empty-"))), code("PLAN_INVALID"));
+});
+
+test("every non-allow-listed, non-loopback or non-synthetic target is TARGET_REJECTED before any statement", async () => {
+  const digest = supportMigrationPlan().digest;
+  const remote = new Client({ host: "db.example.neon.tech", ssl: true });
+  const local = new Client({ host: "127.0.0.1" });
+  const base = { role: "synthetic", planSha256: digest };
+  for (const database of ["vynvori_creative_staging", "production", "vynvori_m3_migration_test", "vynvori_m7_migrations_test", "vynvori_m8a__test", "vynvori_m8a_x_test; DROP", "vynvori_m8a_UPPER_test", "vynvori_m8a_x", "vynvori_m8a_1abc_test", "vynvori_m8a_ab_test", "vynvori_m8a_" + "a".repeat(26) + "_test"]) {
+    await assert.rejects(applySupportMigrations(remote, { ...base, database }), code("TARGET_REJECTED"));
+    await assert.rejects(applySupportMigrations(local, { ...base, database }), code("TARGET_REJECTED"));
+  }
+  const good = databaseFor("migrations");
+  await assert.rejects(applySupportMigrations(remote, { ...base, database: good }), code("TARGET_REJECTED"), "non-loopback host");
+  await assert.rejects(applySupportMigrations(local, { database: good, role: "vynvori_staging_app", planSha256: digest }), code("TARGET_REJECTED"), "non-synthetic role");
+  await assert.rejects(applySupportMigrations(local, { database: good, role: "synthetic", planSha256: "0".repeat(64) }), code("TARGET_REJECTED"), "wrong plan digest");
+  await assert.rejects(applySupportMigrations({} as Client, { database: good, ...base }), code("TARGET_REJECTED"), "not a pg Client");
+});
+
+test("fixture decision covers URL present, absent, and absent with CI_REQUIRE_PG_TESTS=1", () => {
+  assert.deepEqual(resolveSupportTestUrl({ M8A_TEST_POSTGRES_URL: "postgres://a" }), { url: "postgres://a", required: false, skip: false });
+  assert.deepEqual(resolveSupportTestUrl({ M2_CREATIVE_DATABASE_URL: "postgres://b" }).url, "postgres://b");
+  assert.equal(resolveSupportTestUrl({ M8A_TEST_POSTGRES_URL: "postgres://a", M2_CREATIVE_DATABASE_URL: "postgres://b" }).url, "postgres://a");
+  assert.deepEqual(resolveSupportTestUrl({}), { url: undefined, required: false, skip: true });
+  assert.deepEqual(resolveSupportTestUrl({ CI_REQUIRE_PG_TESTS: "1" }), { url: undefined, required: true, skip: false });
+  assert.equal(resolveSupportTestUrl({ CI_REQUIRE_PG_TESTS: "true" }).required, false);
+});
+
+test("fixture refuses non-loopback, non-synthetic and non-allow-listed targets and has the D15 caps", () => {
+  const name = databaseFor("migrations");
+  assert.ok(assertDisposableTarget("postgres://synthetic:x@127.0.0.1:5432/postgres", name, {}));
+  for (const url of ["postgres://synthetic:x@127.0.0.1/postgres", "postgres://synthetic:x@127.0.0.1:5433/postgres", "postgres://synthetic:x@127.0.0.1:6543/postgres"])
+    assert.throws(() => assertDisposableTarget(url, name, {}), /non-disposable/, "explicit CI port required: " + url);
+  assert.ok(assertDisposableTarget("postgres://synthetic:x@127.0.0.1:5433/postgres", name, { M8A_TEST_POSTGRES_PORT_ACK: "5433" }), "explicit acknowledgement names the port");
+  assert.throws(() => assertDisposableTarget("postgres://synthetic:x@127.0.0.1:5434/postgres", name, { M8A_TEST_POSTGRES_PORT_ACK: "5433" }), /non-disposable/, "acknowledgement must match exactly");
+  assert.throws(() => assertDisposableTarget("postgres://synthetic:x@127.0.0.1/postgres", name, { M8A_TEST_POSTGRES_PORT_ACK: "" }), /non-disposable/, "no port is never acceptable");
+  for (const url of ["postgres://synthetic:x@db.neon.tech/postgres", "postgres://localhost/postgres", "postgres://postgres:x@127.0.0.1/postgres", "postgres://synthetic:x@localhost/postgres"])
+    assert.throws(() => assertDisposableTarget(url, name), /non-disposable/);
+  for (const bad of ["vynvori_m7_migrations_test", "vynvori_m8a_other_test", "vynvori_creative_staging", "postgres"]) assert.throws(() => assertDisposableTarget("postgres://synthetic:x@127.0.0.1:5432/postgres", bad), /non-disposable/);
+  const sneaky = ["?host=prod.example.com", "?user=app", "?port=5433", "?options=-c%20x", "?sslmode=require", "#frag"].map(q => "postgres://synthetic:x@127.0.0.1:5432/postgres" + q);
+  for (const url of [...sneaky, "not a url with secret-password"]) assert.throws(() => assertDisposableTarget(url, name), (e: unknown) => e instanceof Error && e.message === "Refusing non-disposable database", url);
+  assert.deepEqual(poolBudget(250, "concurrency"), { max: 60, degraded: false });
+  assert.deepEqual(poolBudget(250, "standard"), { max: 5, degraded: false });
+  assert.deepEqual(poolBudget(50, "concurrency"), { max: 47, degraded: true });
+  assert.deepEqual(poolBudget(6, "standard"), { max: 3, degraded: true });
+  assert.deepEqual(poolBudget(1, "standard"), { max: 1, degraded: true });
+  assert.deepEqual({ ...POOL_CAPS }, { concurrency: 60, standard: 5 });
+});
+
+test("support migration journal: apply, replay, drift, rollback guards, up-down-up in disposable PostgreSQL", { skip: supportTarget.skip }, async t => {
+  assert.ok(supportTarget.url, "CI_REQUIRE_PG_TESTS=1 requires M8A_TEST_POSTGRES_URL or M2_CREATIVE_DATABASE_URL");
+  let client = await freshSupport("migrations");
+  const closeAll = async () => { await client.end().catch(() => undefined); await dropSupport("migrations"); };
+  const plan = supportMigrationPlan(), expected = { database: databaseFor("migrations"), role: "synthetic", planSha256: plan.digest };
+  const down1 = readFileSync(join(planDir, "rollback/0001_support_schema.down.sql"), "utf8");
+  const schemas = async () => (await client.query("SELECT nspname FROM pg_namespace WHERE nspname LIKE 'vynvori_support%' ORDER BY 1")).rows.map(r => r.nspname);
+  try {
+    await t.test("fresh apply created the support schema and the journal, and nothing else in it", async () => {
+      assert.deepEqual(await schemas(), ["vynvori_support", "vynvori_support_migrations"]);
+      assert.deepEqual((await client.query("SELECT file, sha256 FROM vynvori_support_migrations.applied ORDER BY file")).rows, plan.migrations.map(m => ({ file: m.file, sha256: m.sha256 })));
+      assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='vynvori_support'")).rows[0].n, 0, "no relation");
+      assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='vynvori_support'")).rows[0].n, 0, "no function");
+    });
+    await t.test("replay applies nothing; journal drift is HISTORY_OR_SCHEMA_DRIFT", async () => {
+      assert.equal((await applySupportMigrations(client, expected)).applied, 0);
+      await client.query("UPDATE vynvori_support_migrations.applied SET sha256=repeat('b',64) WHERE file='0001_support_schema.sql'");
+      await assert.rejects(applySupportMigrations(client, expected), code("HISTORY_OR_SCHEMA_DRIFT"));
+      await client.query("UPDATE vynvori_support_migrations.applied SET sha256=$1 WHERE file='0001_support_schema.sql'", [plan.migrations[0]!.sha256]);
+    });
+    await t.test("0001 rollback refuses while a relation or a function exists and leaves both schemas intact", async () => {
+      await client.query("CREATE TABLE vynvori_support.synthetic_probe(id int)");
+      await assert.rejects(client.query(down1), /refusing rollback/);
+      await client.query("DROP TABLE vynvori_support.synthetic_probe");
+      await client.query("CREATE FUNCTION vynvori_support.synthetic_probe() RETURNS int LANGUAGE sql AS 'SELECT 1'");
+      await assert.rejects(client.query(down1), /refusing rollback/);
+      assert.deepEqual(await schemas(), ["vynvori_support", "vynvori_support_migrations"], "a refused rollback leaves both schemas intact");
+      await client.query("DROP FUNCTION vynvori_support.synthetic_probe()");
+    });
+    await t.test("up -> down -> up: 0001 down removes both schemas; a second down says schema not present; apply re-applies it", async () => {
+      await client.query(down1);
+      assert.deepEqual(await schemas(), []);
+      await assert.rejects(client.query(down1), /schema not present/);
+      assert.equal((await applySupportMigrations(client, expected)).applied, 1);
+      assert.deepEqual(await schemas(), ["vynvori_support", "vynvori_support_migrations"]);
+    });
+    await t.test("the rollback does not touch the identity schema or any other journal", async () => {
+      const profile = "00000000-0000-4000-8000-000000000008";
+      await client.query("INSERT INTO vynvori_identity.profiles(id,issuer,subject) VALUES($1,'https://synthetic.invalid','support-rollback-probe')", [profile]);
+      await client.query(down1);
+      assert.equal((await client.query("SELECT count(*)::int AS n FROM vynvori_identity.profiles WHERE id=$1", [profile])).rows[0].n, 1);
+      assert.equal((await applySupportMigrations(client, expected)).applied, 1);
+    });
+    await t.test("the in-transaction identity check rejects a different database or role than expected", async () => {
+      await assert.rejects(applySupportMigrations(client, { ...expected, database: databaseFor("fixture") }), code("TARGET_REJECTED"));
+      const role = "m8a_probe_" + randomBytes(6).toString("hex"); // roles are cluster-global: never a fixed name
+      await client.query(`CREATE ROLE ${role} NOLOGIN`); await client.query(`SET ROLE ${role}`);
+      try { await assert.rejects(applySupportMigrations(client, expected), code("TARGET_REJECTED")); } finally { await client.query("RESET ROLE"); await client.query(`DROP ROLE ${role}`); }
+      const fake = (u: string, su: string) => ({ query: async () => ({ rows: [{ u, su }] }) });
+      await assert.rejects(assertServerIsDisposableSynthetic(fake("postgres", "on")), /non-disposable server/, "wrong user");
+      await assert.rejects(assertServerIsDisposableSynthetic(fake("synthetic", "off")), /non-disposable server/, "not a superuser");
+      await assert.rejects(assertServerIsDisposableSynthetic({ query: async () => ({ rows: [] }) }), /non-disposable server/, "no row");
+      await assertServerIsDisposableSynthetic(fake("synthetic", "on"));
+      await assertServerIsDisposableSynthetic(client);
+    });
+    await t.test("half state (schema without journal) is HISTORY_OR_SCHEMA_DRIFT", async () => {
+      await client.query("DROP SCHEMA vynvori_support_migrations CASCADE");
+      await assert.rejects(applySupportMigrations(client, expected), code("HISTORY_OR_SCHEMA_DRIFT"));
+      await client.end(); client = await freshSupport("migrations");
+    });
+    await t.test("the identity prerequisite is enforced and the pool honours the D15 cap", async () => {
+      await client.query(down1); await client.query("DROP SCHEMA vynvori_identity CASCADE");
+      await assert.rejects(applySupportMigrations(client, expected), code("PREREQUISITE_MISSING"));
+      const { pool, max, serverMax, degraded } = await supportPool("migrations", "standard");
+      try { assert.ok(max <= POOL_CAPS.standard); assert.equal(degraded, serverMax - 3 < POOL_CAPS.standard); } finally { await pool.end(); }
+    });
+  } finally { await closeAll(); }
+});

@@ -164,6 +164,8 @@ export const catalogueSchema = z.strictObject({
   skins: z.array(skin).min(1).max(200),
   /** Newest first. The first drop is the current catalogue version. */
   drops: z.array(z.strictObject({ version, lines: z.array(dropLine).min(1).max(20) })).min(1).max(100),
+  /** Search titles and descriptions of the two list pages. A part page takes its title and description from the part itself. */
+  meta: z.strictObject({ catalogue: z.strictObject({ title: text, description: text }), drops: z.strictObject({ title: text, description: text }) }),
 });
 export type Catalogue = z.infer<typeof catalogueSchema>;
 export type Skin = Catalogue["skins"][number];
@@ -177,6 +179,8 @@ const seoState = z.strictObject({
   launchApproved: z.boolean(),
   verifiedOffer: z.boolean(),
   galleryModerationLive: z.boolean(),
+  /** Whether the catalogue, drops log and part pages may be indexed once indexing is open. A separate founder decision; ships false. */
+  cataloguePublic: z.boolean(),
   aiTraining: z.enum(["allow", "block"]),
 });
 

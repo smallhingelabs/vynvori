@@ -638,3 +638,103 @@ Revert the PR. `completeScanAttempt` returns to dropping the answer when access 
 - A late answer for an attempt the new owner already closed is dropped and does not overwrite the newer verdict.
 - No new database file: the D8 budget is unchanged.
 
+
+## M3-F3b — Garbage collection of the objects of expired guest drafts (2026-12-03)
+
+Closes the "guest-object storage growth" finding of the scanner options paper (registry, two findings) and follow-up (3) of the M3-F2 open items. **Library and tests only.** Nothing schedules the collector, no route reaches it, and `apps/web` does not reference it (a static test enforces all three). It ships OFF: the grace period it needs is a per-deployment key that has no default, and an unset key means `status: "disabled"`. One migration (composition `0004`), one commented key name in `.env.example`, two additive methods on the composition store port.
+
+### The gap
+
+An upload writes a private, content-addressed original to R2 (`private/composition/v1/<composition id>/<sha256>`). A guest draft's TTL controls only who may *reach* the object. Nothing ever removed it, so storage grew with every abandoned draft, bounded only by the global upload rate. The storage adapter had no delete on purpose (C3b).
+
+### Decision
+
+A collector removes the stored **object** of an asset whose composition is an **unowned guest draft** that is **unclaimed** and **expired at least the grace period ago**, and nothing else. It never removes a database row: assets, scan events and scan attempts are append-only (`ON DELETE RESTRICT`, noted in the M3-F3a review), so the asset stays on the books with its history. After the object is gone, an append-only **marker** records that the asset was handled.
+
+| Part | Where |
+|---|---|
+| Collector (`collectExpiredGuestObjects`, `resolveGuestObjectGcGraceMs`) | `packages/commerce/src/composition-gc.ts` |
+| Removal-only storage (`compositionAssetRemover`, `AssetRemovalRefused`) | `packages/commerce/src/composition-storage.ts` |
+| Store methods `listExpiredGuestAssets`, `recordObjectRemoval` | `packages/contracts/src/composition-port.ts` (types), `packages/db/src/composition-store.ts` |
+| Marker table `asset_object_removals` | composition migration `0004_guest_object_removals.sql` (journal number granted by the coordinator) |
+| Key | `M3_GC_GUEST_OBJECT_GRACE_SECONDS` (commented name in `.env.example`; no value anywhere) |
+
+**Why a migration (the coordinator preferred none).** A run handles at most `maxObjects` assets. Without recorded progress the next run lists the same oldest assets again, so a backlog larger than one batch would never drain. A caller-held cursor was rejected: it depends on guest expiry being monotone, which a shorter TTL setting breaks silently (a later draft would expire before an already-passed cursor and leak forever). The marker makes the collector stateless and self-healing, and costs one additive table.
+
+**Why a separate remover.** `compositionAssetStorage` (uploads, previews, downloads) still has no removal. Removal lives on a second object that only the collector is given, so no request path can ever remove an object.
+
+### The population, in SQL
+
+An asset is eligible when all of these hold in one statement (`EXPIRED_GUEST_DRAFT`): the composition has `owner_user_id IS NULL` and a `guest_draft_id`; the M1b draft has `owner_id IS NULL` and `claimed_at IS NULL`; the draft expired at or before `expiredBefore` (`now` minus the grace) and strictly before `now`; and no marker exists. An owned composition, a claimed draft, a live draft and a draft still inside the grace period never match. `expiredBefore` must be strictly before `now` (a `RangeError` otherwise), so a bad cut-off cannot reach a live draft. A cut-off earlier than year 1 matches nothing and is not sent to PostgreSQL. The store holds no policy number.
+
+The marker insert repeats the same predicate in the same statement (`INSERT ... SELECT ... WHERE <population> ON CONFLICT DO NOTHING`), so a marker is written only for an asset that is still in the population. Result: `recorded`, `existing` (another run won; success) or `not_eligible`.
+
+Invariant relied on: **a guest draft's expiry is never extended and a claim needs an unexpired draft** (`claimGuestDraft` requires `expires_at > now`; nothing else writes `expires_at`). Once a draft is past its expiry plus the grace, it cannot become claimable again, so the window between listing and removing cannot revive it. The grace period is also the clock-skew margin between the collecting host and the claiming host.
+
+### Order of work for one asset
+
+1. The collector derives the expected key from the row's own ids and hash and refuses (marks `refused`, never calls storage) if the stored `object_key` differs.
+2. `remove(key, sha256, byteSize)`: the adapter checks the key pattern and that it ends in the hash, sends a `HEAD` (after the collector has checked the bucket answers with `ready()`), and refuses unless the object's `sha256` and `kind=customer_original` metadata and its size match the row. HEAD 404 is `absent`. Only then it sends the object removal; a 404 there is `absent` too.
+3. Only after step 2 returns (or refuses) is the marker written. A crash between the two leaves an unmarked asset; the next run finds it again, the object is absent, and it is marked. Marker first would lose the object forever and is never done.
+
+### Failure classes
+
+| Situation | Result |
+|---|---|
+| Object present and removed | `deleted`, marked |
+| Object already gone (HEAD or removal 404) | `absent`, marked |
+| Stored key not the derived key; or the stored object is not the asset's original | `refused`, marked, **left in place for a human**, never retried (retrying cannot change the answer) |
+| Storage error, access denied, timeout (not 404) | `failed`, **not marked**, retried by a later run; one attempt per object per run (`maxAttempts: 1`), no retry inside a run |
+| Marker write fails after the object is gone | `failed`, not marked; next run: `absent`, marked |
+| Marker says `not_eligible` after removal | reported in `ineligibleAfterRemoval` (should never happen; needs a human) |
+
+Failures do not stop the run, so one poison asset cannot starve the others (a `refused` row is marked and skipped; a persistently failing one stays at the front of the list but the rest of the batch still completes). `drained` is true only when fewer than `maxObjects` assets were listed, none failed or needed a human, and the run was not aborted. An `AbortSignal` is checked between assets.
+
+The report carries counts and **asset ids only**: no object key, no composition id, no capability. Adapter errors never contain the key.
+
+### Values the founder must supply
+
+| Key | Meaning | Status |
+|---|---|---|
+| `M3_GC_GUEST_OBJECT_GRACE_SECONDS` | Seconds after a guest draft expired before its stored originals may be removed. Canonical positive integer, same structural ceiling as the other seconds limits. | **Unset. Nothing is proposed here.** Unset or invalid keeps the collector OFF. It is a new key outside the 31 accepted `M3_LIMIT_*` limits, so it has its own prefix and the 31-key tests are unchanged. |
+
+The batch size (`maxObjects`) is a required call argument of the future job, not configuration read here; there is no default.
+
+### Operator steps this PR does not take (no cloud, no database changes by a thread)
+
+- **Grants (S9-style proposal, executed by the founder when wanted):** the role that runs the collector needs `SELECT` on the composition tables it already reads, `SELECT` on `vynvori_identity.guest_drafts`, and `INSERT` plus `SELECT` on `vynvori_composition.asset_object_removals`. It needs no `UPDATE` or row-removal privilege on any table. The migration grants nothing.
+- **R2 credential:** the credential given to `compositionAssetRemover` must be allowed to remove objects. The request-path credential does not need that permission and should not get it; give the collector its own scoped credential in the deployment. The thread touched no R2 setting.
+- **Apply `0004` to a real database** only when the founder decides (with the S9 grants).
+- **The job:** a scheduler or operator script that calls the collector is a later step. Until then the library is unused by design.
+
+### Limits and open items
+
+- **Orphan objects are not collected.** An object that was written and then refused by the SQL quota or a failed insert (ADR-0022 L4) has no asset row, so the collector cannot find it. That volume is bounded by the upload budget and is unchanged. A prefix sweep per expired composition (`ListObjectsV2`, a Class A operation and a listing permission) is a possible later step.
+- **Cost of a listing.** The listing joins `assets`, `compositions` and `guest_drafts`, which has no index on `expires_at`, so each batch scans `guest_drafts`. That is acceptable at staging scale; an index would be an identity-schema migration and is not taken here.
+- **Owned and claimed compositions are never collected**, however old. A separate retention policy for abandoned owned drafts is a founder decision, not this step.
+- **Scan history stays.** `asset_scan_events` and `asset_scan_attempts` for collected assets remain; nothing reads them for an expired guest.
+- **`refused` rows need a human.** There is no tooling to list them beyond the marker table (`outcome = 'refused'`).
+
+### Security review (M3-F3b)
+
+The `security-reviewer` pass on the diff (code, SQL, migration and rollback read; the in-memory suites run; the database suites were not run by the reviewer) found **no CRITICAL or HIGH issue**. It found no path that removes the object of a live, claimed, owned or in-grace composition, and none that removes a foreign object (the collector re-derives the key from the row, the adapter re-checks the key pattern, hash suffix, `sha256` and `kind` metadata and size, and only a 404 means absent). Findings and dispositions:
+
+- **MEDIUM, fixed: a wrong bucket would mark every asset `absent` for good** (HEAD answers 404 for every key). The collector now calls `ready()` (a `HeadBucket` on the configured bucket) before any removal or marker when the batch is not empty, and the run throws if it fails. A wrong bucket that exists and passes the `vynvori-staging-*` check remains a deployment-configuration risk; the pinned account and jurisdiction checks of `r2Target` are the control.
+- **MEDIUM, fixed: the store trusted the caller's clock.** The predicate now also requires `gd.expires_at < now()` (the database clock), so a host whose clock runs ahead cannot list a draft that is still live by the database's clock. The grace period remains the only margin for skew in the other direction and for in-flight claims, and has no minimum in code (no invented number); the founder sets it well above clock skew and the longest request.
+- **LOW, accepted: no eligibility re-check immediately before removal.** The marker re-checks after the fact and `ineligibleAfterRemoval` reports it. Nothing in the repository writes `guest_drafts.expires_at` after insert and a claim needs an unexpired draft, so the window cannot reopen; a pre-removal re-check would narrow it further and is a candidate if the invariant ever changes.
+- **LOW, accepted: head-of-line blocking** while every asset fails (for example a credential without removal permission): the same oldest assets are listed each run, `drained` stays false and the report shows `failed`. Safe; the operator reads the report.
+- **LOW, accepted: `maxObjects` has no ceiling.** It is the future job's required argument; a ceiling would be an invented policy number.
+- **LOW, noted: the 0004 rollback does not take the runner's advisory lock and is not one transaction**, exactly like the 0003 rollback; it is an operator-run script and the collector is not scheduled.
+- **LOW, noted: the removal capability shares the `@vynvori/commerce/composition` barrel with the request path.** The static test greps `apps/web`, `apps/medusa`, `services`, `scripts` and the rest of `commerce/src`; a separate package entry point would be stronger and is a candidate for the scheduler step. The marker `INSERT` grant goes to a dedicated collector role, not the web role.
+- **LOW, noted: `refused` and `absent` markers are final** (safe direction for removal, costs retention if a refusal came from a transient cause). The collector writes no log; the caller must persist the report.
+
+### Rollback
+
+Revert the PR (no caller exists, so nothing changes at runtime). If `0004` was applied, run `rollback/0004_guest_object_removals.down.sql` by hand: it refuses unless `0004` is the latest applied migration, and refuses while any marker row exists unless the operator states `SET vynvori.confirm_object_removal_drop = 'exported'` in the same session. It drops only the marker table; assets, events and attempts are untouched. **Objects the collector already removed cannot be brought back** (they belonged to expired, unclaimed guest drafts, which nobody could reach). Re-applying `0004` starts with an empty table and the collector walks the expired assets again; removing an already-absent object is a no-op.
+
+### Tests
+
+- `composition-gc-suite.ts`, run on the in-memory port and on PostgreSQL: OFF when unset (nothing listed or called); unsafe grace or batch size throws; only the expired, unowned, unclaimed, past-grace draft's object is removed while a live draft holding the same bytes, an in-grace draft, a claimed draft and an owned composition keep theirs; a marker stops a second run and a drained run is reported; one-asset batches drain a three-asset backlog with each object removed exactly once; a transient failure is not marked and is retried while the rest of the batch finishes; a refusal is marked, left in place and asked about once; a row whose key differs from the derived key never reaches storage; a failed marker after removal is healed as `absent`; a draft claimed between removal and marker is reported, never marked; abort; the report holds no key, id or capability; the store refuses a cut-off at or after `now` and an unknown outcome.
+- `composition-gc.test.ts`: the remover against a fake S3 sender (HEAD then removal, 404 is `absent`, 403 or 5xx or timeout are errors and are not retried, hostile keys and mismatched metadata refused with no removal sent, errors do not name the key); the request-path storage has no removal; nothing in `apps/web`, `apps/medusa`, `services` or `scripts` references the collector; the key is a bare commented name.
+- `composition-0002-ddl.test.ts` (PostgreSQL): `0004` is pinned fourth and additive-only; outcome CHECK, one marker per asset, the pair must name a real asset, UPDATE, row removal and TRUNCATE rejected; the store population and marker predicate against drafts that are old, in grace, live and claimed; rollback is non-destructive to assets, refuses while markers exist unless exported, is session-scoped and stays re-appliable. The existing rollback tests now roll `0004` back first.
+- No new database file: the D8 budget is unchanged.

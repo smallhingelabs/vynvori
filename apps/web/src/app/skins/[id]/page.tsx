@@ -8,7 +8,9 @@ import { Pips, SkinTile, Tag, teeLabel } from "@/components/memeskins/parts";
 import { SkinGallery } from "@/components/memeskins/skin-gallery";
 import { Slot } from "@/components/sections/shared";
 import { catalogueHref, findSkin, neighbours, nicheLabel, NO_FILTERS, partNo, shelfName } from "@/lib/catalogue";
-import { privatePageMetadata } from "@/lib/seo/metadata";
+import { breadcrumbJsonLd, JsonLdScripts } from "@/lib/seo/json-ld";
+import { privatePageMetadata, publicPageMetadata } from "@/lib/seo/metadata";
+import { CATALOGUE_PATH, partTitle, skinPath } from "@/lib/seo/routes";
 
 // One part of the house catalogue: pictures, the joke, the one-tap explainer and an honest spec sheet.
 // Preview only. There is no price, size, stock, review or delivery promise here: each is a visible slot until it is
@@ -19,7 +21,10 @@ export const dynamicParams = false;
 export function generateStaticParams() { return (activeBrand().catalogue?.skins ?? []).map(part => ({ id: part.id })); }
 export async function generateMetadata({ params }: Params): Promise<Metadata> {
   const catalogue = activeBrand().catalogue, part = catalogue ? findSkin(catalogue, (await params).id) : undefined;
-  return privatePageMetadata(part && catalogue ? `${part.name} · ${partNo(catalogue, part)}` : "Part not found");
+  if (!catalogue || !part) return privatePageMetadata("Part not found");
+  // A part in print is a registered route behind the catalogue-public gate (closed). A retired part keeps its page for old
+  // links but is never indexed: it is not for sale.
+  return part.retiredIn === undefined ? publicPageMetadata(skinPath(part.id)) : privatePageMetadata(partTitle(activeBrand(), part.id));
 }
 
 export default async function SkinPage({ params }: Params) {
@@ -32,6 +37,8 @@ export default async function SkinPage({ params }: Params) {
     ...(gone ? [["Retired in", `v${gone}`] as [string, ReactNode]] : []), ["Price", <Slot key="p">price</Slot>], ["Care", <Slot key="c">care instructions</Slot>],
   ];
   return <div className="ms-wrap">
+    {/* Breadcrumb data only: the part has no verified offer, so no Product block (docs/technical/18). Nothing until a public origin is set. */}
+    <JsonLdScripts blocks={[part.retiredIn === undefined ? breadcrumbJsonLd([{ name: activeBrand().name, path: "/" }, { name: "Catalogue", path: CATALOGUE_PATH }, { name: part.name, path: skinPath(part.id) }]) : null]} />
     <div className="ms-pdp">
       <SkinGallery art={part.art} partNo={no} label={teeLabel(part)} />
       <div className="ms-buy">

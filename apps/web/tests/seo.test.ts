@@ -13,14 +13,14 @@ import { indexingOpen, SEO_STATE, type SeoState, validOrigin } from "../src/lib/
 
 const web = path.resolve(__dirname, "..");
 const read = (file: string) => readFileSync(path.join(web, file));
-const OPEN: SeoState = { origin: "https://shop.example", launchApproved: true, verifiedOffer: false, galleryModerationLive: false, aiTraining: "block" };
+const OPEN: SeoState = { origin: "https://shop.example", launchApproved: true, verifiedOffer: false, galleryModerationLive: false, cataloguePublic: false, aiTraining: "block" };
 const rulesOf = (state: SeoState) => { const rules = buildRobots(state).rules; return Array.isArray(rules) ? rules : [rules]; };
 
 test("seo: every indexing switch of every brand ships closed", () => {
   assert.ok(Object.keys(BRANDS).length >= 1);
   for (const [id, brand] of Object.entries(BRANDS)) {
     assert.equal(brand.seo.launchApproved, false, `${id}: launchApproved`); assert.equal(brand.seo.origin, null, `${id}: origin`);
-    assert.equal(brand.seo.verifiedOffer, false, `${id}: verifiedOffer`); assert.equal(brand.seo.galleryModerationLive, false, `${id}: galleryModerationLive`);
+    assert.equal(brand.seo.verifiedOffer, false, `${id}: verifiedOffer`); assert.equal(brand.seo.galleryModerationLive, false, `${id}: galleryModerationLive`); assert.equal(brand.seo.cataloguePublic, false, `${id}: cataloguePublic`);
     assert.equal(brand.seo.aiTraining, "block", `${id}: aiTraining`);
     assert.equal(indexingOpen(brand.seo), false, id);
   }
@@ -94,16 +94,35 @@ test("seo: the sitemap lists only open public routes, never private ones; produc
 });
 
 test("seo: private path matching keeps /customize public and its owned drafts private", () => {
-  for (const p of ["/account", "/account/orders", "/cart", "/checkout", "/customize/abc", "/customize/abc/review", "/studio/projects/x", "/studio/brief/x", "/api/health", "/auth/tcm/callback"]) assert.equal(isPrivatePath(p), true, p);
-  for (const p of ["/", "/customize", "/studio", "/gallery", "/products/black-oversized-tshirt", "/accounts-faq", "/cartography"]) assert.equal(isPrivatePath(p), false, p);
+  for (const p of ["/account", "/account/orders", "/cart", "/checkout", "/customize/abc", "/customize/abc/review", "/studio/projects/x", "/studio/brief/x", "/studio/guide", "/studio/free", "/studio/fixtures/ST-08", "/api/health", "/auth/tcm/callback"]) assert.equal(isPrivatePath(p), true, p);
+  for (const p of ["/", "/customize", "/studio", "/gallery", "/products/black-oversized-tshirt", "/accounts-faq", "/cartography", "/studio/guidebook", "/studio/freedom", "/studio/fixturesque"]) assert.equal(isPrivatePath(p), false, p);
   assert.deepEqual(privatePageMetadata("Cart").robots, { index: false, follow: false });
 });
 
+test("seo: the M6a mock Studio paths are private and noindex for every brand, and /studio itself stays public", () => {
+  // The mock pages (guide, free, brief, projects, fixtures) can never reach a sitemap or a crawler, whichever brand is deployed.
+  for (const [id, brand] of Object.entries(BRANDS)) {
+    const open: SeoState = { ...brand.seo, origin: "https://shop.example", launchApproved: true, verifiedOffer: true, galleryModerationLive: true };
+    const paths = buildSitemap(open, brand).map(entry => new URL(entry.url).pathname);
+    assert.ok(paths.includes("/studio"), id);
+    for (const prefix of ["/studio/guide", "/studio/free", "/studio/fixtures/", "/studio/brief/", "/studio/projects/"]) {
+      assert.ok(PRIVATE_PREFIXES.includes(prefix as (typeof PRIVATE_PREFIXES)[number]), `${id} ${prefix}`);
+      assert.equal(paths.some(entry => entry === prefix || entry.startsWith(prefix)), false, `${id} ${prefix} is not in the sitemap`);
+    }
+    const everyone = (() => { const rules = buildRobots(open).rules; return (Array.isArray(rules) ? rules : [rules]).find(rule => rule.userAgent === "*"); })();
+    assert.ok(Array.isArray(everyone?.disallow) && everyone.disallow.includes("/studio/fixtures/") && everyone.disallow.includes("/studio/guide") && everyone.disallow.includes("/studio/free"), `${id} robots`);
+  }
+  assert.match(read("src/app/studio/fixtures/[screenId]/page.tsx").toString(), /privatePageMetadata\(/, "the fixture gallery is noindex");
+});
+
 test("seo: every registered public route is a real page using its registry metadata; private pages are noindex", () => {
-  const pageFile: Record<string, string> = { "/": "src/app/page.tsx", "/customize": "src/app/customize/page.tsx", "/studio": "src/app/studio/page.tsx", "/products/black-oversized-tshirt": "src/app/products/[handle]/page.tsx", "/gallery": "src/app/gallery/page.tsx" };
+  const pageFile: Record<string, string> = { "/": "src/app/page.tsx", "/customize": "src/app/customize/page.tsx", "/studio": "src/app/studio/page.tsx", "/products/black-oversized-tshirt": "src/app/products/[handle]/page.tsx", "/gallery": "src/app/gallery/page.tsx", "/catalogue": "src/app/catalogue/page.tsx", "/drops": "src/app/drops/page.tsx" };
+  // The catalogue routes exist only for a brand with a catalogue; their metadata comes through the helpers tests/memeskins-seo.test.ts checks.
+  const catalogueWiring: Record<string, RegExp> = { "/catalogue": /cataloguePageMetadata\(/, "/drops": /publicPageMetadata\(DROPS_PATH\)/, "/skins": /publicPageMetadata\(skinPath\(/ };
   for (const route of PUBLIC_ROUTES) {
-    const file = pageFile[route.path]; assert.ok(file && existsSync(path.join(web, file)), route.path);
-    assert.match(read(file).toString(), /publicPageMetadata\((?:"[^"]+"|PATH)\)/, route.path);
+    const key = route.path.startsWith("/skins/") ? "/skins" : route.path;
+    const file = key === "/skins" ? "src/app/skins/[id]/page.tsx" : pageFile[route.path]; assert.ok(file && existsSync(path.join(web, file)), route.path);
+    assert.match(read(file).toString(), catalogueWiring[key] ?? /publicPageMetadata\((?:"[^"]+"|PATH)\)/, route.path);
   }
   for (const file of ["src/app/account/page.tsx", "src/app/cart/page.tsx", "src/app/customize/[compositionId]/page.tsx", "src/app/customize/[compositionId]/review/page.tsx"]) assert.match(read(file).toString(), /privatePageMetadata\(/, file);
 });

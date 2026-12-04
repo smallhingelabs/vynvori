@@ -86,7 +86,7 @@ html[data-brand="memeskins"] .ms-ftr-tag { font-size:clamp(40px,5vw,72px); }
 .ms-ftr-base { border-top:1px solid var(--ms-carbon); }
 .ms-ftr-base .ms-wrap { display:flex; flex-wrap:wrap; gap:10px 28px; align-items:center; justify-content:space-between; padding-block:16px; }
 .ms-ftr-base .ms-mono { max-width:68ch; }
-.ms-pwr { display:inline-flex; align-items:center; gap:10px; white-space:nowrap; }
+.ms-pwr { display:inline-flex; flex-wrap:wrap; align-items:center; gap:10px; }
 .ms-pwr img { height:19px; width:auto; }
 @media(max-width:760px) { .ms-ftr-in { grid-template-columns:1fr 1fr; } .ms-ftr-in>:first-child { grid-column:1/-1; } }
 
@@ -113,7 +113,7 @@ html[data-brand="memeskins"] .ms-ftr-tag { font-size:clamp(40px,5vw,72px); }
 .ms-strip:focus-visible { outline-offset:4px; }
 .ms-strip-front { position:absolute; inset:0; background:var(--ms-carbon); color:#ffffff; display:flex; align-items:stretch; box-shadow:inset 0 1px 0 rgba(255,255,255,.26),inset 0 -1px 0 rgba(255,255,255,.26),0 3px 0 rgba(0,0,0,.35); }
 .ms-strip-txt { flex:1; min-width:0; display:flex; flex-direction:column; justify-content:center; gap:8px; padding:0 clamp(14px,2.2vw,30px); }
-.ms-strip-t { font:900 clamp(30px,4.4vw,64px)/.84 var(--ms-display); letter-spacing:.02em; text-transform:uppercase; white-space:nowrap; }
+.ms-strip-t { font:900 clamp(30px,4.4vw,64px)/.84 var(--ms-display); letter-spacing:.02em; text-transform:uppercase; overflow-wrap:anywhere; }
 @supports(font-size:1cqw) { .ms-strip-t { font-size:10.4cqw; } }
 .ms-strip-s { font:400 clamp(10px,1vw,12px)/1.4 var(--ms-mono); letter-spacing:.06em; text-transform:uppercase; color:#cfcfc9; }
 .ms-strip-tab { flex:0 0 clamp(52px,6vw,84px); background:var(--ms-accent); color:var(--ms-on-accent); border:2px solid #ffffff; display:grid; place-items:center; font:500 12px/1 var(--ms-mono); letter-spacing:.14em; text-transform:uppercase; writing-mode:vertical-rl; }
@@ -162,11 +162,11 @@ html[data-brand="memeskins"] .ms-d4 { font-size:clamp(26px,2.3vw,34px); font-wei
 .ms-tile { background:var(--ms-paper); border-right:1px solid var(--ms-carbon); border-bottom:1px solid var(--ms-carbon); min-width:0; }
 .ms-tile-a { display:flex; flex-direction:column; height:100%; }
 .ms-tile-a:focus-visible { outline-offset:-3px; }
-.ms-tile-img { background:var(--ms-tile); aspect-ratio:1/1.04; display:grid; place-items:center; padding:5% 4% 3%; position:relative; }
+.ms-tile-img { background:var(--ms-tile); aspect-ratio:1/1.04; display:grid; grid-template-columns:minmax(0,1fr); place-items:center; padding:5% 4% 3%; position:relative; }
 .ms-tile-img .ms-tee { height:100%; }
 .ms-tile-new { position:absolute; left:0; top:0; background:var(--ms-sheet); color:var(--ms-added); padding:3px 7px; border-right:1px solid var(--ms-carbon); border-bottom:1px solid var(--ms-carbon); }
 .ms-tile-b { padding:10px 12px 12px; display:grid; gap:7px; border-top:1px solid var(--ms-carbon); flex:1; align-content:start; }
-.ms-tile-meta,.ms-tile-foot { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.ms-tile-meta,.ms-tile-foot { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; min-width:0; }
 .ms-no { padding:0 4px; margin-left:-4px; }
 @media(hover:hover) { .ms-tile-a:hover .ms-no { background:var(--ms-carbon); color:#ffffff; } }
 .ms-tile.is-ret .ms-tee { opacity:.5; }
@@ -175,7 +175,7 @@ html[data-brand="memeskins"] .ms-d4 { font-size:clamp(26px,2.3vw,34px); font-wei
 /* ---------- patch notes ---------- */
 .ms-drop { display:grid; grid-template-columns:minmax(0,5fr) minmax(0,7fr); gap:var(--ms-gut); align-items:start; }
 .ms-notes { background:var(--ms-sheet); border:1px solid var(--ms-carbon); }
-.ms-notes-h { display:flex; align-items:flex-end; justify-content:space-between; gap:16px; padding:16px 18px 12px; border-bottom:1px solid var(--ms-carbon); }
+.ms-notes-h { display:flex; flex-wrap:wrap; align-items:flex-end; justify-content:space-between; gap:16px; padding:16px 18px 12px; border-bottom:1px solid var(--ms-carbon); }
 .ms-notes-when { text-align:right; }
 .ms-ver { font:900 clamp(64px,7.5vw,112px)/.8 var(--ms-display); letter-spacing:.01em; display:inline-flex; }
 .ms-roll { display:inline-block; height:.8em; overflow:hidden; }
@@ -191,6 +191,7 @@ html[data-brand="memeskins"] .ms-d4 { font-size:clamp(26px,2.3vw,34px); font-wei
 .ms-nl-add { color:var(--ms-added); }
 .ms-nl-ret { color:var(--ms-graphite); }
 .ms-nl-ret .ms-nl-n,.ms-nl-ret .ms-nl-k,.ms-nl-ret .ms-nl-no { text-decoration:line-through; }
+.ms-nl>* { min-width:0; overflow-wrap:anywhere; }
 .ms-nl-n { text-transform:uppercase; }
 .ms-nl-note { grid-template-columns:1.4ch minmax(0,1fr); }
 .ms-log { display:grid; gap:var(--ms-gut); padding-bottom:clamp(40px,6vw,80px); max-width:980px; }
@@ -202,7 +203,7 @@ html[data-brand="memeskins"] .ms-d4 { font-size:clamp(26px,2.3vw,34px); font-wei
 .ms-seg { list-style:none; margin:0; padding:0; display:grid; grid-auto-flow:column; grid-auto-columns:1fr; border:1px solid var(--ms-carbon); }
 .ms-seg>* { border-right:1px solid var(--ms-carbon); }
 .ms-seg>*:last-child { border-right:0; }
-.ms-seg a { min-height:44px; padding:8px 12px; font:400 12px/1.3 var(--ms-mono); letter-spacing:.02em; display:flex; align-items:center; gap:8px; background:var(--ms-paper); height:100%; }
+.ms-seg a { min-width:0; overflow-wrap:anywhere; min-height:44px; padding:8px 12px; font:400 12px/1.3 var(--ms-mono); letter-spacing:.02em; display:flex; align-items:center; gap:8px; background:var(--ms-paper); height:100%; }
 .ms-seg a:focus-visible { outline-offset:-3px; }
 .ms-seg a[aria-current="true"] { background:var(--ms-carbon); color:#ffffff; }
 .ms-seg a[aria-current="true"] .ms-pips i { border-color:#ffffff; }
@@ -282,7 +283,7 @@ html[data-brand="memeskins"] .ms-sheet-foot .button { border:0; min-height:56px;
 .ms-gal-thumbs .t-detail { background:#191919; }
 .ms-gal-thumbs .t-detail[aria-current="true"] { box-shadow:inset 0 0 0 3px #ffffff; }
 .ms-gal-thumbs .t-ph { background:var(--ms-paper); }
-.ms-ph { border:1px dashed var(--ms-graphite); display:grid; place-items:center; align-content:center; gap:8px; text-align:center; padding:16px; background:repeating-linear-gradient(135deg,transparent 0 11px,rgba(14,14,14,.045) 11px 12px); color:var(--ms-graphite); }
+.ms-ph { min-width:0; overflow-wrap:anywhere; border:1px dashed var(--ms-graphite); display:grid; place-items:center; align-content:center; gap:8px; text-align:center; padding:16px; background:repeating-linear-gradient(135deg,transparent 0 11px,rgba(14,14,14,.045) 11px 12px); color:var(--ms-graphite); }
 .ms-gal-slide .ms-ph { position:absolute; inset:18px; }
 .ms-buy { padding:clamp(18px,2.6vw,40px); display:grid; gap:18px; align-content:start; min-width:0; }
 .ms-buy p { margin:0; }
@@ -346,12 +347,12 @@ html[data-brand="memeskins"] .ms-photos-note { margin-top:10px; }
 }
 @media(max-width:760px) {
   .ms-niche-row { grid-template-columns:minmax(0,1fr); }
-  .ms-seg-h { grid-auto-flow:row; grid-template-columns:1fr 1fr; }
+  .ms-seg-h { grid-auto-flow:row; grid-template-columns:repeat(2,minmax(0,1fr)); }
   .ms-seg-h>*:nth-child(2n) { border-right:0; }
   .ms-seg-h>*:nth-child(-n+2) { border-bottom:1px solid var(--ms-carbon); }
   .ms-shelf { grid-template-columns:3ch minmax(0,1fr) auto; }
   .ms-shelf-thumbs { display:none; }
-  .ms-photos { grid-template-columns:1fr 1fr; }
+  .ms-photos { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .ms-photos .ms-ph { aspect-ratio:1; }
 }
 @media(max-width:520px) { .ms-nl { grid-template-columns:1.4ch 8ch minmax(0,1fr) auto; } .ms-nl-note { grid-template-columns:1.4ch minmax(0,1fr); } .ms-nl-k { display:none; } }
@@ -360,6 +361,8 @@ html[data-brand="memeskins"] .ms-photos-note { margin-top:10px; }
 html[data-brand="memeskins"] .dir-sheet .on-black { background:#191919; padding:8%; }
 html[data-brand="memeskins"] .nf-fig .ms-tee,html[data-brand="memeskins"] .bag-empty-fig .ms-tee { width:100%; }
 html[data-brand="memeskins"] .nf-copy .meta { color:var(--ms-graphite); }
+/* The house studio sets an orange label colour for its black page; on paper it is about 3:1. The brand accent is blue (over 6:1). */
+html[data-brand="memeskins"] .st-page { --accent-text:var(--ms-accent); }
 
 /* The phone tab bar belongs to the house look; this look keeps every link in the header row instead. */
 @media(max-width:720px) { html[data-brand="memeskins"] body { padding-bottom:0; } }

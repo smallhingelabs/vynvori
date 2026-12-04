@@ -23,3 +23,13 @@ export function specFact(key: "qa-check" | "returns" | "design-privacy", brandNa
     case "design-privacy": return "Customer designs are private by default. Showing a design publicly never grants download, remix or resale rights.";
   }
 }
+
+// The M6a mock Studio frame (ADR-0026 D7). Every mock page shows this, before its first heading, for every brand. A brand cannot reword it
+// and no content key reaches it. It says what the simulation is not: generation, a charge, an account save, a provider call.
+export const STUDIO_MOCK_FRAME = {
+  label: "SIMULATION",
+  statement: "This Studio is a simulation. Nothing is generated, charged, saved to an account or sent to a provider.",
+  art: "Artwork on these screens is house art, shown as a sample and never as generated output.",
+  amount: "Sample amount, simulation only. It is not a price and not a rate.",
+  terms: "Simulation, terms not approved.",
+} as const;

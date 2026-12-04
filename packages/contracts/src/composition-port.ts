@@ -131,7 +131,31 @@ export interface CompositionStore {
    * `olderThan <= now - longestWindowSeconds`, so no window that is still active can be deleted.
    */
   pruneRateBuckets(input: { olderThan: Date; now: Date; longestWindowSeconds: number }): Promise<number>;
+
+  // ---- M3-F3b (ADR-0022): garbage collection of the private OBJECTS of expired guest drafts. Server-side only: no route reaches
+  // ---- these two methods and neither takes a caller's access, because there is no caller; the population is defined in SQL.
+
+  /**
+   * The next batch of assets, oldest guest expiry first, whose objects the collector has not yet handled and whose composition is an
+   * unowned guest draft that is unclaimed and expired at or before `expiredBefore`. `expiredBefore` is computed by the caller from
+   * the per-deployment grace period; the store holds no policy number, but it refuses (`RangeError`) a cut-off that is not strictly
+   * before `now`, and a `limit` that is not a positive safe integer. A claimed draft, an owned composition and a live or
+   * still-in-grace draft are never returned. Read-only. Rows that already have a removal marker are not returned.
+   */
+  listExpiredGuestAssets(input: { now: Date; expiredBefore: Date; limit: number }): Promise<readonly ExpiredGuestAssetRecord[]>;
+  /**
+   * Append-only marker, written AFTER the object was removed (or refused). The row is inserted only while the asset still belongs to
+   * the population `listExpiredGuestAssets` describes for the same `now` and `expiredBefore`, checked in the same statement; an
+   * asset that is not (any more) in it answers `not_eligible` and nothing is written. `existing`: a marker was already there
+   * (another run won), which is success. Never updates or deletes anything.
+   */
+  recordObjectRemoval(input: { assetId: string; compositionId: string; outcome: ObjectRemovalOutcome; now: Date; expiredBefore: Date }): Promise<"recorded" | "existing" | "not_eligible">;
 }
+
+/** What the collector did with one asset's object: removed it, found it already gone, or refused to touch it (left for a human). */
+export type ObjectRemovalOutcome = "deleted" | "absent" | "refused";
+/** One asset of an expired guest draft (M3-F3b). `objectKey` is the stored key; the collector re-derives the expected key itself and refuses a mismatch. */
+export type ExpiredGuestAssetRecord = Readonly<{ assetId: string; compositionId: string; sha256: string; byteSize: number; objectKey: string; guestExpiresAt: Date }>;
 
 /** The ten rate-limited operations (ADR-0022 D1 table). The two `_GLOBAL` operations take the subject "global"; the rest a UUID. */
 export type RateLimitOperation =
