@@ -25,6 +25,7 @@ const guided = (over: Partial<Extract<BriefInput, { entryMode: "guided" }>> = {}
   referenceMood: null, restrictions: [], rightsAcknowledged: true, ...over,
 });
 
+// biome-ignore lint/suspicious/noExplicitAny: reply bodies are walked by path in assertions; every screen is still parsed with the strict public schema
 type Json = Record<string, any>;
 type Reply = Readonly<{ status: number; text: string; json: Json; headers: Headers; setCookies: string[] }>;
 type SendOptions = Readonly<{ body?: unknown; rawBody?: BodyInit; key?: string; headers?: Readonly<Record<string, string | null>>; params?: Readonly<Record<string, string>>; duplex?: boolean }>;
@@ -221,6 +222,16 @@ test("routes: the bundle quote is browsable; a stale revision returns 409 with t
     assert.equal((await offers(browser, flow.id)).json.revision, revision);
   }
   assert.equal(store.commits(), commits, "status and offers wrote nothing");
+});
+
+test("routes: a malformed first draft is refused before a guest session is started", async () => {
+  const runtime = runtimeFor(), browser = new Browser(runtime);
+  await boot(browser, null, false);
+  const reply = await browser.send("createDraft", "POST", "/api/v1/studio/drafts", { key: key(), body: { expectedRevision: 0, brief: { entryMode: "guided" } } });
+  assert.equal(reply.status, 400);
+  assert.equal(reply.json.error.code, "INVALID_COMMAND");
+  assert.deepEqual(reply.setCookies, [], "no session minted");
+  assert.ok(!browser.jar.has(STUDIO_MOCK_COOKIES.session));
 });
 
 test("routes: the brief is edited through PATCH brief with the expected revision", async () => {

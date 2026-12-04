@@ -27,7 +27,8 @@ const BODY_DEADLINE_MS = 3000;
 
 /** Exactly one cookie of this name, or null. A repeated name is a malformed request, never "pick one". */
 export function readCookie(request: Request, name: string): string | null {
-  const values = (request.headers.get("cookie") ?? "").split(";").map(part => part.trim()).filter(part => part.slice(0, part.indexOf("=")) === name);
+  // A part with no "=" names no cookie (indexOf would be -1 and slice would drop a character, so check the index first).
+  const values = (request.headers.get("cookie") ?? "").split(";").map(part => part.trim()).filter(part => { const at = part.indexOf("="); return at > 0 && part.slice(0, at) === name; });
   if (values.length > 1) throw new StudioGuardError("INVALID_REQUEST");
   return values[0]?.slice(name.length + 1) ?? null;
 }

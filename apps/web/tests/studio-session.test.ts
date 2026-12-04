@@ -12,6 +12,7 @@ const OPEN = Object.freeze({ M6A_STUDIO_MOCK: "true" });
 const SRC = resolve(import.meta.dirname, "../src");
 const REPO = resolve(import.meta.dirname, "../../..");
 
+// biome-ignore lint/suspicious/noExplicitAny: reply bodies are read by path in assertions
 type Reply = Readonly<{ status: number; text: string; json: Record<string, any>; setCookies: string[] }>;
 
 async function call(runtime: StudioMockRuntime, operation: (typeof STUDIO_MOCK_OPERATIONS)[number], method: string, path: string,
@@ -168,6 +169,8 @@ test("session: a forged, malformed, repeated or other-brand capability is not a 
   assert.equal(vynvori.actorOf(requestWith(`${STUDIO_MOCK_COOKIES.session}=short`)), null, "malformed");
   assert.equal(vynvori.actorOf(requestWith(`${STUDIO_MOCK_COOKIES.session}=${capability}; ${STUDIO_MOCK_COOKIES.session}=${capability}`)), null, "repeated");
   assert.equal(memeskins.actorOf(requestWith(cookie)), null, "a cookie from one brand deploy is not accepted by the other");
+  assert.ok(vynvori.actorOf(requestWith(`${STUDIO_MOCK_COOKIES.session}X; ${cookie}`)), "a valueless lookalike part names no cookie and is not a duplicate");
+  assert.ok(vynvori.actorOf(requestWith(`${STUDIO_MOCK_COOKIES.session}_other=${capability}; ${cookie}`)), "a longer name is another cookie");
   const repeated = await call(vynvori, "status", "GET", "/api/v1/studio/projects/mp-0/status", { cookie: `${cookie}; ${STUDIO_MOCK_COOKIES.session}=${capability}`, params: { id: "mp-0" } });
   assert.equal(repeated.status, 400, "a repeated cookie name is a malformed request");
   // The registry itself refuses another storefront's session and an invented scenario.

@@ -19,6 +19,7 @@ import { SCENARIOS } from "../studio/fixtures/scenarios";
 import { createStudioEngine, type StudioActor, type StudioEngine } from "../studio/engine/commands";
 import { createMemoryStudioStore } from "../studio/engine/memory-store";
 import type { Clock, StudioStorePort } from "../studio/engine/store";
+import { MockStudioCommandSchema } from "../studio/types";
 import { commandFrom, guardMutation, guardRead, idempotencyKeyOf, queryOf, readCookie, readJsonObject, StudioGuardError } from "../studio/server/guard";
 import { engineResponse, guardFailure, jsonResponse, notFound, unavailable } from "../studio/server/respond";
 import {
@@ -136,6 +137,8 @@ export function createStudioMockRuntime(env: Env, brand: BrandLike, options: Stu
     guardMutation(request);
     queryOf(request);
     const key = idempotencyKeyOf(request), command = commandFrom("save_brief", key, await readJsonObject(request));
+    // Validate before a guest session is minted, so a malformed request never adds a session.
+    if (!MockStudioCommandSchema.safeParse(command).success) return engineResponse({ ok: false, replayed: false, code: "INVALID_COMMAND", message: "", projectId: null, revision: null, screen: null });
     const current = sessionOf(request), minted = current.session ? null : sessions.mint({ signedIn: false, scenarioId: null });
     const owner = (minted?.session ?? current.session)!;
     const result = await engineFor(owner.scenarioId).execute(actorFor(owner), { projectId: null }, command);
