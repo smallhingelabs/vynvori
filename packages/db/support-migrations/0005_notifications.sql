@@ -378,7 +378,7 @@ DECLARE
   v_notice uuid := pg_catalog.gen_random_uuid();
 BEGIN
   IF p_case_id IS NULL OR p_event_seq IS NULL OR p_template_key IS NULL OR p_actor IS NULL OR p_event_seq < 1
-     OR NOT (p_template_key = ANY (vynvori_support.support_notice_explicit_template_keys())) OR p_actor !~ '^[a-z][A-Za-z0-9._:-]{0,127}$'
+     OR NOT (p_template_key = ANY (vynvori_support.support_notice_explicit_template_keys())) OR p_actor !~ '^[a-z][A-Za-z0-9._:-]{0,127}$' OR p_actor = 'case_event'
      OR ((p_held IS NULL) <> (p_settled IS NULL)) OR ((p_held IS NULL) <> (p_released IS NULL))
      OR (p_template_key = 'reconciliation_resolved_verified') = (p_held IS NULL)
      OR (p_held IS NOT NULL AND (p_held < 0 OR p_settled < 0 OR p_released < 0 OR p_held > 9007199254740991 OR p_settled > 9007199254740991 OR p_released > 9007199254740991

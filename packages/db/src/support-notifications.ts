@@ -25,7 +25,7 @@ import {
 
 const ProfileIdSchema = z.guid().refine(value => value === value.toLowerCase(), "uuid must be lowercase");
 const KeySchema = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
-const ActorSchema = z.string().regex(/^[a-z][A-Za-z0-9._:-]{0,127}$/);
+const ActorSchema = z.string().regex(/^[a-z][A-Za-z0-9._:-]{0,127}$/).refine(value => value !== "case_event", "reserved for the database trigger");
 const PositiveIntSchema = z.number().int().min(1).max(2_147_483_647);
 const CountSchema = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 /** One below the integer maximum, because the database adds one to look ahead for the next page. No default and no invented ceiling: SA10 sets the cap. */
@@ -105,10 +105,16 @@ const amountsOf = (row: { heldUnits: number | null; settledUnits: number | null;
 
 /** Renders one stored row. Returns null on any render failure (a code, never content). */
 function renderRow(row: z.infer<typeof NoticeRowSchema>, brands: BrandNoticeMap): RenderedNotice | null {
+  return renderOutcome(row, brands).rendered;
+}
+
+/** Render failures that come from this deploy's configuration (a brand that is not set up yet, or code older than the stored template version), not from the notice itself. */
+const DEPLOYMENT_RENDER_CODES: readonly string[] = ["NO_BRAND", "BAD_BRAND", "UNKNOWN_VERSION"];
+function renderOutcome(row: z.infer<typeof NoticeRowSchema>, brands: BrandNoticeMap): { rendered: RenderedNotice | null; deployment: boolean } {
   try {
-    return renderNotice({ templateKey: row.templateKey, templateVersion: row.templateVersion, noticeClass: row.noticeClass, amounts: amountsOf(row), brand: brandFor(brands, row.storefrontId) });
+    return { rendered: renderNotice({ templateKey: row.templateKey, templateVersion: row.templateVersion, noticeClass: row.noticeClass, amounts: amountsOf(row), brand: brandFor(brands, row.storefrontId) }), deployment: false };
   } catch (error) {
-    if (error instanceof NoticeRenderError) return null;
+    if (error instanceof NoticeRenderError) return { rendered: null, deployment: DEPLOYMENT_RENDER_CODES.includes(error.code) };
     throw error;
   }
 }
@@ -235,7 +241,9 @@ export async function dispatchPendingNotices(db: Pool, options: DispatchOptions)
   for (const notice of pending) {
     const done = (outcome: DispatchOutcome) => { outcomes.push({ noticeId: notice.noticeId, outcome }); };
     try {
-      if (renderRow({ ...notice, createdAt: notice.createdAt }, options.brands) === null) {
+      const rendering = renderOutcome({ ...notice, createdAt: notice.createdAt }, options.brands);
+      if (rendering.rendered === null && rendering.deployment) { done("skipped"); continue; } // a missing brand or an older deploy is fixed by configuration: never record a permanent failure for it
+      if (rendering.rendered === null) {
         const poison = await recordAttempt(db, notice.noticeId, "failed", "poison_intent", retryLimit);
         done(poison.ok ? "poison" : "skipped");
         continue;
@@ -245,11 +253,13 @@ export async function dispatchPendingNotices(db: Pool, options: DispatchOptions)
         done(recorded.ok ? "not_configured" : "skipped");
         continue;
       }
+      // Validate the intent BEFORE the claim: a claim that could not be followed by a send would stay `queued` forever.
+      const intent = SupportNotificationIntentV1Schema.safeParse({ caseId: notice.caseId, eventSeq: notice.eventSeq, templateKey: notice.templateKey, recipientUserId: notice.recipientProfileId, storefrontId: notice.storefrontId });
+      if (!intent.success) { const poison = await recordAttempt(db, notice.noticeId, "failed", "poison_intent", retryLimit); done(poison.ok ? "poison" : "skipped"); continue; }
       const claim = await recordAttempt(db, notice.noticeId, "queued", notice.latestState === "failed" ? "retry_claimed" : "claimed", retryLimit);
       if (!claim.ok) { done("skipped"); continue; } // another dispatcher won, or the retry allowance is spent
-      const intent = SupportNotificationIntentV1Schema.parse({ caseId: notice.caseId, eventSeq: notice.eventSeq, templateKey: notice.templateKey, recipientUserId: notice.recipientProfileId, storefrontId: notice.storefrontId });
       let answer: z.infer<typeof TransportResultSchema> | null = null;
-      try { const raw = TransportResultSchema.safeParse(await transport.deliver(intent)); answer = raw.success ? raw.data : null; } catch { answer = null; }
+      try { const raw = TransportResultSchema.safeParse(await transport.deliver(intent.data)); answer = raw.success ? raw.data : null; } catch { answer = null; }
       if (answer === null) {
         // Unknown outcome: the notice may have gone out. Record it so nothing sends it again, and leave the rest to a person.
         const unknown = await recordAttempt(db, notice.noticeId, "failed", "outcome_unknown", retryLimit);

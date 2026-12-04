@@ -290,12 +290,12 @@ function scriptedDispatcher(pending: unknown[], record: (state: string, reason: 
 const OK_ATTEMPT = (state: string) => ({ ok: true, code: "OK", attemptNo: 1, state });
 const transportOf = (deliver: NotificationTransportPort["deliver"]): NotificationTransportPort => ({ deliver });
 
-test("pure: dispatcher with no transport records not_configured once; an unrenderable notice is a poison intent that is never sent; the work list is asked for transport=false", async () => {
-  const order: string[] = [], good = pendingRow(), orphan = pendingRow({ storefrontId: "memeskins" });
-  const { pool, calls } = scriptedDispatcher([good, orphan], state => OK_ATTEMPT(state), order);
+test("pure: dispatcher with no transport records not_configured once; a notice that is wrong in itself is a poison intent that is never sent, while a missing brand or newer template version is skipped without a record; the work list is asked for transport=false", async () => {
+  const order: string[] = [], good = pendingRow(), orphan = pendingRow({ storefrontId: "memeskins" }), future = pendingRow({ templateVersion: 2 }), broken = pendingRow({ templateKey: "case_status_changed", noticeClass: null });
+  const { pool, calls } = scriptedDispatcher([good, orphan, future, broken], state => OK_ATTEMPT(state), order);
   const report = await dispatchPendingNotices(pool, { brands: BRANDS, limit: 10 });
-  assert.deepEqual(report, { code: "OK", outcomes: [{ noticeId: good.noticeId, outcome: "not_configured" }, { noticeId: orphan.noticeId, outcome: "poison" }] });
-  assert.deepEqual(order, ["pending", "record:not_configured/no_transport", "record:failed/poison_intent"]);
+  assert.deepEqual(report, { code: "OK", outcomes: [{ noticeId: good.noticeId, outcome: "not_configured" }, { noticeId: orphan.noticeId, outcome: "skipped" }, { noticeId: future.noticeId, outcome: "skipped" }, { noticeId: broken.noticeId, outcome: "poison" }] });
+  assert.deepEqual(order, ["pending", "record:not_configured/no_transport", "record:failed/poison_intent"], "a brand that is not configured yet and a template version newer than this code are skipped WITHOUT a record (configuration fixes them); only a notice that is wrong in itself is a permanent poison intent");
   assert.deepEqual(calls[0]!.values, [false, null, 10], "no transport, no retry limit (unset), the caller's page size");
   assert.ok(!JSON.stringify(report).includes("Vynvori"), "the report carries ids and outcome words only");
 });
@@ -498,6 +498,8 @@ test("0005 notifications: journal, empty tables, privileges and the case-event n
       assert.deepEqual(await at(99, "case_remedied"), { ok: false, code: "NOT_FOUND" });
       assert.deepEqual(await enqueueNotice(db, { caseId: randomUUID(), eventSeq: 1, templateKey: "case_remedied", actor: "case-closer" }), { ok: false, code: "NOT_FOUND" });
       assert.deepEqual(await at(10, "case_remedied", { heldUnits: 1, settledUnits: 1, releasedUnits: 0 }), { ok: false, code: "INVALID_REQUEST" }, "amounts belong to one template only");
+      assert.deepEqual(await enqueueNotice(db, { caseId: lifeCase, eventSeq: 10, templateKey: "case_remedied", actor: "case_event" }), { ok: false, code: "INVALID_REQUEST" }, "the database trigger's own origin name is reserved");
+      await assert.rejects(db.query("SELECT vynvori_support.support_notice_enqueue($1::uuid,10,'case_remedied','case_event',NULL,NULL,NULL)", [lifeCase]), (error: unknown) => (error as { code?: string }).code === "22023", "and the SQL refuses it as malformed, not with a constraint error that quotes a row");
       const decisionRow = (await outbox(lifeCase)).find(row => row.template_key === "objective_nonconformance_decision");
       assert.equal(decisionRow?.notice_class, "upheld", "the class follows the cited event, never the caller");
       assert.ok((await outbox(lifeCase)).filter(row => row.enqueued_by_kind === "system").every(row => row.enqueued_by_ref === "case-closer" && row.recipient_profile_id === customer && row.storefront_id === STORE));
@@ -560,7 +562,7 @@ test("0005 notifications: journal, empty tables, privileges and the case-event n
       assert.deepEqual(await invariants(), []);
     });
 
-    await t.test("an unknown transport outcome is recorded, never retried by code, and shows in the stale report; a poison notice is failed once and never sent", async () => {
+    await t.test("an unknown transport outcome is recorded, never retried by code, and shows in the stale report; a missing brand is skipped without a record and the notice goes out once the brand exists", async () => {
       await open(customer, "op-unknown-" + randomUUID().slice(0, 8));
       const log: SupportNotificationIntentV1[] = [];
       const run = await dispatchPendingNotices(db, { transport: transportAnswering("throw", log), brands: BRANDS, limit: 1000, retryLimit: 9 });
@@ -572,11 +574,13 @@ test("0005 notifications: journal, empty tables, privileges and the case-event n
       assert.ok(stale.ok && stale.configured && stale.items.some(item => item.noticeId === noticeId && item.latestState === "failed"), "the unknown outcome is reported, not hidden");
 
       await open(customer, "op-poison-" + randomUUID().slice(0, 8));
-      const poison = await dispatchPendingNotices(db, { transport: transportAnswering("sent", log), brands: {}, limit: 1000 });
-      assert.deepEqual(poison.outcomes.map(outcome => outcome.outcome), ["poison"]);
-      assert.deepEqual(await attemptStates(poison.outcomes[0]!.noticeId), ["failed/poison_intent"]);
-      assert.equal(log.length, 1, "an intent that cannot be worded is never sent");
-      assert.deepEqual(await dispatchPendingNotices(db, { transport: transportAnswering("sent", log), brands: {}, limit: 1000, retryLimit: 9 }), { code: "OK", outcomes: [] });
+      const skipped = await dispatchPendingNotices(db, { transport: transportAnswering("sent", log), brands: {}, limit: 1000 });
+      assert.deepEqual(skipped.outcomes.map(outcome => outcome.outcome), ["skipped"], "a brand that is not set up is a configuration gap, not a failed notice");
+      assert.deepEqual(await attemptStates(skipped.outcomes[0]!.noticeId), [], "nothing is recorded, so nothing is lost");
+      assert.equal(log.length, 1, "and nothing is sent");
+      const later = await dispatchPendingNotices(db, { transport: transportAnswering("sent", log), brands: BRANDS, limit: 1000 });
+      assert.deepEqual(later.outcomes, [{ noticeId: skipped.outcomes[0]!.noticeId, outcome: "sent" }], "once the brand is configured the same notice goes out");
+      assert.equal(log.length, 2);
     });
 
     await t.test("the attempt log is a state machine in the database: illegal edges, reasons that do not fit and unknown notices are refused as results, malformed input as 22023, and the log is gapless", async () => {
