@@ -140,9 +140,9 @@ test("new root npm configuration, shrinkwrap or partial-workspace audit requires
 // ---- Flag activation policy (ADR-0028 D5, F3). Synthetic registry and rows only; the real file is checked in flags-cli.test.mjs. ----
 const STOREFRONTS = ["vynvori", "memeskins"], DEPLOYMENTS = ["local", "ci", "preview", "production"];
 const flagFor = (patch = {}) => ({ kind: "launch-gate", risk: "ux", owner: "M9", description: "synthetic", brands: ["vynvori"], deployments: ["preview"], requires: { flags: [], config: [] }, evidence: ["ACC-01"], reviewBy: "2027-06-30", ...patch });
-const FLAG_REGISTRY = { "synthetic.gate": flagFor(), "synthetic.release": flagFor({ kind: "release" }), "synthetic.child": flagFor({ requires: { flags: ["synthetic.gate"], config: ["SYNTHETIC_KEY"] } }), "synthetic.all": flagFor({ brands: "all", deployments: ["local", "ci", "preview", "production"], evidence: [] }) };
+const FLAG_REGISTRY = { "synthetic.bad": flagFor({ requires: { flags: ["synthetic.missing"], config: ["not a key"] } }), "synthetic.gate": flagFor(), "synthetic.release": flagFor({ kind: "release" }), "synthetic.child": flagFor({ requires: { flags: ["synthetic.gate"], config: ["SYNTHETIC_KEY"] } }), "synthetic.all": flagFor({ brands: "all", deployments: ["local", "ci", "preview", "production"], evidence: [] }) };
 const FLAG_NOW = new Date("2026-12-04T12:00:00Z");
-const activation = (patch = {}) => ({ flag: "synthetic.gate", brand: "vynvori", deployment: "preview", decision: "cmsg_syntheticfounderdecision01", evidence: ["ACC-01 executed, CI run https://example.invalid/run/1"], note: "synthetic", ...patch });
+const activation = (patch = {}) => ({ flag: "synthetic.gate", brand: "vynvori", deployment: "preview", decision: "cmsg_SyntheticFounderDecision0000000000000000001", evidence: ["ACC-01 executed, CI run https://example.invalid/run/1"], note: "synthetic", ...patch });
 const policyCodes = rows => validateActivations({ rows, registry: FLAG_REGISTRY, storefronts: STOREFRONTS, deployments: DEPLOYMENTS, now: FLAG_NOW }).map(violation => violation.code);
 
 test("flag policy: an empty activation list and a complete row pass", () => {
@@ -165,6 +165,15 @@ test("flag policy: each rule fails closed with its own code", () => {
     [[activation({ decision: "" })], "ACTIVATION_DECISION_MISSING"],
     [[activation({ decision: "the founder said yes" })], "ACTIVATION_DECISION_MISSING"],
     [[activation({ decision: "cmsg_" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "cmsg_placeholder" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "cmsg_xxxxxxxxxx" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "CMSG_SyntheticFounderDecision0000000000000000001" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "registry: founder said yes 2026-12-04 trust me" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "registry decisions log 2026-99-99" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ decision: "registry decisions log 2026-12-04 and more" })], "ACTIVATION_DECISION_MISSING"],
+    [[activation({ brand: ["vynvori"] })], "ACTIVATION_UNKNOWN_BRAND"],
+    [[activation({ deployment: { x: 1 } })], "ACTIVATION_UNKNOWN_DEPLOYMENT"],
+    [[activation({ flag: "synthetic.bad" })], "ACTIVATION_PREREQUISITE_UNKNOWN"],
     [[activation({ decision: 7 })], "ACTIVATION_DECISION_MISSING"],
     [[activation({ evidence: [] })], "ACTIVATION_EVIDENCE_MISSING"],
     [[activation({ evidence: [""] })], "ACTIVATION_EVIDENCE_MISSING"],
@@ -194,6 +203,14 @@ test("flag policy: a prerequisite is resolved only for the same brand and deploy
   assert.deepEqual(run([activation({ flag: "synthetic.gate" }), activation({ flag: "synthetic.child" })]), []);
   assert.deepEqual(run([activation({ flag: "synthetic.gate", deployment: "production" }), activation({ flag: "synthetic.child" })]), ["ACTIVATION_PREREQUISITE_UNRESOLVED"]);
   assert.deepEqual(run([activation({ flag: "synthetic.gate", brand: "memeskins" }), activation({ flag: "synthetic.child" })]), ["ACTIVATION_PREREQUISITE_UNRESOLVED"]);
+});
+
+test("flag policy: text from a row that is not a registry key is never echoed", () => {
+  const hostile = "unknown.flag\n::error::injected";
+  const violations = validateActivations({ rows: [activation({ flag: hostile }), { flag: hostile }], registry: FLAG_REGISTRY, storefronts: STOREFRONTS, deployments: DEPLOYMENTS, now: FLAG_NOW });
+  assert.deepEqual(violations.map(violation => violation.code), ["ACTIVATION_UNKNOWN_FLAG", "ACTIVATION_ROW_MALFORMED"]);
+  assert.ok(violations.every(violation => violation.flag === null));
+  assert.ok(!JSON.stringify(violations).includes("injected"));
 });
 
 test("flag policy: violations name the flag and never carry row text", () => {

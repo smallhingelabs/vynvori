@@ -5,7 +5,7 @@
 //   npm run flags -- snapshot                                regenerate the snapshot (refused when CI=true)
 // It reads source files and prints flag keys and reason codes only. It never prints an environment value, and it
 // evaluates in an empty environment, the same assumption as the snapshot. It changes no flag.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { validateActivations, validateFlagLifecycle } from "./security/audit-policy.mjs";
 import { activations } from "../packages/shared/src/flags/activations.ts";
@@ -106,7 +106,12 @@ function check() {
 
 function main(argv) {
   const [command = "status", ...rest] = argv;
-  if (command === "status" && rest.length === 0) { console.log(statusTable(JSON.parse(readFileSync(SNAPSHOT, "utf8")))); return 0; }
+  if (command === "status" && rest.length === 0) {
+    const text = readFileSync(SNAPSHOT, "utf8");
+    console.log(statusTable(JSON.parse(text)));
+    if (text !== freshSnapshotText()) { console.error("WARNING: the committed snapshot is stale. Run: npm run flags -- check"); return 1; }
+    return 0;
+  }
   if (command === "explain") return explain(rest);
   if (command === "check" && rest.length === 0) return check();
   if (command === "snapshot" && rest.length === 0) {
@@ -119,4 +124,6 @@ function main(argv) {
   return 2;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) process.exitCode = main(process.argv.slice(2));
+// Compare real paths, so a symlinked checkout path cannot make the command do nothing and exit 0.
+const invoked = process.argv[1] ? realpathSync(process.argv[1]) : null;
+if (invoked && invoked === realpathSync(fileURLToPath(import.meta.url))) process.exitCode = main(process.argv.slice(2));

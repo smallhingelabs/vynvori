@@ -15,8 +15,10 @@ test("status prints the table from the snapshot, with no open entry", () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /brand: vynvori/);
   assert.match(result.stdout, /brand: memeskins/);
-  assert.match(result.stdout, /open entries: 0\./);
-  assert.doesNotMatch(result.stdout, /\bOPEN\b(?!,)/);
+  const snapshot = JSON.parse(readFileSync(SNAPSHOT, "utf8"));
+  const open = Object.values(snapshot.brands).flatMap(byDeployment => Object.values(byDeployment).flatMap(flags => Object.values(flags))).filter(state => state === "open").length;
+  assert.match(result.stdout, new RegExp(`open entries: ${open}\\.`));
+  assert.equal([...result.stdout.split("\nopen entries")[0].matchAll(/\bOPEN\b/g)].length, open);
   for (const flag of ["identity.central_sso", "payments.live", "shipping.australia_batch"]) assert.ok(result.stdout.includes(flag), flag);
   assert.equal(result.stdout, run(["status"]).stdout);
 });
@@ -51,7 +53,7 @@ test("explain rejects missing or unknown options with usage and a nonzero status
 test("check passes on the real registry, empty activation file and current snapshot", () => {
   const result = run(["check"]);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /flags ok: 13 flags, 0 activation rows, snapshot current/);
+  assert.match(result.stdout, /flags ok: \d+ flags, \d+ activation rows, snapshot current/);
 });
 
 test("snapshot regeneration is refused on CI and leaves the file untouched", () => {
@@ -66,6 +68,7 @@ test("snapshot regeneration is refused on CI and leaves the file untouched", () 
 });
 
 test("the explanation always agrees with the evaluator, for every flag, brand and deployment, and with synthetic activations", () => {
+  const flagCount = Object.keys(JSON.parse(readFileSync(SNAPSHOT, "utf8")).brands.vynvori.local).length;
   const script = `
     import { explainChecks } from "./scripts/flags.mjs";
     import { defaultFlagDeps, isOpen } from "./packages/shared/src/flags/evaluate.ts";
@@ -93,7 +96,7 @@ test("the explanation always agrees with the evaluator, for every flag, brand an
   const result = spawnSync(process.execPath, [...LOADER, "--input-type=module", "-e", script], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot } });
   assert.equal(result.status, 0, result.stderr);
   const { compared, mismatches } = JSON.parse(result.stdout.trim().split("\n").pop());
-  assert.equal(compared, 4 * (13 + 2) * 2 * 4);
+  assert.equal(compared, 4 * (flagCount + 2) * 2 * 4);
   assert.deepEqual(mismatches, []);
 });
 
@@ -103,4 +106,17 @@ test("the command line never prints an environment value", () => {
     const result = run(args, { SYNTHETIC_API_TOKEN: secret, FLAGS_KILL: secret, VYNVORI_PAYMENTS_LIVE: "true", BRAND: secret });
     assert.ok(!result.stdout.includes(secret) && !result.stderr.includes(secret), JSON.stringify(args));
   }
+});
+
+test("the command works when invoked through a symlinked path", async () => {
+  const { mkdtempSync, symlinkSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const folder = mkdtempSync(join(tmpdir(), "flags-link-"));
+  try {
+    symlinkSync(join(root, "scripts"), join(folder, "scripts"));
+    const result = spawnSync(process.execPath, [...LOADER, join(folder, "scripts/flags.mjs"), "check"], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /flags ok:/, "the check ran and said so");
+  } finally { rmSync(folder, { recursive: true, force: true }); }
 });

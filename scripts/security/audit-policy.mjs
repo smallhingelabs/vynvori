@@ -269,14 +269,21 @@ export function evaluate({ policy, state, stdout, exitCode, signal = null, execu
 const ROW_KEYS = ["flag", "brand", "deployment", "decision", "evidence", "expires", "note"];
 const ROW_REQUIRED = ["flag", "brand", "deployment", "decision", "evidence", "note"];
 const REAL_DATE = /^\d{4}-\d{2}-\d{2}$/;
-/** The founder's message id (cmsg_...) or a registry decisions-log row (the word "registry" and its YYYY-MM-DD date). */
-const DECISION_REFERENCE = /^(?:cmsg_[A-Za-z0-9]{10,}|registry\b.*\b\d{4}-\d{2}-\d{2}\b.*)$/i;
+/** The founder's message id (cmsg_ and 40 to 64 letters or digits, case-sensitive) or the exact registry decisions-log form below. */
+const MESSAGE_ID = /^cmsg_[A-Za-z0-9]{40,64}$/;
+const REGISTRY_ROW = /^registry decisions log (\d{4}-\d{2}-\d{2})$/;
 
 /** True only for a real calendar date written YYYY-MM-DD (2026-02-30 is not one). */
 export const isRealDate = value => {
   if (typeof value !== "string" || !REAL_DATE.test(value)) return false;
   const time = Date.parse(`${value}T00:00:00Z`);
   return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
+};
+const isDecisionReference = value => {
+  if (typeof value !== "string") return false;
+  const text = value.trim();
+  const registryDate = REGISTRY_ROW.exec(text)?.[1];
+  return MESSAGE_ID.test(text) || (registryDate !== undefined && isRealDate(registryDate));
 };
 const textOf = value => typeof value === "string" && value.trim().length > 0 && value.length <= 500;
 
@@ -288,7 +295,8 @@ const textOf = value => typeof value === "string" && value.trim().length > 0 && 
  */
 export function validateActivations({ rows, registry, storefronts, deployments, now }) {
   const violations = [];
-  const add = (code, flag, detail) => violations.push({ code, flag: typeof flag === "string" ? flag : null, ...(detail ? { detail } : {}) });
+  // Only a registry key is ever echoed; text from a row is never copied into a violation.
+  const add = (code, flag, detail) => violations.push({ code, flag: typeof flag === "string" && Object.hasOwn(registry, flag) ? flag : null, ...(detail ? { detail } : {}) });
   check(Array.isArray(storefronts) && Array.isArray(deployments) && registry && typeof registry === "object" && now instanceof Date && Number.isFinite(now.getTime()), "FLAG_POLICY_INPUT");
   if (!Array.isArray(rows)) { add("ACTIVATIONS_NOT_A_LIST", null); return violations; }
   const today = now.toISOString().slice(0, 10);
@@ -302,7 +310,7 @@ export function validateActivations({ rows, registry, storefronts, deployments, 
     if (!storefronts.includes(brand)) add("ACTIVATION_UNKNOWN_BRAND", flag);
     if (!deployments.includes(deployment)) add("ACTIVATION_UNKNOWN_DEPLOYMENT", flag);
     if ((definition.brands !== "all" && !definition.brands.includes(brand)) || !definition.deployments.includes(deployment)) add("ACTIVATION_OUT_OF_SCOPE", flag);
-    if (!textOf(decision) || !DECISION_REFERENCE.test(decision.trim())) add("ACTIVATION_DECISION_MISSING", flag);
+    if (!isDecisionReference(decision)) add("ACTIVATION_DECISION_MISSING", flag);
     if (!Array.isArray(evidence) || evidence.length === 0 || !evidence.every(textOf)) add("ACTIVATION_EVIDENCE_MISSING", flag);
     else if (!definition.evidence.every(required => evidence.some(entry => entry.includes(required)))) add("ACTIVATION_EVIDENCE_INCOMPLETE", flag);
     if (!textOf(row.note)) add("ACTIVATION_NOTE_MISSING", flag);
