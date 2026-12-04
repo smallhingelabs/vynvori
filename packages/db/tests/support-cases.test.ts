@@ -27,6 +27,7 @@ const migrationSql = () => readFileSync(here("../support-migrations/0003_cases.s
 const rollbackSql = () => readFileSync(here("../support-migrations/rollback/0003_cases.down.sql"), "utf8");
 const rollback5Sql = () => readFileSync(here("../support-migrations/rollback/0005_notifications.down.sql"), "utf8");
 const rollback4Sql = () => readFileSync(here("../support-migrations/rollback/0004_policy_versions.down.sql"), "utf8"); // 0004 sits above 0003: it goes first
+const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8"); // 0008 (SA9) sits above 0003: it goes first
 const strip = (sql: string) => sql.split("\n").filter(line => !line.trim().startsWith("--")).join("\n");
 const STATES = SupportCaseStateV1Schema.options, KINDS = SupportCaseKindV1Schema.options;
 
@@ -241,8 +242,9 @@ test("0003 cases: journal, five empty tables, ten definers, privileges and rollb
       await admin.query("INSERT INTO vynvori_support_migrations.applied(file, sha256) VALUES ('0009_later.sql', repeat('c',64))");
       await assert.rejects(admin.query(rollbackSql()), sqlMessage(/later support migration is applied/));
       await admin.query("DELETE FROM vynvori_support_migrations.applied WHERE file = '0009_later.sql'");
-      await assert.rejects(admin.query(rollbackSql()), sqlMessage(/later support migration is applied/), "the real 0004 and 0005 are journaled too, so 0003 cannot go first");
-      await admin.query(rollback5Sql()); // empty database: the notice rollback succeeds, then 0004's, and the case guards below are reached exactly as before SA4 and SA5
+      await assert.rejects(admin.query(rollbackSql()), sqlMessage(/later support migration is applied/), "the real 0004, 0005 and 0008 are journaled too, so 0003 cannot go first");
+      await admin.query(rollback8Sql()); // empty quarantine table: the SA9 rollback succeeds first
+      await admin.query(rollback5Sql()); // empty database: the notice rollback succeeds, then 0004's, and the case guards below are reached exactly as before SA4, SA5 and SA9
       await admin.query(rollback4Sql());
       const roles = newCaseRoles();
       try {
@@ -260,6 +262,7 @@ test("0003 cases: journal, five empty tables, ten definers, privileges and rollb
     await t.test("rollback on an empty database, a refused second rollback, and up -> down -> up leaves 0002 untouched", async () => {
       await admin.end();
       admin = await freshSupport("cases");
+      await admin.query(rollback8Sql());
       await admin.query(rollback5Sql());
       await admin.query(rollback4Sql());
       await admin.query(rollbackSql());
@@ -270,8 +273,8 @@ test("0003 cases: journal, five empty tables, ten definers, privileges and rollb
       assert.ok((await admin.query("SELECT to_regclass('vynvori_support.staff_grants') AS t")).rows[0].t !== null, "the staff tables remain");
       await assert.rejects(admin.query(rollbackSql()), sqlMessage(/is not applied/), "a second rollback refuses");
       const result = await applySupportMigrations(admin, { database: databaseFor("cases"), role: "synthetic", planSha256: supportMigrationPlan().digest });
-      assert.equal(result.applied, 3, "0003, 0004 and 0005 apply again");
-      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 5);
+      assert.equal(result.applied, 4, "0003, 0004, 0005 and 0008 apply again");
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 6);
       for (const table of CASE_TABLES) assert.equal((await admin.query(`SELECT count(*)::int AS n FROM vynvori_support.${table}`)).rows[0].n, 0);
     });
   } finally { await admin.end().catch(() => undefined); await dropSupport("cases").catch(() => undefined); }

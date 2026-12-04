@@ -33,7 +33,11 @@ const ASSET = `SELECT a.*, ${scanStatusOf("a")} AS scan_status FROM ${S}.assets 
 
 const SCAN_STATUSES: readonly ArtifactScanStatus[] = ["pending", "clean", "quarantined", "unknown"];
 const isScanStatus = (value: unknown): value is ArtifactScanStatus => (SCAN_STATUSES as readonly unknown[]).includes(value);
-/** Mirrors the 0002 `check_scan_event` trigger (defence in depth: the store refuses first, and the trigger refuses anyway). */
+/**
+ * Mirrors the 0002 `check_scan_event` trigger (defence in depth: the store refuses first, and the trigger refuses anyway). `quarantined`
+ * stays terminal for the store: the one `quarantined -> pending` edge (M8a SA9, composition 0005) is written only by the definer
+ * `quarantine_decision_record`, after a staff decision, and never by this store or any scan path.
+ */
 const SCAN_EDGES: Readonly<Record<ArtifactScanStatus, readonly ArtifactScanStatus[]>> = { pending: ["clean", "quarantined", "unknown"], unknown: ["pending"], clean: ["quarantined"], quarantined: [] };
 const RATE_OPERATIONS: readonly RateLimitOperation[] = ["GUEST_CREATE_GLOBAL", "ASSET_UPLOAD_GLOBAL", "GUEST_WRITE", "GUEST_ASSET_UPLOAD", "GUEST_DOWNLOAD_GRANT", "GUEST_RESCAN", "OWNER_WRITE", "OWNER_ASSET_UPLOAD", "OWNER_DOWNLOAD_GRANT", "OWNER_RESCAN"];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/, hex64 = /^[a-f0-9]{64}$/, reasonCodePattern = /^[a-z][a-z0-9_]*$/;
