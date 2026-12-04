@@ -366,7 +366,7 @@ test("100-way concurrent grants in disposable PostgreSQL", { skip: ledgerTarget.
 
     await t.test("S14: 100 closures begun from 5 recorded requests under distinct keys -> exactly one closure begins, citing one request; the rest INVALID_TRANSITION", async () => {
       const b = await opened("c2"), actor = syntheticActor(b.userId);
-      const requests = [];
+      const requests: Awaited<ReturnType<typeof recordCloseRequest>>[] = [];
       for (let i = 0; i < 5; i++) requests.push(await recordCloseRequest(pool, { userId: b.userId, packageId: b.packageId, idempotencyKey: `s14-evidence-c2-request-${i}`, actor, sourceEventId: `s14-c2-source-${i}` }));
       const settled = await Promise.allSettled(Array.from({ length: IN_FLIGHT }, (_, i) =>
         beginBundleClosure(pool, { userId: b.userId, ...bundleCommand, packageId: b.packageId, idempotencyKey: `s14-evidence-c2-begin-${pad(i)}`, trigger: { kind: "explicit_close_request", closeRequestEvidenceId: requests[i % 5]!.evidenceId } })));
