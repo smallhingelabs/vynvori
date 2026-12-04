@@ -25,6 +25,7 @@ import { databaseFor, dropSupport, freshSupport, supportTarget } from "./support
 const here = (relative: string) => fileURLToPath(new URL(relative, import.meta.url));
 const migrationSql = () => readFileSync(here("../support-migrations/0003_cases.sql"), "utf8");
 const rollbackSql = () => readFileSync(here("../support-migrations/rollback/0003_cases.down.sql"), "utf8");
+const rollback5Sql = () => readFileSync(here("../support-migrations/rollback/0005_notifications.down.sql"), "utf8");
 const rollback4Sql = () => readFileSync(here("../support-migrations/rollback/0004_policy_versions.down.sql"), "utf8"); // 0004 sits above 0003: it goes first
 const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8"); // 0008 (SA9) sits above 0003: it goes first
 const strip = (sql: string) => sql.split("\n").filter(line => !line.trim().startsWith("--")).join("\n");
@@ -207,8 +208,10 @@ test("0003 cases: journal, five empty tables, ten definers, privileges and rollb
       const unpinned = (await admin.query("SELECT proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND NOT ('search_path=pg_catalog, pg_temp' = ANY (COALESCE(proconfig, ARRAY[]::text[])))")).rows;
       assert.deepEqual(unpinned, [], "every support function pins search_path");
       const publicExec = (await admin.query("SELECT proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND proname LIKE 'support_%' AND has_function_privilege('public', p.oid, 'EXECUTE') ORDER BY proname")).rows.map(row => row.proname);
-      assert.deepEqual(publicExec, ["support_case_command_hash", "support_case_kind_is_customer_visible", "support_case_kind_source_ok", "support_case_kinds", "support_case_source_kinds", "support_case_states",
-        "support_case_terminal_states", "support_case_transition_allowed", "support_case_transition_permission", "support_ts"], "PUBLIC executes only the ten pure helpers");
+      const pureCaseHelpers = ["support_case_command_hash", "support_case_kind_is_customer_visible", "support_case_kind_source_ok", "support_case_kinds", "support_case_source_kinds", "support_case_states",
+        "support_case_terminal_states", "support_case_transition_allowed", "support_case_transition_permission", "support_ts"];
+      // 0005 (SA5) adds fourteen more pure helpers (support-notifications.test.ts pins them); the case helpers must still be exactly these ten.
+      assert.deepEqual(publicExec.filter(name => String(name).startsWith("support_case_") || name === "support_ts"), pureCaseHelpers, "PUBLIC executes only the ten pure case helpers");
       const columns = (await admin.query("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'vynvori_support' AND table_name = ANY ($1)", [[...CASE_TABLES]])).rows;
       assert.ok(!columns.some(row => /email|mail|claim|amount|price|cents|currency|credit|balance|refund|cost/i.test(String(row.column_name))), "no email, claim or money column exists");
       const triggers = (await admin.query(`SELECT c.relname, t.tgname, t.tgenabled FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -239,8 +242,9 @@ test("0003 cases: journal, five empty tables, ten definers, privileges and rollb
       await admin.query("INSERT INTO vynvori_support_migrations.applied(file, sha256) VALUES ('0009_later.sql', repeat('c',64))");
       await assert.rejects(admin.query(rollbackSql()), sqlMessage(/later support migration is applied/));
       await admin.query("DELETE FROM vynvori_support_migrations.applied WHERE file = '0009_later.sql'");
-      await assert.rejects(admin.query(rollbackSql()), sqlMessage(/later support migration is applied/), "the real 0004 and 0008 are journaled too, so 0003 cannot go first");
-      await admin.query(rollback8Sql());
+      await assert.rejects(admin.query(rollbackSql()), sqlMessage(/later support migration is applied/), "the real 0004, 0005 and 0008 are journaled too, so 0003 cannot go first");
+      await admin.query(rollback8Sql()); // empty quarantine table: the SA9 rollback succeeds first
+      await admin.query(rollback5Sql()); // empty database: the notice rollback succeeds, then 0004's, and the case guards below are reached exactly as before SA4, SA5 and SA9
       await admin.query(rollback4Sql());
       const roles = newCaseRoles();
       try {
@@ -259,6 +263,7 @@ test("0003 cases: journal, five empty tables, ten definers, privileges and rollb
       await admin.end();
       admin = await freshSupport("cases");
       await admin.query(rollback8Sql());
+      await admin.query(rollback5Sql());
       await admin.query(rollback4Sql());
       await admin.query(rollbackSql());
       assert.deepEqual((await admin.query("SELECT file FROM vynvori_support_migrations.applied ORDER BY file")).rows.map(row => row.file), ["0001_support_schema.sql", "0002_staff_grants.sql"]);
@@ -268,8 +273,8 @@ test("0003 cases: journal, five empty tables, ten definers, privileges and rollb
       assert.ok((await admin.query("SELECT to_regclass('vynvori_support.staff_grants') AS t")).rows[0].t !== null, "the staff tables remain");
       await assert.rejects(admin.query(rollbackSql()), sqlMessage(/is not applied/), "a second rollback refuses");
       const result = await applySupportMigrations(admin, { database: databaseFor("cases"), role: "synthetic", planSha256: supportMigrationPlan().digest });
-      assert.equal(result.applied, 3, "0003, 0004 and 0008 re-apply");
-      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 5);
+      assert.equal(result.applied, 4, "0003, 0004, 0005 and 0008 apply again");
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 6);
       for (const table of CASE_TABLES) assert.equal((await admin.query(`SELECT count(*)::int AS n FROM vynvori_support.${table}`)).rows[0].n, 0);
     });
   } finally { await admin.end().catch(() => undefined); await dropSupport("cases").catch(() => undefined); }
