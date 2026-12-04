@@ -1,5 +1,5 @@
 import "server-only";
-import { contextFromEnv, evaluateAll, parseKillList, pinnedIdentityCanary } from "./flags/evaluate";
+import { assertNoRetiredOpeners, contextFromEnv, evaluateAll, parseKillList, pinnedIdentityCanary } from "./flags/evaluate";
 import { featureDefaults, type FeatureFlags } from "./public";
 
 export type Environment = "development" | "test" | "production";
@@ -46,6 +46,8 @@ export function parseServerConfig(env: Readonly<Record<string, string | undefine
     if (key.startsWith("VYNVORI_") && !keys.has(key)) throw new Error("Unknown VYNVORI configuration key.");
     if (key.startsWith("NEXT_PUBLIC_") && !platformPublicKeys.has(key)) throw new Error(`Public environment configuration is not supported in M0: ${key}.`);
   }
+  // Keys that used to open a flag are an error now, not a silent close (ADR-0028 F4).
+  assertNoRetiredOpeners(env);
   // Environment can only close a flag. An unknown FLAGS_KILL key throws here, at startup, like a mistyped VYNVORI_ key.
   parseKillList(env);
   // Every flag is decided by the evaluator: registry scope, activation row, prerequisites, kill list (ADR-0028 D3).

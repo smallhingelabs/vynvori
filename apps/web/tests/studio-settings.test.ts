@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createElement, Fragment, isValidElement, type ReactNode } from "react";
+import { type ActivationRow, defaultFlagDeps, type FlagDeps } from "@vynvori/shared/flags";
 import { featureDefaults } from "@vynvori/shared/public";
 import { BRANDS } from "../src/brands";
 import { STUDIO_MOCK_FRAME } from "../src/lib/spec-copy";
@@ -63,12 +64,36 @@ test("closure switch: an unreadable environment or brand closes instead of throw
   assert.deepEqual(studioMockSettings(OPEN_ENV, undefined as never), { open: false, reason: "unreadable_environment" });
 });
 
-test("closure switch: the result is frozen, and the switch is not a VYNVORI_ flag", () => {
+test("closure switch: the result is frozen, and the mock is a registry dev flag opened only by M6A_STUDIO_MOCK", () => {
   assert.ok(Object.isFrozen(studioMockSettings({}, brand)) && Object.isFrozen(studioMockSettings(OPEN_ENV, brand)));
-  assert.equal(Object.keys(featureDefaults).some(key => /studio_mock|m6a/i.test(key)), false, "no feature flag was added for the mock");
+  assert.equal(defaultFlagDeps.registry["studio.mock"]?.kind, "dev", "ADR-0028 F4 registered the mock as a dev flag");
+  assert.equal(featureDefaults["studio.mock"], false, "closed in the public defaults");
+  assert.equal(defaultFlagDeps.envOpeners["studio.mock"]?.key, "M6A_STUDIO_MOCK", "the only environment opener");
   for (const [feature, value] of Object.entries(featureDefaults)) assert.equal(value, false, `${feature} stays false`);
   // A VYNVORI_* spelling of the switch is not honoured.
   assert.equal(studioMockSettings({ VYNVORI_STUDIO_MOCK: "true", VYNVORI_M6A_STUDIO_MOCK: "true" }, brand).open, false);
+});
+
+test("closure switch: FLAGS_KILL closes the mock even with the switch true", () => {
+  assert.deepEqual(studioMockSettings({ ...OPEN_ENV, FLAGS_KILL: "studio.mock" }, brand), { open: false, reason: "killed" });
+  assert.deepEqual(studioMockSettings({ ...OPEN_ENV, FLAGS_KILL: " payments.live , studio.mock " }, brand), { open: false, reason: "killed" });
+  assert.equal(studioMockSettings({ ...OPEN_ENV, FLAGS_KILL: "payments.live" }, brand).open, true, "killing another flag leaves the mock alone");
+  assert.equal(studioMockSettings({ ...OPEN_ENV, FLAGS_KILL: "studio.mocks" }, brand).open, false, "an unknown kill key fails closed");
+});
+
+test("closure switch: an activation row alone opens the mock on local and ci, never on a hosted run, and the kill list still wins", () => {
+  const rowFor = (deployment: "local" | "ci"): ActivationRow => ({ flag: "studio.mock", brand: "vynvori", deployment, decision: "cmsg_SyntheticFounderDecision0000000000000000001", evidence: ["synthetic"], expires: "2999-01-01", note: "synthetic" });
+  const deps: FlagDeps = { ...defaultFlagDeps, activations: [rowFor("local"), rowFor("ci")] };
+  assert.deepEqual(studioMockSettings({}, brand, deps), { open: true, storefrontId: "vynvori" });
+  assert.deepEqual(studioMockSettings({ CI: "true" }, brand, deps), { open: true, storefrontId: "vynvori" });
+  assert.equal(studioMockSettings({ VERCEL: "1", VERCEL_ENV: "preview" }, brand, deps).open, false);
+  assert.equal(studioMockSettings({ VERCEL: "1", VERCEL_ENV: "production" }, brand, deps).open, false);
+  assert.equal(studioMockSettings({ FLAGS_KILL: "studio.mock" }, brand, deps).open, false);
+  assert.equal(studioMockSettings({}, { id: "vynvori", seo: { launchApproved: true } }, deps).open, false, "a launch-approved brand stays closed");
+});
+
+test("closure switch: VERCEL=1 without VERCEL_ENV closes the mock (an unknown host is not local)", () => {
+  assert.equal(studioMockSettings({ ...OPEN_ENV, VERCEL: "1" }, brand).open, false);
 });
 
 test(".env.example holds one commented key name for the switch and no value", () => {

@@ -4,34 +4,40 @@ import { compositionHttpHandlers, compositionService, compositionAssetStorage, i
 import { compositionStore } from "@vynvori/db/composition";
 import { activeBrand } from "../brands";
 import { getIdentityRuntime } from "./auth-runtime";
+import { assertNoRetiredOpeners, contextFromEnv, defaultFlagDeps, type FlagDeps, isOpen } from "@vynvori/shared/flags";
 import { identitySettings } from "./identity-settings";
 
 type Env = Readonly<Record<string, string | undefined>>;
 export type CompositionSettings = Readonly<{ enabled: false }> | Readonly<{ enabled: true; appOrigin: string; uploads: boolean }>;
 /**
- * Closed by default. The composition API needs (1) the isolated staging identity canary (it shares the verified-session and
- * guest-capability tables), (2) an explicit M3_COMPOSITION_ENABLED=true, and (3) never a production deployment. Uploads need a
- * further explicit staging opt-in plus pinned R2 configuration; `assets.production_uploads` itself stays OFF and unsettable.
+ * Closed by default. The composition API needs (1) the registry flag `composition.enabled` (ADR-0028 F4): an activation row, the
+ * pinned staging identity canary as its prerequisite (it shares the verified-session and guest-capability tables), and never a
+ * production deployment. Uploads need the flag `composition.uploads`, which needs the API plus pinned R2 configuration, a scan
+ * adapter and every upload and scan limit; `assets.production_uploads` itself stays OFF and unsettable.
+ * M3_COMPOSITION_ENABLED and M3_COMPOSITION_UPLOADS no longer open anything: setting either one is an error that names the replacement.
+ * `flags` is for tests, which pass synthetic activation rows; production uses the real, empty activation file.
  */
-export function compositionSettings(env: Env): CompositionSettings {
-  if (env.M3_COMPOSITION_ENABLED !== "true") return Object.freeze({ enabled: false });
+export function compositionSettings(env: Env, flags: FlagDeps = defaultFlagDeps): CompositionSettings {
+  assertNoRetiredOpeners(env);
+  const context = contextFromEnv(env);
+  if (!isOpen("composition.enabled", context, flags).open) return Object.freeze({ enabled: false });
   const identity = identitySettings(env); // throws on invalid private config; returns disabled outside the canary
   if (!identity.enabled || env.VERCEL_ENV === "production") return Object.freeze({ enabled: false });
-  return Object.freeze({ enabled: true, appOrigin: identity.appOrigin, uploads: env.M3_COMPOSITION_UPLOADS === "true" });
+  return Object.freeze({ enabled: true, appOrigin: identity.appOrigin, uploads: isOpen("composition.uploads", context, flags).open });
 }
 
 /**
  * The scan port for this deployment (ADR-0022 C5, M3-F2b). The default is `unconfiguredScanPort`, which keeps uploads
  * (`UPLOADS_DISABLED`) and rescans (`SCAN_UNAVAILABLE`) closed. The ONLY other port is the interim stage-1 structural inspection,
  * which is NOT malware scanning (founder decision 2026-11-28). It is wired only when ALL of these hold: `M3_SCAN_ADAPTER` is exactly
- * `structural-inspect` (a second, explicit opt-in on top of `M3_COMPOSITION_UPLOADS`), the composition API is enabled on the
+ * `structural-inspect` (a second, explicit opt-in on top of the `composition.uploads` flag), the composition API is enabled on the
  * isolated staging canary, uploads are opted in, the deployment is not Production, and every upload limit is configured. Anything
  * else, including an invalid private configuration, leaves it closed. No scanner is chosen for real customers.
  */
-export function scanPortFor(env: Env) {
+export function scanPortFor(env: Env, flags: FlagDeps = defaultFlagDeps) {
   if (env.M3_SCAN_ADAPTER !== STRUCTURAL_ADAPTER_NAME || env.VERCEL_ENV === "production") return unconfiguredScanPort;
   try {
-    const settings = compositionSettings(env), limits = resolveUploadLimits(parseCompositionLimits(env));
+    const settings = compositionSettings(env, flags), limits = resolveUploadLimits(parseCompositionLimits(env));
     return settings.enabled && settings.uploads && limits ? structuralInspectScanPort(limits.imageLimits) : unconfiguredScanPort;
   } catch { return unconfiguredScanPort; }
 }
@@ -48,10 +54,10 @@ export function uploadLimitsFor(env: Env): Readonly<{ maxBytes: number; maxPixel
  * `uploadLimits` is the only source of the editor's client-side pre-check numbers; it is null unless uploads are enabled AND
  * every needed limit is configured. The server stays authoritative.
  */
-export function editorCapabilities(env: Env): Readonly<{ artworkUpload: boolean; uploadLimits: Readonly<{ maxBytes: number; maxPixels: number; maxSidePx: number }> | null }> {
+export function editorCapabilities(env: Env, flags: FlagDeps = defaultFlagDeps): Readonly<{ artworkUpload: boolean; uploadLimits: Readonly<{ maxBytes: number; maxPixels: number; maxSidePx: number }> | null }> {
   try {
     // Uploads also need a wired scanner and the scan limits (ADR-0022 D7): never looser than the API's own gate.
-    const settings = compositionSettings(env), artworkUpload = settings.enabled && settings.uploads && isScanPortConfigured(scanPortFor(env)) && resolveScanLimits(parseCompositionLimits(env)) !== null;
+    const settings = compositionSettings(env, flags), artworkUpload = settings.enabled && settings.uploads && isScanPortConfigured(scanPortFor(env, flags)) && resolveScanLimits(parseCompositionLimits(env)) !== null;
     return Object.freeze({ artworkUpload, uploadLimits: artworkUpload ? uploadLimitsFor(env) : null });
   } catch { return Object.freeze({ artworkUpload: false, uploadLimits: null }); }
 }
@@ -62,21 +68,21 @@ export function editorCapabilities(env: Env): Readonly<{ artworkUpload: boolean;
  * (`COMPOSITION_LIMITS_NOT_CONFIGURED`). There is no default for any of them. `storefrontId` is the active brand's id (ADR-0025):
  * the composition root is the one place that may read the web-app brand registry, so it supplies the tag the service stamps.
  */
-export function serviceConfigFor(env: Env, uploadsEnabled: boolean, storefrontId: string = activeBrand().id): CompositionConfig {
+export function serviceConfigFor(env: Env, uploadsEnabled: boolean, storefrontId: string = activeBrand().id, flags: FlagDeps = defaultFlagDeps): CompositionConfig {
   const parsed = parseCompositionLimits(env), guest = resolveGuestCreateLimits(parsed), uploads = resolveUploadLimits(parsed), scan = resolveScanLimits(parsed);
   return Object.freeze({
     uploadsEnabled, guestTtlMs: guest ? guest.guestTtlSeconds * 1000 : undefined, imageLimits: uploads?.imageLimits,
     maxAssetsPerComposition: uploads?.maxAssetsPerComposition, maxBytesPerComposition: uploads?.maxBytesPerComposition,
     rate: resolveRatePolicies(parsed), liveGuestDraftsMax: resolveLiveGuestDraftsMax(parsed),
-    scanPort: scanPortFor(env), scanTimeoutMs: scan?.timeoutMs, scanLeaseMs: scan?.leaseMs,
+    scanPort: scanPortFor(env, flags), scanTimeoutMs: scan?.timeoutMs, scanLeaseMs: scan?.leaseMs,
     downloadGrantTtlMs: resolveDownloadGrantTtlMs(parsed),
     // ADR-0025: the registered brand of this deploy (BRAND, resolved fail-closed by the brand registry). A QA label, not an access input.
     storefrontId,
   });
 }
 
-export function createCompositionRuntime(env: Env) {
-  const settings = compositionSettings(env);
+export function createCompositionRuntime(env: Env, flags: FlagDeps = defaultFlagDeps) {
+  const settings = compositionSettings(env, flags);
   const parsed = parseCompositionLimits(env), api = resolveApiLimits(parsed), guest = resolveGuestCreateLimits(parsed), uploads = resolveUploadLimits(parsed);
   // Unset or invalid keys leave the field undefined, which closes the capability (COMPOSITION_LIMITS_NOT_CONFIGURED). No fallback.
   const config = { enabled: settings.enabled, appOrigin: settings.enabled ? settings.appOrigin : "", guestTtlSeconds: guest?.guestTtlSeconds, maxJsonBytes: api?.jsonMaxBytes, maxUploadBytes: uploads?.imageLimits.maxBytes };
@@ -85,7 +91,7 @@ export function createCompositionRuntime(env: Env) {
   if (!identity.enabled || !identity.sessions || !identity.pool) throw new Error("Composition requires the identity runtime");
   const sessions = identity.sessions;
   const storage = settings.uploads ? compositionAssetStorage({ ...env, M2_ENV: "staging" } as never) : null;
-  const service = compositionService(compositionStore(identity.pool), storage, serviceConfigFor(env, settings.uploads));
+  const service = compositionService(compositionStore(identity.pool), storage, serviceConfigFor(env, settings.uploads, undefined, flags));
   return compositionHttpHandlers(config, service, {
     async verify(secret) { const session = await sessions.verify(secret); return { userId: session.userId }; },
     claimGuest: (secret, draftId, capability) => sessions.claimGuest(secret, draftId, capability),

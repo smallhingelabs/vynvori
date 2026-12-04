@@ -5,7 +5,8 @@
 // - `brands` and `deployments` are empty for every flag whose scope has not been approved. The one exception is
 //   identity.central_sso, whose scope is already fixed in code by the pinned staging canary in server.ts
 //   (preview deployment on staging.vynvori.com). F2 turns that predicate into this flag's prerequisite.
-// - `requires` is empty until the owning step declares prerequisites. Empty means "none declared yet".
+// - `requires` is empty until the owning step declares prerequisites. Empty means "none declared yet". F4 declares the
+//   composition prerequisites.
 // - `evidence` lists acceptance rows from docs/technical/20-acceptance-matrix.md that an activation must cite. It is a
 //   proposal for the founder to review when the flag is first activated, and it adds no pass status.
 // - `reviewBy` is a review prompt, not a business value (proposed 2027-06-30, registry decisions log 2026-12-04).
@@ -26,6 +27,10 @@ export const FLAG_KEYS = [
   "gallery.publication",
   "assets.production_uploads",
   "shipping.australia_batch",
+  // F4 (ADR-0028): the ad-hoc switches, folded in. Appended so the original 13 keys keep their order.
+  "studio.mock",
+  "composition.enabled",
+  "composition.uploads",
 ] as const;
 export type FlagKey = (typeof FLAG_KEYS)[number];
 export type RegisteredFlag = FlagDefinition<FlagKey>;
@@ -111,6 +116,30 @@ const definitions: Record<FlagKey, RegisteredFlag> = {
     description: "Australian consolidated batch shipping.",
     brands: [], deployments: [], requires: NO_REQUIREMENTS,
     evidence: ["ACC-20"], reviewBy: REVIEW_BY,
+  },
+  // F4. Scopes below already exist in code: the mock runs only off a hosted deploy (ADR-0026 D0), and the composition API
+  // runs only on the pinned isolated staging preview and never in production (ADR-0018, ADR-0022).
+  "studio.mock": {
+    kind: "dev", risk: "ux", owner: "M6a",
+    description: "Simulated Studio (M6a mock). Local and CI only; its environment opener is M6A_STUDIO_MOCK on a non-hosted run. Brand launch approval is checked by the switch itself.",
+    brands: "all", deployments: ["local", "ci"], requires: NO_REQUIREMENTS,
+    evidence: [], reviewBy: REVIEW_BY,
+  },
+  "composition.enabled": {
+    kind: "launch-gate", risk: "identity", owner: "M3",
+    description: "Composition API and editor persistence. Needs the staging identity canary and is never open in production.",
+    brands: ["vynvori"], deployments: ["preview"], requires: { flags: ["identity.central_sso"], config: [] },
+    evidence: ["ACC-04", "ACC-05", "ACC-06"], reviewBy: REVIEW_BY,
+  },
+  "composition.uploads": {
+    kind: "launch-gate", risk: "rights", owner: "M3",
+    description: "Customer artwork uploads to private storage. Needs the composition API, a scan adapter and every upload and scan limit.",
+    brands: ["vynvori"], deployments: ["preview"],
+    requires: { flags: ["composition.enabled"], config: [
+      "M3_SCAN_ADAPTER", "M3_LIMIT_JSON_MAX_BYTES", "M3_LIMIT_IMAGE_MAX_BYTES", "M3_LIMIT_IMAGE_MAX_PIXELS", "M3_LIMIT_IMAGE_MAX_SIDE_PX",
+      "M3_LIMIT_MAX_ASSETS_PER_COMPOSITION", "M3_LIMIT_MAX_BYTES_PER_COMPOSITION", "M3_LIMIT_SCAN_TIMEOUT_SECONDS", "M3_LIMIT_SCAN_LEASE_SECONDS",
+    ] },
+    evidence: ["ACC-07"], reviewBy: REVIEW_BY,
   },
 };
 

@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { type ActivationRow, activations } from "../src/flags/activations";
-import { buildEffectiveSnapshot, contextFromEnv, defaultFlagDeps, evaluateAll, type FlagContext, type FlagDeps, isOpen, parseKillList, pinnedIdentityCanary } from "../src/flags/evaluate";
+import { assertNoRetiredOpeners, buildEffectiveSnapshot, contextFromEnv, defaultFlagDeps, evaluateAll, type FlagContext, type FlagDeps, isOpen, parseKillList, pinnedIdentityCanary } from "../src/flags/evaluate";
 import { FLAG_KEYS, type FlagKey, flagRegistry } from "../src/flags/registry";
 import { DEPLOYMENT_CLASSES, type DeploymentClass, type FlagDefinition, STOREFRONT_IDS, type StorefrontId } from "../src/flags/types";
 import { parseServerConfig } from "../src/server";
@@ -34,7 +34,8 @@ test("combinations: every flag x brand x deployment x {no row, expired row, kill
   let checked = 0;
   for (const key of FLAG_KEYS) for (const brand of STOREFRONT_IDS) for (const deployment of DEPLOYMENT_CLASSES) {
     const other = STOREFRONT_IDS.find(candidate => candidate !== brand) as StorefrontId;
-    const valid = row(key, brand, deployment);
+    const dated = flagRegistry[key].kind === "dev" || flagRegistry[key].kind === "release" ? { expires: "2099-12-31" } : {};
+    const valid = row(key, brand, deployment, dated);
     const index = FLAG_KEYS.indexOf(key);
     const env = { [`SYNTHETIC_CONFIG_${index}`]: "synthetic-present" };
     const decide = (rows: readonly ActivationRow[], environment: Record<string, string | undefined>) => isOpen(key, ctx(brand, deployment, environment), deps(widened, rows));
@@ -209,6 +210,66 @@ test("deployment class and brand come from the environment, and anything unknown
   for (const bad of ["", "VYNVORI", "unknown", "constructor", "vynvori "]) assert.equal(contextFromEnv({ BRAND: bad }, NOW).brand, null, JSON.stringify(bad));
   assert.deepEqual(isOpen("identity.central_sso", contextFromEnv({ ...CANARY, BRAND: "unknown", VYNVORI_IDENTITY_CENTRAL_SSO: "true" }, NOW)), { open: false, reason: "out_of_scope" });
   assert.ok(Object.isFrozen(contextFromEnv({}, NOW)));
+});
+
+// ---- F4: the folded switches ----
+const UPLOAD_CONFIG = Object.fromEntries(flagRegistry["composition.uploads"].requires.config.map(key => [key, "synthetic-present"]));
+const COMPOSITION_CANARY = { ...CANARY, VYNVORI_IDENTITY_CENTRAL_SSO: "true" };
+const withRows = (...flags: FlagKey[]): FlagDeps => ({ ...defaultFlagDeps, activations: flags.map(flag => row(flag, "vynvori", "preview")) });
+
+test("retired environment openers: setting M3_COMPOSITION_ENABLED or M3_COMPOSITION_UPLOADS to anything is an error that names the key and never its value", () => {
+  for (const key of ["M3_COMPOSITION_ENABLED", "M3_COMPOSITION_UPLOADS"]) for (const value of ["true", "false", "", "1", "synthetic-secret-value"]) {
+    const env = { [key]: value };
+    for (const run of [() => assertNoRetiredOpeners(env), () => parseServerConfig(env)]) assert.throws(run, error => error instanceof Error && error.message.includes(key) && /activation row \(ADR-0028\)/.test(error.message) && !error.message.includes("synthetic-secret-value"), `${key}=${JSON.stringify(value)}`);
+  }
+  assert.doesNotThrow(() => assertNoRetiredOpeners({}));
+  assert.doesNotThrow(() => parseServerConfig({ M3_SCAN_ADAPTER: "structural-inspect", M3_LIMIT_IMAGE_MAX_BYTES: "13" }));
+  // The retired keys open nothing, even where they would have opened before: the throw comes first.
+  assert.throws(() => parseServerConfig({ ...COMPOSITION_CANARY, M3_COMPOSITION_ENABLED: "true" }), /retired/);
+});
+
+test("composition.enabled and composition.uploads: activation rows plus the staging canary and every upload key, never production or another brand", () => {
+  const at = (env: Record<string, string>, flag: FlagKey, deps: FlagDeps, brand: StorefrontId = "vynvori", deployment: DeploymentClass = "preview") => isOpen(flag, ctx(brand, deployment, env), deps);
+  const both = withRows("composition.enabled", "composition.uploads");
+  assert.deepEqual(at(COMPOSITION_CANARY, "composition.enabled", both), { open: true });
+  assert.deepEqual(at({ ...COMPOSITION_CANARY, ...UPLOAD_CONFIG }, "composition.uploads", both), { open: true });
+  // No row, no opening, and the retired environment keys cannot stand in for one.
+  assert.deepEqual(at(COMPOSITION_CANARY, "composition.enabled", defaultFlagDeps), { open: false, reason: "not_activated" });
+  assert.deepEqual(at({ ...COMPOSITION_CANARY, ...UPLOAD_CONFIG }, "composition.uploads", withRows("composition.enabled")), { open: false, reason: "not_activated" });
+  // Without the identity canary the API stays closed, row or not.
+  assert.deepEqual(at({}, "composition.enabled", both), { open: false, reason: "prerequisite_missing" });
+  // Uploads need the API flag, and each one of the upload keys.
+  assert.deepEqual(at({ ...COMPOSITION_CANARY, ...UPLOAD_CONFIG }, "composition.uploads", withRows("composition.uploads")), { open: false, reason: "prerequisite_missing" });
+  for (const key of Object.keys(UPLOAD_CONFIG)) assert.deepEqual(at({ ...COMPOSITION_CANARY, ...UPLOAD_CONFIG, [key]: undefined as unknown as string }, "composition.uploads", both), { open: false, reason: "prerequisite_missing" }, `${key} unset`);
+  assert.ok(Object.keys(UPLOAD_CONFIG).includes("M3_SCAN_ADAPTER"));
+  // Never production, never another brand or class.
+  for (const flag of ["composition.enabled", "composition.uploads"] as const) {
+    for (const deployment of ["local", "ci", "production"] as const) assert.deepEqual(at({ ...COMPOSITION_CANARY, ...UPLOAD_CONFIG }, flag, { ...both, activations: [row(flag, "vynvori", deployment)] }, "vynvori", deployment), { open: false, reason: "out_of_scope" }, `${flag} ${deployment}`);
+    assert.deepEqual(at({ ...COMPOSITION_CANARY, ...UPLOAD_CONFIG }, flag, both, "memeskins"), { open: false, reason: "out_of_scope" });
+  }
+  // The kill list closes each, and killing the API closes uploads with it.
+  assert.deepEqual(at({ ...COMPOSITION_CANARY, FLAGS_KILL: "composition.enabled" }, "composition.enabled", both), { open: false, reason: "killed" });
+  assert.deepEqual(at({ ...COMPOSITION_CANARY, ...UPLOAD_CONFIG, FLAGS_KILL: "composition.enabled" }, "composition.uploads", both), { open: false, reason: "prerequisite_missing" });
+  assert.deepEqual(at({ ...COMPOSITION_CANARY, ...UPLOAD_CONFIG, FLAGS_KILL: "composition.uploads" }, "composition.uploads", both), { open: false, reason: "killed" });
+});
+
+test("studio.mock: the M6A_STUDIO_MOCK opener works only on a non-hosted run and only for exactly \"true\"", () => {
+  const opens = (env: Record<string, string | undefined>, deployment: DeploymentClass | null) => isOpen("studio.mock", ctx("vynvori", deployment, env));
+  for (const deployment of ["local", "ci"] as const) assert.deepEqual(opens({ M6A_STUDIO_MOCK: "true" }, deployment), { open: true }, deployment);
+  for (const deployment of ["preview", "production", null] as const) assert.equal(opens({ M6A_STUDIO_MOCK: "true" }, deployment).open, false, String(deployment));
+  for (const value of [undefined, "", "TRUE", "True", " true", "true ", "1", "yes", "false", "true\n"]) assert.deepEqual(opens({ M6A_STUDIO_MOCK: value }, "local"), { open: false, reason: "not_activated" }, JSON.stringify(value));
+  assert.deepEqual(opens({ M6A_STUDIO_MOCK: "true", FLAGS_KILL: "studio.mock" }, "local"), { open: false, reason: "killed" });
+  // A VYNVORI_ spelling is not an opener, and is rejected at startup like any other flag value.
+  assert.deepEqual(opens({ VYNVORI_STUDIO_MOCK: "true" }, "local"), { open: false, reason: "not_activated" });
+  assert.throws(() => parseServerConfig({ VYNVORI_STUDIO_MOCK: "true" }), /activation is unavailable/);
+  // A dev flag opens through a row only with an expiry.
+  const dev = (extra: Partial<ActivationRow>): FlagDeps => ({ ...defaultFlagDeps, activations: [row("studio.mock", "memeskins", "ci", extra)] });
+  assert.deepEqual(isOpen("studio.mock", ctx("memeskins", "ci"), dev({})), { open: false, reason: "expired" });
+  assert.deepEqual(isOpen("studio.mock", ctx("memeskins", "ci"), dev({ expires: "2026-12-31" })), { open: true });
+  assert.deepEqual(isOpen("studio.mock", ctx("memeskins", "ci"), dev({ expires: "2026-12-03" })), { open: false, reason: "expired" });
+  // parseServerConfig shows the mock as a derived boolean on a local run, and never on a hosted one.
+  assert.equal(parseServerConfig({ M6A_STUDIO_MOCK: "true" }).features["studio.mock"], true);
+  assert.equal(parseServerConfig({ M6A_STUDIO_MOCK: "true", VERCEL: "1", VERCEL_ENV: "preview" }).features["studio.mock"], false);
 });
 
 // ---- Isolation: nothing that ships to the browser may import the registry, the activation file or the evaluator ----
