@@ -374,6 +374,26 @@ test("ledger invariants and orphan detection in disposable PostgreSQL", { skip: 
       await ensureBaseline("promo trail restored");
     });
 
+    await t.test("S12: a promo event backed by a command of the wrong kind (written while the 0010 guard was off, or before 0010) is reported; the restored state reports the baseline", async () => {
+      const event = await one("SELECT event_id::text AS event_id, command_id::text AS command_id FROM vynvori_ledger.promo_claim_events WHERE claim_id = $1 AND seq = 1", [promo.claim.claimId]);
+      const wrongCommand = randomUUID();
+      await asSuperuser(async c => {
+        await c.query("INSERT INTO vynvori_ledger.ledger_commands(command_id,scope,idempotency_key,request_sha256,user_id,command_kind,outcome) VALUES($1,$2,$3,repeat('c',64),$4,'raw_promo_probe','applied')", [wrongCommand, `${promoUser}:raw_promo_probe`, "s12-probe-" + randomUUID(), promoUser]);
+        await c.query("UPDATE vynvori_ledger.promo_claim_events SET command_id = $1 WHERE event_id = $2", [wrongCommand, event["event_id"]]);
+      });
+      try {
+        const got = await added();
+        assert.deepEqual(summary(got), want(["PROMO_EVENT_COMMAND_KIND_MISMATCH", promoUser, event["event_id"]!]));
+        assert.deepEqual(got[0]!.detail, { claimId: promo.claim.claimId, seq: "1", commandKind: "raw_promo_probe", commandOutcome: "applied" });
+      } finally {
+        await asSuperuser(async c => {
+          await c.query("UPDATE vynvori_ledger.promo_claim_events SET command_id = $1 WHERE event_id = $2", [event["command_id"], event["event_id"]]);
+          await c.query("DELETE FROM vynvori_ledger.ledger_commands WHERE command_id = $1", [wrongCommand]);
+        });
+      }
+      await ensureBaseline("promo event command restored");
+    });
+
     await t.test("a changed trigger WHEN clause or UPDATE OF list, and a replaced function body, are caught although name, type and function are unchanged", async () => {
       const def = await triggerDef("wallets", "wallets_update_guard");
       await client.query("DROP TRIGGER wallets_update_guard ON vynvori_ledger.wallets");

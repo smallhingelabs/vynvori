@@ -1,33 +1,28 @@
 import "server-only";
-import { randomUUID } from "node:crypto";
-import {
-  PLANE_C_PROMO_GRAPH, canMarkOperationDelivered, canMarkReceiptSettled, canTransitionPlaneCPromo, type PlaneCPromoState,
-} from "@vynvori/contracts";
-import {
-  LedgerBusinessRejection, LedgerError, canonicalRequestHash, ensureWallet, runLedgerCommand,
-  type LedgerDb, type LedgerQueryable,
-} from "./ledger-core";
+import { PLANE_C_PROMO_GRAPH, type PlaneCPromoState } from "@vynvori/contracts";
+import { LedgerError, ensureWallet, runDefinerCommand, type LedgerDb, type LedgerQueryable } from "./ledger-core";
 
 /**
- * M7 S4 promo-claim uniqueness (ADR-0021 D8, S4 addendum). Library only: nothing under apps/ imports it (static test). It writes
- * vynvori_ledger.promo_claims and promo_claim_events and nothing else: a promo claim is an ENTITLEMENT, never a wallet debit, so no
- * function here reads or writes a wallet balance, a ledger entry, a quote or a reservation, and none registers a grant source (D12).
- * It never touches Medusa. No price, credit amount or duration lives here.
+ * M7 S4 promo-claim uniqueness (ADR-0021 D8, S4 addendum), moved behind the definer-owned promo commands of migration 0011 by M7 S13
+ * (ADR-0021 S13 addendum). Library only: nothing under apps/ imports it (static test). This module writes NOTHING itself: each command
+ * is ONE call to ledger_command_promo_claim / ledger_command_promo_outcome through runDefinerCommand, so the process needs EXECUTE on
+ * the one function it calls (the customer path claims, the system path records outcomes) and no INSERT on any promo table or on
+ * ledger_commands for these kinds. A promo claim is an ENTITLEMENT, never a wallet debit: nothing here reads or writes a wallet
+ * balance, a ledger entry, a quote or a reservation, and none registers a grant source (D12). It never touches Medusa. No price,
+ * credit amount or duration lives here.
  *
  * One claim row per verified identity (issuer + subject), ever. The claim state changes only by inserting an event row; the database
- * enforces the PLANE_C_PROMO_GRAPH edges and the evidence matrix. Both commands are SYSTEM-actor commands run through
- * runLedgerCommand, so they are idempotent, serialize on the claimant's wallet row (D10) and persist terminal business rejections.
+ * enforces the PLANE_C_PROMO_GRAPH edges and the evidence matrix, and the command functions re-derive state, operation binding and
+ * evidence rules themselves under the claimant's wallet lock (D10). Commands are idempotent and persist terminal business rejections.
  */
 const S = "vynvori_ledger";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TOKEN_128 = /^[A-Za-z0-9._:-]{1,128}$/;
 const TOKEN_255 = /^[A-Za-z0-9._:-]{1,255}$/;
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{16,128}$/; // the contract's key shape, checked here so a bad key never reaches the database
 
 function assertUuid(value: unknown): string { if (typeof value !== "string" || !UUID.test(value)) throw new LedgerError("INVALID_INPUT"); return value; }
 function assertToken(value: unknown, pattern: RegExp): string { if (typeof value !== "string" || !pattern.test(value)) throw new LedgerError("INVALID_INPUT"); return value; }
-
-/** The payload type `runLedgerCommand`/`canonicalRequestHash` expect (private in ledger-core; extracted structurally). */
-type LedgerJson = Parameters<typeof canonicalRequestHash>[0];
 
 export type PromoClaimState = PlaneCPromoState;
 export type PromoOutcome = "consumed" | "verified_uncharged_failure" | "claim_unknown";
@@ -77,17 +72,6 @@ const EVIDENCE_KINDS: readonly PromoEvidenceKind[] = ["persisted_delivered", "ve
 const OUTCOMES: readonly PromoOutcome[] = ["consumed", "verified_uncharged_failure", "claim_unknown"];
 const CLAIM_STATES: readonly string[] = [...PLANE_C_PROMO_GRAPH.keys()];
 
-/** Evidence kinds allowed per (current state, outcome). Mirrors the 0004 CHECK matrix; the database is the backstop. */
-function allowedEvidence(from: PromoClaimState, outcome: PromoOutcome): readonly PromoEvidenceKind[] {
-  if (from === "claim_reserved") {
-    if (outcome === "consumed") return ["persisted_delivered"];
-    if (outcome === "verified_uncharged_failure") return ["verified_zero_charge_failure"];
-    return ["outcome_unknown", "persistence_failed_under_review"];
-  }
-  if (from === "claim_unknown") return outcome === "consumed" ? ["reconciled_delivered"] : outcome === "verified_uncharged_failure" ? ["reconciled_uncharged_failure"] : [];
-  return [];
-}
-
 type ClaimRow = { claim_id: string; user_id: string; operation_id: string; state: string; event_seq: number };
 const CLAIM_COLUMNS = "claim_id, user_id, operation_id, state, event_seq";
 function toClaim(row: ClaimRow): PromoClaimRecord {
@@ -114,59 +98,44 @@ async function claimOfCommand(db: LedgerQueryable, commandId: string, userId: st
 }
 
 /**
- * Claims the identity's one promo preview. A SYSTEM-actor command: the server allocates operationId; a customer never chooses it.
- *   - First claim for an identity: inserts the claim and its eligible -> claim_reserved event in one transaction.
+ * Claims the identity's one promo preview. The server allocates operationId; a customer never chooses it. Runs as the CUSTOMER path
+ * (the runtime role holds EXECUTE on ledger_command_promo_claim and nothing else for promo writes).
+ *   - First claim for an identity: the command inserts the claim and its eligible -> claim_reserved event in one transaction.
  *   - Same key + same operationId again: replays (same claim, replayed = true). A different payload under the key is IDEMPOTENCY_CONFLICT.
  *   - Any other key once the identity has a claim, in ANY state (including claim_unknown and verified_uncharged_failure): the persisted
  *     business rejection PROMO_ALREADY_USED. A promo is never re-offered (founder ruling Q2).
  *   - A guest (no profile) or an unknown user: NOT_FOUND. No wallet balance is read or changed. If the profile has no wallet row yet, the
- *     empty all-zero wallet is created first because runLedgerCommand locks it (D10); that is not a balance change (D3).
+ *     empty all-zero wallet is created first because the command locks it (D10); that is not a balance change (D3).
+ *   - An operation id already bound to another claim: DUPLICATE_CAUSE, nothing recorded.
+ * The caller chooses userId: whoever can execute this command can spend that user's one promo claim (ADR-0021 S13 limit 2); the
+ * authenticated session is bound to the call by M6b/M8a.
  */
 export async function claimPromo(db: LedgerDb, input: ClaimPromoInput): Promise<PromoClaimResult> {
-  const userId = assertUuid(input.userId), operationId = assertToken(input.operationId, TOKEN_128);
+  const userId = assertUuid(input.userId), operationId = assertToken(input.operationId, TOKEN_128), idempotencyKey = assertToken(input.idempotencyKey, IDEMPOTENCY_KEY);
   try {
     await ensureWallet(asQueryable(db), userId);
   } catch (error) {
-    // Never surface a raw driver error (host, role or statement text): code-only, like runLedgerCommand.
+    // Never surface a raw driver error (host, role or statement text): code-only, like the command runners.
     if (error instanceof LedgerError) throw error;
     throw new LedgerError("DATABASE_ERROR", (error as { code?: string } | null)?.code);
   }
-  const result = await runLedgerCommand(db, {
-    actor: "system", component: "promo", expectedUserId: userId, userId, commandKind: "promo_claim",
-    idempotencyKey: input.idempotencyKey, payload: { operationId } as LedgerJson,
-  }, async tx => {
-    const identity = (await tx.query(`SELECT issuer, subject FROM vynvori_identity.profiles WHERE id = $1`, [userId])).rows[0] as { issuer: string; subject: string } | undefined;
-    if (!identity) throw new LedgerError("NOT_FOUND");
-    const claimId = randomUUID();
-    let inserted: { rows: Record<string, unknown>[] };
-    try {
-      inserted = await tx.query(
-        `INSERT INTO ${S}.promo_claims(claim_id, user_id, issuer, subject, operation_id, state, event_seq) VALUES($1,$2,$3,$4,$5,'eligible',0)
-         ON CONFLICT ON CONSTRAINT promo_claims_identity_unique DO NOTHING RETURNING claim_id`, [claimId, userId, identity.issuer, identity.subject, operationId]);
-    } catch (error) {
-      // The operation id is already bound to another claim: a server bug or a replayed operation, never a customer-visible state.
-      if ((error as { code?: string; constraint?: string }).code === "23505" && (error as { constraint?: string }).constraint === "promo_claims_operation_unique") throw new LedgerError("DUPLICATE_CAUSE", "23505", "promo_claims_operation_unique");
-      throw error;
-    }
-    if (inserted.rows.length !== 1) throw new LedgerBusinessRejection("PROMO_ALREADY_USED"); // the identity's unique index resolved the race: this caller lost
-    await tx.query(
-      `INSERT INTO ${S}.promo_claim_events(event_id, claim_id, user_id, operation_id, seq, from_state, to_state, evidence_kind, evidence_ref, command_id)
-       VALUES($1,$2,$3,$4,1,'eligible','claim_reserved','claim_requested',$5,$6)`, [randomUUID(), claimId, userId, operationId, "claim:" + operationId, tx.commandId]);
-  });
+  const result = await runDefinerCommand(db, "ledger_command_promo_claim", [userId, idempotencyKey, operationId]);
   return { claim: await claimOfCommand(asQueryable(db), result.commandId, userId), replayed: result.replayed };
 }
 
 /**
- * Records the outcome of the promo preview operation: consumed, verified_uncharged_failure or claim_unknown. A SYSTEM-actor command.
- * Evidence-gated like D6 and re-validated here with the existing contract guards; the database enforces the same matrix.
+ * Records the outcome of the promo preview operation: consumed, verified_uncharged_failure or claim_unknown. Runs as the SYSTEM path
+ * (the system role holds EXECUTE on ledger_command_promo_outcome). Evidence-gated like D6; the command function enforces the rules and
+ * the database enforces the same matrix:
  *   - Illegal edge for the claim's current state (including any move out of a terminal state): persisted INVALID_TRANSITION.
  *   - Wrong evidence kind for that edge, an operation id that is not the claim's, or a delivery without a verified manifest hash and
- *     verified owner/rights: persisted EVIDENCE_INVALID. claim_unknown resolves only through the reconciled_* kinds.
+ *     verified owner/rights: persisted EVIDENCE_INVALID. claim_unknown resolves only through the reconciled_* kinds, which are
+ *     caller-asserted here until M6b/M8a bind a reconciliation actor or record (the SEAM in the 0011 function).
  *   - Absent or foreign claim: NOT_FOUND (same answer for both). A malformed shape is INVALID_INPUT before any SQL.
  * Nothing here retries a provider call, releases anything automatically or touches a wallet.
  */
 export async function markPromoOutcome(db: LedgerDb, input: MarkPromoOutcomeInput): Promise<PromoClaimResult> {
-  const userId = assertUuid(input.userId), claimId = assertUuid(input.claimId);
+  const userId = assertUuid(input.userId), claimId = assertUuid(input.claimId), idempotencyKey = assertToken(input.idempotencyKey, IDEMPOTENCY_KEY);
   if (!(OUTCOMES as readonly string[]).includes(input.outcome) || typeof input.evidence !== "object" || input.evidence === null) throw new LedgerError("INVALID_INPUT");
   const evidence = {
     operationId: assertToken(input.evidence.operationId, TOKEN_128),
@@ -176,26 +145,8 @@ export async function markPromoOutcome(db: LedgerDb, input: MarkPromoOutcomeInpu
     ownerAndRightsVerified: input.evidence.ownerAndRightsVerified === true,
   };
   if (!(EVIDENCE_KINDS as readonly string[]).includes(evidence.evidenceKind)) throw new LedgerError("INVALID_INPUT");
-  const outcome = input.outcome;
-  const result = await runLedgerCommand(db, {
-    actor: "system", component: "promo", expectedUserId: userId, userId, commandKind: "promo_outcome",
-    idempotencyKey: input.idempotencyKey, payload: { claimId, outcome, evidence } as LedgerJson,
-  }, async tx => {
-    const claim = (await tx.query(`SELECT ${CLAIM_COLUMNS} FROM ${S}.promo_claims WHERE claim_id = $1 AND user_id = $2 FOR UPDATE`, [claimId, userId])).rows[0] as ClaimRow | undefined;
-    if (!claim) throw new LedgerError("NOT_FOUND"); // absent and foreign are the same answer, and are never persisted
-    const from = toClaim(claim).state;
-    if (!canTransitionPlaneCPromo(from, outcome)) throw new LedgerBusinessRejection("INVALID_TRANSITION");
-    if (evidence.operationId !== claim.operation_id || !allowedEvidence(from, outcome).includes(evidence.evidenceKind)) throw new LedgerBusinessRejection("EVIDENCE_INVALID");
-    if (outcome === "consumed") {
-      const delivered = evidence.evidenceKind === "persisted_delivered"
-        ? canMarkOperationDelivered({ providerStatus: "persisted_delivered", hasVerifiedManifestHash: evidence.hasVerifiedManifestHash, ownerAndRightsVerified: evidence.ownerAndRightsVerified })
-        : canMarkReceiptSettled("reconciled_delivered") && evidence.hasVerifiedManifestHash && evidence.ownerAndRightsVerified;
-      if (!delivered) throw new LedgerBusinessRejection("EVIDENCE_INVALID");
-    }
-    await tx.query(
-      `INSERT INTO ${S}.promo_claim_events(event_id, claim_id, user_id, operation_id, seq, from_state, to_state, evidence_kind, evidence_ref, command_id)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-      [randomUUID(), claimId, userId, claim.operation_id, claim.event_seq + 1, from, outcome, evidence.evidenceKind, evidence.evidenceRef, tx.commandId]);
-  });
+  const result = await runDefinerCommand(db, "ledger_command_promo_outcome", [
+    userId, idempotencyKey, claimId, input.outcome, evidence.operationId, evidence.evidenceKind, evidence.evidenceRef, evidence.hasVerifiedManifestHash, evidence.ownerAndRightsVerified,
+  ]);
   return { claim: await claimOfCommand(asQueryable(db), result.commandId, userId), replayed: result.replayed };
 }
