@@ -25,6 +25,7 @@ import { assertDisposableTarget, databaseFor, dropSupport, freshSupport, support
 const here = (relative: string) => fileURLToPath(new URL(relative, import.meta.url));
 const migrationSql = () => readFileSync(here("../support-migrations/0002_staff_grants.sql"), "utf8");
 const rollbackSql = () => readFileSync(here("../support-migrations/rollback/0002_staff_grants.down.sql"), "utf8");
+const rollback3Sql = () => readFileSync(here("../support-migrations/rollback/0003_cases.down.sql"), "utf8"); // 0003 sits above 0002: it is rolled back first
 const stripSqlComments = (sql: string) => sql.split("\n").filter(line => !line.trim().startsWith("--")).join("\n");
 const SYNTHETIC_ISSUER = "https://synthetic.invalid";
 const MAX_POOL_CONNECTIONS = 5;
@@ -107,7 +108,7 @@ test("pure: the migration grants nothing, creates no role, seeds no row and keep
 });
 
 test("pure: the plan pins 0002 by SHA-256 and the runner accepts it", () => {
-  assert.deepEqual(supportMigrationPlan().migrations.map(migration => migration.file), ["0001_support_schema.sql", "0002_staff_grants.sql"]);
+  assert.deepEqual(supportMigrationPlan().migrations.map(migration => migration.file), ["0001_support_schema.sql", "0002_staff_grants.sql", "0003_cases.sql"]);
 });
 
 test("pure: step-up age comes only from a positive whole number; anything else is unset (which denies)", () => {
@@ -258,11 +259,11 @@ test("0002 staff grants: journal, empty tables, definer set, catalogue equals th
       assert.deepEqual(journal, supportMigrationPlan().migrations.map(migration => ({ file: migration.file, sha256: migration.sha256 })));
       for (const table of ["staff_grants", "staff_grant_events", "staff_audit"]) assert.equal((await client.query(`SELECT count(*)::int AS n FROM vynvori_support.${table}`)).rows[0].n, 0, table + " starts empty");
       const definers = (await client.query("SELECT proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND prosecdef ORDER BY proname")).rows.map(row => row.proname);
-      assert.deepEqual(definers, ["staff_authorize", "staff_grant_issue", "staff_grant_revoke"]);
+      assert.deepEqual(definers.filter(name => /^staff_/.test(String(name))), ["staff_authorize", "staff_grant_issue", "staff_grant_revoke"], "the three SA2 definers; the case definers are checked by support-cases.test.ts");
       const unpinned = (await client.query("SELECT proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND NOT ('search_path=pg_catalog, pg_temp' = ANY (COALESCE(proconfig, ARRAY[]::text[])))")).rows;
       assert.deepEqual(unpinned, [], "every support function pins search_path");
       const publicExec = (await client.query("SELECT proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND has_function_privilege('public', p.oid, 'EXECUTE') ORDER BY proname")).rows.map(row => row.proname);
-      assert.deepEqual(publicExec, ["staff_permission_catalogue", "staff_role_ceiling", "staff_step_up_permissions", "staff_storefronts_valid", "staff_text_array_is_set"], "PUBLIC executes only the five pure helpers");
+      assert.deepEqual(publicExec.filter(name => /^staff_/.test(String(name))), ["staff_permission_catalogue", "staff_role_ceiling", "staff_step_up_permissions", "staff_storefronts_valid", "staff_text_array_is_set"], "PUBLIC executes only the five pure staff helpers");
       const columns = (await client.query("SELECT column_name FROM information_schema.columns WHERE table_schema = 'vynvori_support'")).rows.map(row => String(row.column_name));
       assert.ok(!columns.some(name => /email|mail|claim|display_name|username/i.test(name)), "no email or claim column exists");
       assert.deepEqual((await client.query("SELECT vynvori_support.staff_permission_catalogue() AS c")).rows[0].c, [...STAFF_PERMISSIONS]);
@@ -273,6 +274,8 @@ test("0002 staff grants: journal, empty tables, definer set, catalogue equals th
 
     await t.test("rollback refuses while any staff row exists and deletes nothing", async () => {
       await issue(client, { profileId: await insertProfile(client), permissions: ["case:read"] });
+      await assert.rejects(client.query(rollbackSql()), sqlMessage(/later support migration is applied/), "0003 must go first");
+      await client.query(rollback3Sql());
       await assert.rejects(client.query(rollbackSql()), sqlMessage(/refusing rollback: rows exist/));
       assert.equal((await client.query("SELECT count(*)::int AS n FROM vynvori_support.staff_grants")).rows[0].n, 1, "nothing was deleted");
       // a snapshot taken before the table locks could miss a late row, so any isolation above READ COMMITTED is refused outright
@@ -284,15 +287,16 @@ test("0002 staff grants: journal, empty tables, definer set, catalogue equals th
     await t.test("rollback on an empty database, a refused second rollback, and up -> down -> up", async () => {
       await client.end();
       client = await freshSupport("staff");
+      await client.query(rollback3Sql());
       await client.query(rollbackSql());
       assert.deepEqual((await client.query("SELECT file FROM vynvori_support_migrations.applied")).rows.map(row => row.file), ["0001_support_schema.sql"]);
       assert.equal((await client.query("SELECT to_regclass('vynvori_support.staff_grants') AS t")).rows[0].t, null);
       assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support'")).rows[0].n, 0, "no function is left behind");
       await assert.rejects(client.query(rollbackSql()), sqlMessage(/is not applied/), "a second rollback refuses");
       const result = await applySupportMigrations(client, { database: databaseFor("staff"), role: "synthetic", planSha256: supportMigrationPlan().digest });
-      assert.equal(result.applied, 1);
-      assert.equal((await client.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 2);
-      assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND prosecdef")).rows[0].n, 3);
+      assert.equal(result.applied, 2);
+      assert.equal((await client.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 3);
+      assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND prosecdef")).rows[0].n, 13, "three staff definers and ten case definers");
     });
   } finally { await client.end().catch(() => undefined); await dropSupport("staff").catch(() => undefined); }
 });

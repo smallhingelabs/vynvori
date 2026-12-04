@@ -65,6 +65,14 @@ export function memoryHarness(): StoreHarness {
     const g = grants.get(tokenHash), a = accessible(compositionId, assetId, access, now), p = principal(access);
     return g && a && g.compositionId === compositionId && g.assetId === assetId && g.principalKind === p.kind && g.principalHash === p.hash && g.redeemedAt === null && g.expiresAt > now && statusOf(a.id) === "clean" ? g : null;
   };
+  const removals = new Map<string, string>();
+  const expiredGuestAsset = (a: RawAsset, now: Date, expiredBefore: Date) => {
+    const c = comps.get(a.compositionId), d = c?.guestDraftId ? drafts.get(c.guestDraftId) : undefined;
+    return !!c && c.ownerUserId === null && !!d && d.ownerId === null && d.expiresAt <= expiredBefore && d.expiresAt < now;
+  };
+  const memCutoff = (input: { now: Date; expiredBefore: Date } | undefined) => {
+    if (!isMemDate(input?.now) || !isMemDate(input.expiredBefore) || input.expiredBefore.getTime() >= input.now.getTime()) memInvalid();
+  };
   const liveCount = (now: Date) => [...comps.values()].filter(c => c.ownerUserId === null && c.guestDraftId && drafts.get(c.guestDraftId)!.expiresAt > now && drafts.get(c.guestDraftId)!.ownerId === null).length;
   const publicGrant = ({ tokenHash: _t, principalHash: _p, ...g }: Grant): DownloadGrantRecord => g;
 
@@ -74,9 +82,9 @@ export function memoryHarness(): StoreHarness {
       if (!memSafePositive(i?.liveGuestDraftsMax) || !isMemDate(i.now)) memInvalid(); // unset or zero is never "unlimited"
       if (liveCount(i.now) >= i.liveGuestDraftsMax) return { status: "cap_reached" };
       drafts.set(i.id, { capabilityHash: i.capabilityHash, expiresAt: i.guestExpiresAt, ownerId: null });
-      const c = { id: i.id, guestDraftId: i.id, ownerUserId: null, lifecycleState: i.state, scene: i.scene, sceneSha256: i.sceneSha256, draftRevision: 0, currentVersionId: null, printProfileId: i.scene.printProfileId, printProfileVersion: i.scene.printProfileVersion, createdAt: new Date(), updatedAt: new Date() };
+      const c = { id: i.id, guestDraftId: i.id, ownerUserId: null, lifecycleState: i.state, scene: i.scene, sceneSha256: i.sceneSha256, draftRevision: 0, currentVersionId: null, printProfileId: i.scene.printProfileId, printProfileVersion: i.scene.printProfileVersion, createdAt: new Date(), updatedAt: new Date(), storefrontId: i.storefrontId ?? null };
       comps.set(i.id, c); return { status: "created", record: project(c) }; },
-    async createOwned(i) { const c = { id: i.id, guestDraftId: null, ownerUserId: i.ownerUserId, lifecycleState: i.state, scene: i.scene, sceneSha256: i.sceneSha256, draftRevision: 0, currentVersionId: null, printProfileId: i.scene.printProfileId, printProfileVersion: i.scene.printProfileVersion, createdAt: new Date(), updatedAt: new Date() }; comps.set(i.id, c); return project(c); },
+    async createOwned(i) { const c = { id: i.id, guestDraftId: null, ownerUserId: i.ownerUserId, lifecycleState: i.state, scene: i.scene, sceneSha256: i.sceneSha256, draftRevision: 0, currentVersionId: null, printProfileId: i.scene.printProfileId, printProfileVersion: i.scene.printProfileVersion, createdAt: new Date(), updatedAt: new Date(), storefrontId: i.storefrontId ?? null }; comps.set(i.id, c); return project(c); },
     async get(id, access, now) { const c = comps.get(id); return c && ok(c, access, now) ? project(c) : null; },
     async listOwned(userId) { return [...comps.values()].filter(c => c.ownerUserId === userId).map(project); },
     async saveDraft(id, access, now, i) { const c = comps.get(id); if (!c || !ok(c, access, now)) return { status: "not_found" };
@@ -91,7 +99,7 @@ export function memoryHarness(): StoreHarness {
       const owned = [...assets.values()].filter(x => x.compositionId === id), dup = owned.find(x => x.sha256 === a.sha256);
       if (dup) return { status: "existing", asset: view(dup) };
       if (owned.length >= quota.maxAssets || owned.reduce((sum, x) => sum + x.byteSize, 0) + a.byteSize > quota.maxBytes) return { status: "quota_exceeded" };
-      const row = { ...a, compositionId: id, createdAt: now }; assets.set(a.id, row); return { status: "inserted", asset: view(row) }; },
+      const row = { ...a, compositionId: id, createdAt: now, storefrontId: c.storefrontId ?? null }; assets.set(a.id, row); return { status: "inserted", asset: view(row) }; },
     async getAsset(id, assetId, access, now) { const c = comps.get(id), a = assets.get(assetId); return c && a && a.compositionId === id && ok(c, access, now) ? view(a) : null; },
     async listAssets(id, access, now) { const c = comps.get(id); return c && ok(c, access, now) ? [...assets.values()].filter(a => a.compositionId === id).map(view) : null; },
     async freeze(id, access, now, i) { const c = comps.get(id); if (!c || !ok(c, access, now)) return { status: "not_found" };
@@ -199,10 +207,26 @@ export function memoryHarness(): StoreHarness {
       for (const key of [...buckets.keys()]) if (new Date(key.slice(key.indexOf("|") + 1)) < input.olderThan) { buckets.delete(key); removed += 1; }
       return removed;
     },
+
+    // M3-F3b: the same population and the same refusals as the SQL store (an unowned, unclaimed guest draft that expired at or before the cut-off).
+    async listExpiredGuestAssets(input) {
+      memCutoff(input); if (!memSafePositive(input.limit)) memInvalid();
+      return [...assets.values()].filter(a => expiredGuestAsset(a, input.now, input.expiredBefore) && !removals.has(a.id))
+        .map(a => ({ assetId: a.id, compositionId: a.compositionId, sha256: a.sha256, byteSize: a.byteSize, objectKey: a.objectKey, guestExpiresAt: drafts.get(comps.get(a.compositionId).guestDraftId)!.expiresAt }))
+        .sort((x, y) => x.guestExpiresAt.getTime() - y.guestExpiresAt.getTime() || (x.assetId < y.assetId ? -1 : 1)).slice(0, input.limit);
+    },
+    async recordObjectRemoval(input) {
+      if (!MEM_ID.test(input?.assetId ?? "") || !MEM_ID.test(input.compositionId ?? "") || !["deleted", "absent", "refused"].includes(input.outcome)) memInvalid();
+      memCutoff(input);
+      const a = assets.get(input.assetId);
+      if (a && a.compositionId === input.compositionId && expiredGuestAsset(a, input.now, input.expiredBefore) && !removals.has(a.id)) { removals.set(a.id, input.outcome); return "recorded"; }
+      return a && a.compositionId === input.compositionId && removals.has(a.id) ? "existing" : "not_eligible";
+    },
   };
   return {
     store, async newUser() { return randomUUID(); }, async m1bClaim(draftId, userId) { drafts.get(draftId)!.ownerId = userId; },
     async expireGuest(draftId) { drafts.get(draftId)!.expiresAt = new Date(0); },
+    async setGuestExpiry(draftId, at) { drafts.get(draftId)!.expiresAt = at; },
     async bucketCount() { return buckets.size; },
     /** Test-only injection of the `clean -> quarantined` late-detection edge (no store primitive produces it in C3b). */
     async lateQuarantine(compositionId, assetId) {
@@ -372,6 +396,37 @@ export function compositionConformance(label: string, factory: () => Promise<Har
     assert.equal(version.preflightState, "blocked"); assert.ok(version.preflightIssues.some(i => i.code === "LAYER_OUT_OF_BOUNDS"));
     assert.ok(version.preflightIssues.some(i => i.code === "PRINT_PROFILE_UNAPPROVED"));
     assert.equal(service.profile.printReleaseEligible, false);
+  });
+  // ADR-0025: the service stamps the deploy's brand id on new compositions and (through the store) on their assets. Information only.
+  t("storefront tag: the configured brand id is stamped on new guest and owned compositions and copied to their assets; an unconfigured service writes untagged rows", async () => {
+    clock = new Date();
+    const h = await factory(), storage = memoryStorage();
+    const tagged = compositionService(h.store, storage, { ...SYNTHETIC_COMPOSITION_CONFIG, uploadsEnabled: true, storefrontId: "memeskins" }, () => clock);
+    const g = await guest(tagged); assert.equal(g.record.storefrontId, "memeskins");
+    const asset = await tagged.uploadAsset(g.id, g.access, png(40, 30), "image/png"); assert.equal(asset.storefrontId, "memeskins", "the asset carries its composition's tag");
+    const u = await h.newUser(), owned = await tagged.createOwned(u); assert.equal(owned.storefrontId, "memeskins");
+    assert.equal((await tagged.get(owned.id, { kind: "owner", userId: u })).storefrontId, "memeskins", "the tag survives a read");
+    const saved = await tagged.saveDraft(owned.id, { kind: "owner", userId: u }, 0, sceneWith([textLayer("t")])); assert.equal(saved.storefrontId, "memeskins", "saving never changes the tag");
+    const plain = compositionService(h.store, storage, { ...SYNTHETIC_COMPOSITION_CONFIG, uploadsEnabled: true }, () => clock);
+    assert.equal((await guest(plain)).record.storefrontId ?? null, null); assert.equal((await plain.createOwned(await h.newUser())).storefrontId ?? null, null);
+    const nulled = compositionService(h.store, storage, { ...SYNTHETIC_COMPOSITION_CONFIG, uploadsEnabled: true, storefrontId: null }, () => clock);
+    assert.equal((await nulled.createOwned(await h.newUser())).storefrontId ?? null, null);
+  });
+  t("storefront tag: it is not an access boundary; a different brand's service reads another brand's composition exactly as access allows and a stranger gains nothing", async () => {
+    clock = new Date();
+    const h = await factory(), storage = memoryStorage();
+    const a = compositionService(h.store, storage, { ...SYNTHETIC_COMPOSITION_CONFIG, storefrontId: "memeskins" }, () => clock);
+    const b = compositionService(h.store, storage, { ...SYNTHETIC_COMPOSITION_CONFIG, storefrontId: "vynvori" }, () => clock);
+    const u1 = await h.newUser(), u2 = await h.newUser(), mine = await a.createOwned(u1);
+    assert.equal((await b.get(mine.id, { kind: "owner", userId: u1 })).id, mine.id, "the owner keeps access through a service tagged with another brand");
+    await code(b.get(mine.id, { kind: "owner", userId: u2 }), "NOT_FOUND"); // a stranger on the SAME tag as the row would also be refused: no predicate reads it
+    await code(a.get(mine.id, { kind: "owner", userId: u2 }), "NOT_FOUND");
+  });
+  t("storefront tag: a value that is not a brand-id shape throws RangeError when the service is built, before any write", async () => {
+    const h = await factory(), storage = memoryStorage();
+    for (const bad of ["", "M", "Memeskins", "1memeskins", "meme skins", "meme_skins", "a", "a".repeat(32), "x'; DROP TABLE y;--", 7 as unknown as string])
+      assert.throws(() => compositionService(h.store, storage, { ...SYNTHETIC_COMPOSITION_CONFIG, storefrontId: bad }, () => clock), RangeError, JSON.stringify(bad));
+    for (const good of ["vynvori", "memeskins", "ab", "a".repeat(31), "a-b-c"]) assert.doesNotThrow(() => compositionService(h.store, storage, { ...SYNTHETIC_COMPOSITION_CONFIG, storefrontId: good }, () => clock), good);
   });
   t("owner rights: durable composition, own listing only, strangers see NOT_FOUND", async () => {
     const { service, h } = await setup(); const u1 = await h.newUser(), u2 = await h.newUser();

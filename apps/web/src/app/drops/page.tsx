@@ -1,10 +1,14 @@
+import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { activeBrand } from "@/brands";
 import { NotesSheet, PageHead, Tag } from "@/components/memeskins/parts";
-import { privatePageMetadata } from "@/lib/seo/metadata";
+import { privatePageMetadata, publicPageMetadata } from "@/lib/seo/metadata";
+import { DROPS_PATH } from "@/lib/seo/routes";
 
 // The drops log: every catalogue version as a patch-notes sheet, newest first. No dates, countdowns or stock claims.
-export const metadata = privatePageMetadata("Drops");
+// Search: registered behind the catalogue-public gate (closed), so noindex until the founder decides otherwise.
+// A brand without a catalogue has no such route (the page is a 404 there), so it gets plain noindex metadata.
+export function generateMetadata(): Metadata { return activeBrand().catalogue ? publicPageMetadata(DROPS_PATH) : privatePageMetadata("Drops"); }
 
 export default function DropsPage() {
   const catalogue = activeBrand().catalogue;
