@@ -7,11 +7,11 @@ import { canTransitionPlaneCBundle, type PlaneCBundleState } from "@vynvori/cont
 import { LedgerBusinessRejection, LedgerError, getWalletSummary, type LedgerConn, type LedgerDb } from "../src/ledger-core";
 import {
   beginBundleClosure, closeBundleWithForfeiture, consumeRefinementSlot, getBundleState, markRefinementPending, markRefinementUnknown, openRefinements,
-  recordBundleDelivery, reopenBundleAfterUnchargedFinal, restoreRefinementSlot, skipRefinementSlot, type BundleRecord,
+  recordBundleDelivery, recordCloseRequest, recordDeliveryEvent, reopenBundleAfterUnchargedFinal, restoreRefinementSlot, skipRefinementSlot, type BundleRecord,
 } from "../src/ledger-entitlements";
 import { authorizeQuote, recordWorkflowRef, releaseReservation } from "../src/ledger-reservations";
 import { holdReservation, settleReservation } from "../src/ledger-settlement";
-import { dropLedger, freshLedger, grantSyntheticCredits, ledgerPool, ledgerTarget, registerSyntheticGrantSource, syntheticProfileWithWallet } from "./ledger-fixture";
+import { dropLedger, freshLedger, grantSyntheticCredits, ledgerPool, ledgerTarget, registerSyntheticGrantSource, syntheticActor, syntheticProfileWithWallet } from "./ledger-fixture";
 import { SYNTHETIC_BUNDLE_HOLD, SYNTHETIC_FINAL_HOLD, consent, currentPricePolicy, eligibilityPort, issueTestQuote, releaseEvidence } from "./ledger-reservation-fixture";
 
 /**
@@ -53,11 +53,16 @@ test("every S7 function rejects malformed input before any SQL", async () => {
   for (const bad of [{ deliveredVersionId: "bad id" }, { deliveredVersionId: undefined }]) await assert.rejects(consumeRefinementSlot(db, { ...outcome, ...bad } as never), code("INVALID_INPUT"), JSON.stringify(bad));
   for (const bad of [{ userId: "x" }, { component: "" }, { packageId: "x" }, { idempotencyKey: "short" }] as Record<string, unknown>[]) {
     await assert.rejects(openRefinements(db, { ...sys, ...bad }), code("INVALID_INPUT"), JSON.stringify(bad));
-    await assert.rejects(recordBundleDelivery(db, { ...sys, artifactCount: 3, evidenceRef: "e", ...bad }), code("INVALID_INPUT"), JSON.stringify(bad));
+    await assert.rejects(recordBundleDelivery(db, { ...sys, ...bad }), code("INVALID_INPUT"), JSON.stringify(bad));
   }
-  for (const artifactCount of [-1, 4, 1.5, Number.NaN, "3", null]) await assert.rejects(recordBundleDelivery(db, { ...sys, artifactCount, evidenceRef: "e" } as never), code("INVALID_INPUT"), String(artifactCount));
-  for (const evidenceRef of ["", "r".repeat(513), undefined, "a\r\nb", "a\u0000b", "bell\u0007"]) await assert.rejects(recordBundleDelivery(db, { ...sys, artifactCount: 3, evidenceRef } as never), code("EVIDENCE_INVALID"));
-  for (const trigger of [undefined, null, {}, { kind: "approved_expiry" }, { kind: "final_authorized" }, { kind: "final_authorized", finalReservationId: "x" }])
+  // S11: the evidence commands validate everything before any SQL, and there is no count or evidence argument left to assert.
+  const delivery = { ...sys, sourceEventId: "evt-1", artifactRef: "art-1" };
+  for (const bad of [{ userId: "x" }, { component: "" }, { component: "Bad Component" }, { packageId: "x" }, { idempotencyKey: "short" }, { sourceEventId: "bad id" }, { sourceEventId: "" }, { sourceEventId: "x".repeat(129) }, { artifactRef: "bad id" }, { artifactRef: undefined }] as Record<string, unknown>[])
+    await assert.rejects(recordDeliveryEvent(db, { ...delivery, ...bad } as never), code("INVALID_INPUT"), JSON.stringify(bad));
+  const closeRequest = { ...ids, actor: { issuer: "https://synthetic.invalid", subject: "s-1" }, sourceEventId: "evt-2" };
+  for (const bad of [{ userId: "x" }, { packageId: "x" }, { idempotencyKey: "short" }, { sourceEventId: "bad id" }, { actor: undefined }, { actor: null }, { actor: { issuer: "", subject: "s" } }, { actor: { issuer: "i", subject: "" } }, { actor: { issuer: "i", subject: "caf\u00e9" } }, { actor: { issuer: "i".repeat(2049), subject: "s" } }, { actor: { issuer: 5, subject: "s" } }] as Record<string, unknown>[])
+    await assert.rejects(recordCloseRequest(db, { ...closeRequest, ...bad } as never), code("INVALID_INPUT"), JSON.stringify(bad));
+  for (const trigger of [undefined, null, {}, { kind: "approved_expiry" }, { kind: "final_authorized" }, { kind: "final_authorized", finalReservationId: "x" }, { kind: "explicit_close_request" }, { kind: "explicit_close_request", closeRequestEvidenceId: "x" }])
     await assert.rejects(beginBundleClosure(db, { ...sys, trigger } as never), code("INVALID_INPUT"), JSON.stringify(trigger));
   for (const cause of [undefined, null, {}, { kind: "approved_expiry" }, { kind: "final_delivered" }, { kind: "final_delivered", finalReservationId: "x" }])
     await assert.rejects(closeBundleWithForfeiture(db, { ...sys, cause, refinementClosureNoticeVersion: NOTICE } as never), code("INVALID_INPUT"), JSON.stringify(cause));
@@ -120,12 +125,16 @@ test("ledger entitlements: package transitions, refinement slots and closure in 
     };
     const sys = (b: B, extra: Record<string, unknown> = {}) => ({ userId: b.user, component: "studio", packageId: b.packageId, idempotencyKey: key("s"), ...extra });
     const cust = (b: B, ordinal: 1 | 2, extra: Record<string, unknown> = {}) => ({ userId: b.user, packageId: b.packageId, ordinal, idempotencyKey: key("c"), ...extra });
-    const delivered = async (b: B) => recordBundleDelivery(pool, sys(b, { artifactCount: 3, evidenceRef: "plane-b/delivery-1" }) as never);
+    /** n system delivery events for the bundle (the only way a delivery count exists since 0009). */
+    const deliverEvents = async (b: B, n: number, from = 1) => { for (let i = from; i < from + n; i++) await recordDeliveryEvent(pool, sys(b, { sourceEventId: qid("evt"), artifactRef: `art-${b.packageId}-${i}` }) as never); };
+    const delivered = async (b: B) => { await deliverEvents(b, 3); return recordBundleDelivery(pool, sys(b) as never); };
+    /** The customer's explicit close request as append-only evidence (the verified identity of the profile `syntheticProfileWithWallet` made). */
+    const requestClose = (b: B) => recordCloseRequest(pool, { userId: b.user, packageId: b.packageId, idempotencyKey: key("close-request"), actor: syntheticActor(b.user), sourceEventId: qid("req") });
     const opened = async (notice: string | null = NOTICE) => { const b = await withBundle(notice); await delivered(b); await openRefinements(pool, sys(b) as never); return b; };
     const pend = (b: B, ordinal: 1 | 2, operationId: string, sourceVersionId = "src-v1") => markRefinementPending(pool, sys(b, { ordinal, sourceVersionId, operationId }) as never);
     const consume = (b: B, ordinal: 1 | 2, operationId: string, deliveredVersionId: string) => consumeRefinementSlot(pool, sys(b, { ordinal, operationId, deliveredVersionId, evidenceRef: "studio/ev-1" }) as never);
     const closeExplicit = (b: B, notice = NOTICE) => closeBundleWithForfeiture(pool, sys(b, { cause: { kind: "explicit_close" }, refinementClosureNoticeVersion: notice }) as never);
-    const beginExplicit = (b: B) => beginBundleClosure(pool, sys(b, { trigger: { kind: "explicit_close_request" } }) as never);
+    const beginExplicit = async (b: B) => beginBundleClosure(pool, sys(b, { trigger: { kind: "explicit_close_request", closeRequestEvidenceId: (await requestClose(b)).evidenceId } }) as never);
     /** Authorizes a first final of the package (reserves its hold) with its own quote, carrying `notice`. */
     const authorizeFinal = async (b: B, notice: string | null = NOTICE) => {
       const quoteVersionId = await issueTestQuote(pool, b.user, "final", qid("final"), { paidTerms: terms(notice) });
@@ -174,10 +183,12 @@ test("ledger entitlements: package transitions, refinement slots and closure in 
     await t.test("delivery evidence: 0, 1 or 2 artifacts only ever reach partial; only exactly 3 completes; a bundle is opened once, from delivered_3_of_3 only", async () => {
       for (const n of [0, 1, 2]) {
         const b = await withBundle();
-        assert.equal((await recordBundleDelivery(pool, sys(b, { artifactCount: n, evidenceRef: "e" }) as never)).state, "partial", `${n}/3`);
+        await deliverEvents(b, n);
+        assert.equal((await recordBundleDelivery(pool, sys(b) as never)).state, "partial", `${n}/3`);
         await assert.rejects(openRefinements(pool, sys(b) as never), rejection("INVALID_TRANSITION"), "a partial bundle cannot open refinements");
-        await assert.rejects(recordBundleDelivery(pool, sys(b, { artifactCount: n, evidenceRef: "e" }) as never), rejection("INVALID_TRANSITION"), "partial -> partial is not an edge");
-        assert.equal((await recordBundleDelivery(pool, sys(b, { artifactCount: 3, evidenceRef: "e2" }) as never)).state, "delivered_3_of_3", "a later 3/3 completes it");
+        await assert.rejects(recordBundleDelivery(pool, sys(b) as never), rejection("INVALID_TRANSITION"), "partial -> partial is not an edge");
+        await deliverEvents(b, 3 - n, n + 1);
+        assert.equal((await recordBundleDelivery(pool, sys(b) as never)).state, "delivered_3_of_3", "later delivery events complete it");
       }
       const b = await opened();
       await assert.rejects(openRefinements(pool, sys(b) as never), rejection("INVALID_TRANSITION"), "opened once");
@@ -308,9 +319,9 @@ test("ledger entitlements: package transitions, refinement slots and closure in 
       await assert.rejects(markRefinementPending(pool, { ...as(bob), component: "studio", ordinal: 1, sourceVersionId: "s", operationId: "o", idempotencyKey: key("x") }), code("NOT_FOUND"));
       await assert.rejects(markRefinementUnknown(pool, { ...as(bob), component: "studio", ordinal: 1, operationId: "o", evidenceRef: "e", idempotencyKey: key("x") }), code("NOT_FOUND"));
       await assert.rejects(consumeRefinementSlot(pool, { ...as(bob), component: "studio", ordinal: 1, operationId: "o", deliveredVersionId: "v", evidenceRef: "e", idempotencyKey: key("x") }), code("NOT_FOUND"));
-      await assert.rejects(recordBundleDelivery(pool, { ...as(bob), component: "studio", artifactCount: 3, evidenceRef: "e", idempotencyKey: key("x") }), code("NOT_FOUND"));
+      await assert.rejects(recordBundleDelivery(pool, { ...as(bob), component: "studio", idempotencyKey: key("x") }), code("NOT_FOUND"));
       await assert.rejects(openRefinements(pool, { ...as(bob), component: "studio", idempotencyKey: key("x") }), code("NOT_FOUND"));
-      await assert.rejects(beginBundleClosure(pool, { ...as(bob), component: "studio", trigger: { kind: "explicit_close_request" }, idempotencyKey: key("x") }), code("NOT_FOUND"));
+      await assert.rejects(beginBundleClosure(pool, { ...as(bob), component: "studio", trigger: { kind: "explicit_close_request", closeRequestEvidenceId: randomUUID() }, idempotencyKey: key("x") }), code("NOT_FOUND"));
       await assert.rejects(closeBundleWithForfeiture(pool, { ...as(bob), component: "studio", cause: { kind: "explicit_close" }, refinementClosureNoticeVersion: NOTICE, idempotencyKey: key("x") }), code("NOT_FOUND"));
       await assert.rejects(reopenBundleAfterUnchargedFinal(pool, { ...as(bob), component: "studio", finalReservationId: randomUUID(), idempotencyKey: key("x") }), code("NOT_FOUND"));
       assert.deepEqual(states(await getBundleState(pool, alice.user, alice.packageId)), ["available", "available"]);
@@ -375,10 +386,12 @@ test("ledger entitlements: package transitions, refinement slots and closure in 
       await spy(db => markRefinementPending(db, sys(b, { ordinal: 2, sourceVersionId: "s", operationId: "op-lock" }) as never));
       await spy(db => markRefinementUnknown(db, sys(b, { ordinal: 2, operationId: "op-lock", evidenceRef: "e" }) as never));
       await spy(db => consumeRefinementSlot(db, sys(b, { ordinal: 2, operationId: "op-lock", deliveredVersionId: "v-lock", evidenceRef: "e" }) as never));
-      await spy(db => beginBundleClosure(db, sys(b, { trigger: { kind: "explicit_close_request" } }) as never));
+      const lockRequest = await requestClose(b);
+      await spy(db => beginBundleClosure(db, sys(b, { trigger: { kind: "explicit_close_request", closeRequestEvidenceId: lockRequest.evidenceId } }) as never));
       await spy(db => closeBundleWithForfeiture(db, sys(b, { cause: { kind: "explicit_close" }, refinementClosureNoticeVersion: NOTICE }) as never));
       const fresh = await withBundle();
-      await spy(db => recordBundleDelivery(db, sys(fresh, { artifactCount: 3, evidenceRef: "e" }) as never), false);
+      await deliverEvents(fresh, 3);
+      await spy(db => recordBundleDelivery(db, sys(fresh) as never), false);
       await spy(db => openRefinements(db, sys(fresh) as never), false);
     });
 
@@ -535,8 +548,8 @@ test("ledger entitlements: package transitions, refinement slots and closure in 
       // free text: control characters and non-ASCII are refused by the table's own CHECK as well as by the library
       const fresh = await withBundle();
       for (const bad of ["a\nb", "a\tb", "café"])
-        await probe(`evidence_ref ${JSON.stringify(bad)}`, async () => packageEvent({ user: fresh.user, packageId: fresh.packageId, command: await rawCommand(fresh.user, "bundle_record_delivery"), from: "authorized", to: "delivered_3_of_3", extra: { artifactCount: 3, evidenceRef: bad } }), /ledger_package_events_evidence_ref/);
-      await assert.rejects(recordBundleDelivery(pool, sys(fresh, { artifactCount: 3, evidenceRef: "line1\nline2" }) as never), code("EVIDENCE_INVALID"));
+        await probe(`evidence_ref ${JSON.stringify(bad)}`, async () => packageEvent({ user: fresh.user, packageId: fresh.packageId, command: await rawCommand(fresh.user, "bundle_record_delivery"), from: "authorized", to: "delivered_3_of_3", extra: { artifactCount: 3, evidenceRef: bad } }), /delivery count must equal the recorded delivery events|ledger_package_events_evidence_ref/); // since 0009 the derived-reference binding fires first; the CHECK stays as the second defence
+      await assert.rejects(recordDeliveryEvent(pool, sys(fresh, { sourceEventId: "line1\nline2", artifactRef: "a" }) as never), code("INVALID_INPUT"));
       assert.equal((await getBundleState(pool, fresh.user, fresh.packageId)).state, "authorized");
     });
   } finally {

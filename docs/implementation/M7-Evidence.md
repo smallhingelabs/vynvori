@@ -99,8 +99,30 @@ Local = local PostgreSQL 16 feedback only. CI stays `PENDING_CI` until the `db-i
 | Every command takes the wallet lock first, through `ledger_command_begin` | `ledger-isolation.test.ts` "A4(1) for S10" | feedback: pass | PENDING_CI |
 | The S9 proposal (nine roles) still applies verbatim, each grant unit is necessary, and the end state is exact | `ledger-acceptance.test.ts` `S9-B2`, `S9-G1`, `S9-G2` | feedback: pass | PENDING_CI |
 
+### S11 rows (append-only close and delivery evidence, migration 0009)
+
+Local = local PostgreSQL 16 feedback only (every `ledger-*.test.ts` file passed, 0 fail). CI stays `PENDING_CI` until the `db-integration` job runs this branch; nothing here is evidence before that. The S10 row above that names nine roles is superseded by the ten-role row below.
+
+| Check | Tests | Local | CI |
+|---|---|---|---|
+| 0009 is additive: one table, one nullable column with its constraints (one `NOT VALID`, validated when no older row violates it), five functions of which exactly two are `SECURITY DEFINER`, every function revoked from `PUBLIC`, no grant, owner change, DROP or dynamic SQL | `ledger-migrations.test.ts` "0009 is additive" | feedback: pass | PENDING_CI |
+| 0009 rollback refuses while any evidence row, any package event citing one, or any command of the two evidence kinds exists, while a later migration is journaled, and on schema drift; it drops exactly its objects | `ledger-migrations.test.ts` "0009 rollback refuses", "0009 down removes" | feedback: pass | PENDING_CI |
+| A delivery count is the number of distinct recorded delivery events, derived inside the transaction; the record carries the system actor, the source event id and the database time | `ledger-closure-evidence.test.ts` "delivery events: a count is the number" | feedback: pass | PENDING_CI |
+| Replay under the same key, the same source event under another key, a changed fact, one artifact counted once, at most three events, a persisted rejection that writes no evidence | `ledger-closure-evidence.test.ts` "delivery events: replay under the same key" | feedback: pass | PENDING_CI |
+| Ownership on every id: a foreign package or user is `NOT_FOUND`, another user's evidence list is empty | `ledger-closure-evidence.test.ts` "ownership" | feedback: pass | PENDING_CI |
+| A close request's actor is the verified issuer and subject that owns the user (another user's identity, a wrong issuer and an email are `EVIDENCE_INVALID`); replay, conflict, package-state rejection | `ledger-closure-evidence.test.ts` "close request" | feedback: pass | PENDING_CI |
+| An explicit closure cites its evidence row: a foreign, delivery, unknown or reused id is refused; an explicit close needs its request | `ledger-closure-evidence.test.ts` "explicit closure cites the evidence row" | feedback: pass | PENDING_CI |
+| A close request recorded before the package last reopened is stale: the library and the bind trigger refuse it; a new request after the reopen starts the closure; a delivery replay by another component is a conflict | `ledger-closure-evidence.test.ts` "a close request made before the package last reopened is stale", "delivery events: replay" | feedback: pass | PENDING_CI |
+| Raw package events cannot carry a count or a close request the evidence does not hold | `ledger-closure-evidence.test.ts` "raw package events cannot carry" | feedback: pass | PENDING_CI |
+| With table-level `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` or `pg_write_all_data` no role can write, change or remove evidence or record an evidence command kind; the table is immutable for the owner and the superuser too | `ledger-closure-evidence.test.ts` "forgery" | feedback: pass | PENDING_CI |
+| Role split: the owner of the customer-path function cannot write delivery evidence; the owner of the system-path function cannot write a close request | `ledger-closure-evidence.test.ts` "role split" | feedback: pass | PENDING_CI |
+| The S9 proposal (ten roles) still applies verbatim, each grant unit is necessary (including the two new definers and the helper `EXECUTE` grants), the end state is exact, and the full down 0009 to 0001 / up cycle works after the re-own | `ledger-acceptance.test.ts` `S9-DOC`, `S9-B1`, `S9-B2`, `S9-B3`, `S9-G1`, `S9-G2`, `S9-G5`, `S9-G6` | feedback: pass | PENDING_CI |
+| The S8 checker reports drift in any 0009 trigger, definer or function body, and no longer reports the shape check as unvalidated on a clean database | `ledger-invariants.test.ts` | feedback: pass | PENDING_CI |
+| The reviewed API of `ledger-entitlements` exposes exactly the evidence functions | `ledger-isolation.test.ts` "ledger-entitlements exposes exactly the reviewed API" | feedback: pass | PENDING_CI |
+
 ## NOT RUN
 
+- **Concurrent evidence commands.** No 100-way test of `bundle_delivery_event` or `bundle_close_request` exists. The wallet-then-package lock order serializes the commands of one user and the unique constraints are the backstop. `NOT_RUN` as a concurrency proof; see the ADR-0021 S11 addendum, limit 6.
 - **Every Postgres-backed row above, locally.** The local PostgreSQL 16 results stay feedback only. The evidence is the CI
   `db-integration` column.
 - **D06-R02, D06-R06, D06-R08, D06-R09: NOT_IN_W1.** No Medusa capture, refund, redemption or export path exists in wave 1.
