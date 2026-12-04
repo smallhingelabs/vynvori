@@ -25,7 +25,7 @@ export type InvariantCode =
   | "WALLET_BUCKET_MISMATCH" | "WALLET_BUCKET_OUT_OF_RANGE" | "ENTRY_UNBALANCED"
   | "RESERVED_BUCKET_MISMATCH" | "HELD_BUCKET_MISMATCH" | "CONSUMED_BUCKET_MISMATCH"
   | "RESERVATION_TRAIL_MISMATCH" | "ALLOCATION_SUM_MISMATCH" | "AUTHORIZATION_ALLOCATION_MISMATCH"
-  | "PROMO_UNIQUENESS_VIOLATED" | "PROMO_CLAIM_TRAIL_MISMATCH" | "SYNTHETIC_GRANT_SOURCE_REGISTERED"
+  | "PROMO_UNIQUENESS_VIOLATED" | "PROMO_CLAIM_TRAIL_MISMATCH" | "PROMO_EVENT_COMMAND_KIND_MISMATCH" | "SYNTHETIC_GRANT_SOURCE_REGISTERED"
   | "TRIGGER_MISSING" | "TRIGGER_DISABLED" | "TRIGGER_MISMATCH" | "TRIGGER_UNEXPECTED" | "RULE_UNEXPECTED"
   | "FUNCTION_PRIVILEGE_MISMATCH" | "FUNCTION_SEARCH_PATH_UNPINNED" | "FUNCTION_BODY_CHANGED" | "FUNCTION_UNEXPECTED"
   | "UNIQUE_KEY_VIOLATED" | "ENTRY_ORPHANED" | "CONSTRAINT_NOT_VALIDATED" | "INDEX_INVALID" | "ROW_SECURITY_ENABLED" | "SESSION_SETTING_OVERRIDE";
@@ -73,7 +73,7 @@ export interface FindOrphanedReservationsOptions {
   readonly olderThan: Date;
 }
 
-// ---- trigger manifest: the exact set of triggers migrations 0002-0009 leave on vynvori_ledger tables -------------------------
+// ---- trigger manifest: the exact set of triggers migrations 0002-0011 leave on vynvori_ledger tables -------------------------
 
 /** Compact trigger shape: B|A (before/after), then the events I U D T. T is a statement trigger; everything else is per row. */
 type Shape = "BI" | "BU" | "BD" | "BT" | "BUD" | "AI";
@@ -111,6 +111,10 @@ const EXPECTED_TRIGGERS: readonly TriggerSpec[] = [
   own("ledger_commands", "definer_kinds_guard", "BI"), own("credit_reservations", "workflow_ref_guard", "BU"),
   // 0009
   ...immutable("ledger_evidence_records"), own("ledger_evidence_records", "guard", "BI"), own("ledger_commands", "evidence_kinds_guard", "BI"), own("ledger_package_events", "evidence_bind", "BI"),
+  // 0010
+  own("promo_claim_events", "command_kind_bind", "BI"),
+  // 0011
+  own("ledger_commands", "promo_kinds_guard", "BI"), own("promo_claims", "definer_guard", "BI"), own("promo_claim_events", "definer_guard", "BI"),
 ];
 /** pg_trigger.tgtype bits: ROW 1, BEFORE 2, INSERT 4, DELETE 8, UPDATE 16, TRUNCATE 32. */
 function tgtypeOf(shape: Shape): number {
@@ -124,10 +128,15 @@ const EXPECTED_DEFINERS: ReadonlySet<string> = new Set([
   "ledger_command_authorize", "ledger_command_dispatch", "ledger_command_release", "ledger_command_settle", "ledger_command_hold",
   // 0009: the two evidence command functions (ADR-0021 S11).
   "ledger_command_record_close_request", "ledger_command_record_delivery",
+  // 0011: the two promo command functions (ADR-0021 S13).
+  "ledger_command_promo_claim", "ledger_command_promo_outcome",
 ]);
 
-/** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0009 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
+/** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0011 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
 const EXPECTED_FUNCTION_BODIES: Readonly<Record<string, string>> = {
+  promo_claim_events_command_kind_bind: "cc99c77c4a463784a9b5054d7a2026a8",
+  ledger_command_promo_claim: "522d7948139cca9fc8db58fc872d1b4a", ledger_command_promo_outcome: "80258a58969530a5b7e2a0ce8deff7d3", ledger_commands_promo_kinds_guard: "2ba8f0dcb843b978c1ef217d3b5d2c01",
+  promo_claim_events_definer_guard: "4831da7f6f3dd5b542e839d5ac942367", promo_claims_definer_guard: "c6ba48cd51537e4cbcb3dd973234c9b3",
   ledger_command_record_close_request: "c3e22a3422ba2a028ee31d36c912cde5", ledger_command_record_delivery: "037e78da881826027a484ab8832b892e",
   ledger_commands_evidence_kinds_guard: "c3bbcf98e77554f95b7b59dff4cb1310", ledger_evidence_records_guard: "9fa7b1d0d3102129218b026706a687e1",
   ledger_package_events_evidence_bind: "6d67c27c9721c2fe4335b445af0cc2f3",
@@ -361,6 +370,15 @@ export async function checkWalletInvariants(db: LedgerDb): Promise<WalletInvaria
         FROM ${S}.promo_claims c) z
       WHERE event_seq <> events OR state <> trail_state
       ORDER BY claim_id LIMIT $1`, row => ({ userId: row["user_id"], subjectId: row["claim_id"], detail: { state: text(row["state"]), trailState: text(row["trail_state"]), eventSeq: text(row["event_seq"]), events: text(row["events"]) } }));
+
+    // S12: every promo event cites an applied command of its own user and of the right KIND (seq 1 = promo_claim, later = promo_outcome).
+    // Re-derived without trusting the 0010 trigger, so a row written before 0010, or while the trigger was disabled, is reported.
+    await collect(q, into, "PROMO_EVENT_COMMAND_KIND_MISMATCH", `
+      SELECT e.event_id::text AS event_id, e.claim_id::text AS claim_id, e.user_id::text AS user_id, e.seq::int AS seq,
+             coalesce(c.command_kind, '') AS command_kind, coalesce(c.outcome, '') AS command_outcome
+      FROM ${S}.promo_claim_events e LEFT JOIN ${S}.ledger_commands c ON c.command_id = e.command_id AND c.user_id = e.user_id
+      WHERE c.command_id IS NULL OR c.outcome <> 'applied' OR c.command_kind <> CASE WHEN e.seq = 1 THEN 'promo_claim' ELSE 'promo_outcome' END
+      ORDER BY e.event_id LIMIT $1`, row => ({ userId: row["user_id"], subjectId: row["event_id"], detail: { claimId: text(row["claim_id"]), seq: text(row["seq"]), commandKind: text(row["command_kind"]), commandOutcome: text(row["command_outcome"]) } }));
 
     // D12: a registered synthetic grant source is a finding on any database that is not a disposable test database.
     await collect(q, into, "SYNTHETIC_GRANT_SOURCE_REGISTERED", `
