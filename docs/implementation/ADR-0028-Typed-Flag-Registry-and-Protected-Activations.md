@@ -165,3 +165,17 @@ F7 (the kill table) adds an additive migration with a tested non-destructive rol
 ## Sections appended by steps
 
 Each step of [Flags-Plan.md](Flags-Plan.md) appends its own section below and does not rewrite the decisions above.
+
+### F1: Registry v2 (implemented; no behaviour change)
+
+Files: `packages/shared/src/flags/types.ts` and `registry.ts` (new), `packages/shared/src/public.ts`, `packages/shared/tests/flags-registry.test.ts` (new). Starting commit `9cb552d`.
+
+- The registry defines the 13 existing flags with every D1 field. `featureDefaults` is now a frozen view derived from `FLAG_KEYS`, with the same keys, order and `false` values. A snapshot test compares its JSON with the text it produced on `main` before this step.
+- `STOREFRONT_IDS` is repeated in `packages/shared` because shared must not import `apps/web`. A test fails if it differs from the keys of `apps/web/src/brands`.
+- **Scope is left empty on purpose.** `brands` and `deployments` are `[]` for every flag except `identity.central_sso`. An empty scope means "not approved yet", so such a flag cannot open anywhere, and the founder scopes a flag in a PR of its own. `identity.central_sso` is `["vynvori"]` on `["preview"]` because the pinned staging canary in `server.ts` already fixes that scope (preview deployment, origin `https://staging.vynvori.com`). F2 turns the canary into its prerequisite.
+- **`requires` is empty everywhere**, meaning "none declared yet". No prerequisite was invented. F2 adds the canary predicate, and F4 adds the composition prerequisites.
+- **`evidence` is a proposal.** It cites only acceptance rows that exist in doc 20 (a test checks this), and the founder reviews the mapping at the first activation. Citing a row passes nothing.
+- `reviewBy` is `2027-06-30` for every flag, the review prompt proposed in the registry decisions log. It is not a business value.
+- `owner`, `kind` (all `launch-gate`) and `risk` follow the milestone that owns each flag in doc 15.
+- Nothing reads the registry yet. `parseServerConfig` and `publicConfig` behave as before, and the `VYNVORI_*` startup guard is untouched. Rollback: revert the PR.
+- The root `package.json` `scripts` field changed once: `test:m0` also runs `packages/shared/tests/flags-*.test.ts`, so this and later flag tests run in `npm test`. No dependency field changed.
