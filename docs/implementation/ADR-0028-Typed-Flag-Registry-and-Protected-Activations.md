@@ -202,6 +202,22 @@ F2 known limits recorded after security review:
 - **Kill-list typo.** A mistyped `FLAGS_KILL` key stops the app at startup (fail closed). A kill is therefore a two-step action, edit then redeploy, which matches decision 2 (a kill time of seconds to minutes).
 - **Isolation scan.** The client-isolation test checks direct imports from `"use client"` files, not chains of imports. `public.ts` imports only the pure registry data.
 
+### F3: Security gate, lifecycle checks and the `flags` command (implemented)
+
+Files: `scripts/security/audit-policy.mjs` and `scripts/tests/security-policy.test.mjs` (founder grant of 2026-12-04), `scripts/flags.mjs` and `scripts/tests/flags-cli.test.mjs` (new), root `package.json` (`scripts` field only: `flags`, and `flags-cli.test.mjs` added to `test:security-policy`). Starting commit `865ca7d`.
+
+- **Policy functions.** `audit-policy.mjs` gains two pure functions and no change to anything that was there. The existing `VYNVORI_*` false-only check is untouched and has a new regression test.
+  - `validateActivations({ rows, registry, storefronts, deployments, now })` returns violations, each with a code and a flag key and never row text: `ACTIVATION_ROW_MALFORMED`, `_UNKNOWN_FLAG`, `_UNKNOWN_BRAND`, `_UNKNOWN_DEPLOYMENT`, `_OUT_OF_SCOPE`, `_DECISION_MISSING`, `_EVIDENCE_MISSING`, `_EVIDENCE_INCOMPLETE`, `_NOTE_MISSING`, `_EXPIRES_REQUIRED`, `_EXPIRES_INVALID`, `_EXPIRED`, `_DUPLICATE`, `_PREREQUISITE_UNRESOLVED` and `_PREREQUISITE_UNKNOWN`. Bad inputs throw `FLAG_POLICY_INPUT` instead of passing.
+  - `validateFlagLifecycle({ registry, now })` fails a flag past its `reviewBy` with "review or remove this flag", and a malformed date with `FLAG_REVIEW_DATE_INVALID`.
+- **What counts as a decision.** `decision` must be exactly a founder message id (`cmsg_` plus 40 to 64 letters or digits, case-sensitive) or exactly `registry decisions log YYYY-MM-DD` with a real date. Free text, a short placeholder id or extra words fail. The check cannot prove that the message exists or that the founder wrote it; the founder's merge of the protected file is the real gate (D6).
+- **Evidence.** A row must list evidence, and its entries must together mention every acceptance row the registry requires for that flag. Mentioning a row passes nothing; the founder reads the evidence at merge.
+- **Prerequisites.** Every flag a row requires must have its own live row for the same brand and deployment. An expired row is not a live prerequisite.
+- **`npm run flags`** prints the status table from the committed snapshot. `explain <flag> --brand <id> --env <class>` lists the checks in D3 order, stops at the first failure and ends with the evaluator's own verdict. A test compares the explanation with the evaluator for every flag, brand and deployment, on the real registry and on synthetic registries with activations. `check` runs the activation rules, the lifecycle rule and a snapshot freshness test, and exits 1 on any violation. `snapshot` regenerates the snapshot and refuses when `CI=true`. The command reads no environment value and prints none. `status` warns and exits 1 when the committed snapshot is stale. The command compares real paths on startup, so a symlinked checkout path cannot make it exit 0 without running.
+- **Where the rules run.** `npm test` runs the synthetic-list tests in `security-policy.test.mjs` and runs `flags check` against the real files in `flags-cli.test.mjs`, so a bad activation row or an overdue flag fails CI. **`npm run security:audit` does not run them**, because wiring them into `scripts/security/run-audit.mjs` is outside this step's grant. Asking for that wiring is an open question for the founder.
+- **Not bounded.** `expires` has no upper limit, because a limit would be an invented value. The founder reads each date at merge.
+- **Date-based failure.** `reviewBy` is `2027-06-30` for every flag, so `npm test` starts failing on 2027-07-01 until each flag is reviewed or removed. That is the intended lifecycle rule (D5).
+- Rollback: revert the PR. No fingerprint, waiver or existing policy rule changed, and `security:audit` is unchanged.
+
 ### F4: Fold the ad-hoc switches into the registry (implemented)
 
 Files: `packages/shared/src/flags/registry.ts`, `evaluate.ts`, `effective.snapshot.json`, `packages/shared/src/server.ts`, `packages/shared/package.json` (one `exports` entry, `./flags`), `apps/web/src/studio/settings.ts`, `apps/web/src/server/composition-runtime.ts`, and the tests for each. Branch from `main`, not stacked on F3.
@@ -214,3 +230,8 @@ Files: `packages/shared/src/flags/registry.ts`, `evaluate.ts`, `effective.snapsh
 - **Mock isolation.** `studio/settings.ts` still imports no identity, database, commerce or provider code. It imports the flag evaluator, which reads the clock only for activation expiry, and the brand registry for the registered ids. The existing isolation test still passes unchanged.
 - **Test changes outside the F4 list.** `composition-config.test.ts` is rewritten around synthetic activation rows, `studio-settings.test.ts` replaces its "no flag exists for the mock" assertion with "the mock is a registry dev flag with one opener", and `flags-registry.test.ts` and `flags-evaluate.test.ts` now expect 16 keys.
 - Rollback: revert the PR. The three retired environment switches work again as before, and the registry returns to 13 flags.
+
+F4 known limits recorded after security review:
+- **Expiry governs rows only.** The `studio.mock` environment opener (`M6A_STUDIO_MOCK=true`) is not subject to a row's `expires`. It is limited to non-hosted runs (`local` and `ci`) and to brands that are not launch-approved, so it cannot open on any deployment.
+- **A leftover retired key stops the app.** If `M3_COMPOSITION_ENABLED` or `M3_COMPOSITION_UPLOADS` is defined in any environment, `parseServerConfig` throws at startup. That fails closed but takes the whole app down, not only composition. The founder confirmed on 2026-12-04 that no Vercel project sets them.
+- **Stale comment in `.env.example`.** The scan adapter line still names the two retired switches. F5 corrects it under the founder's grant (comments only).
