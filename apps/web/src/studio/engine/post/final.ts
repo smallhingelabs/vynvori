@@ -146,8 +146,6 @@ const refusalFor = (code: CustomerErrorCode | null): Outcome => {
   return known ? reject(code as "QUOTE_STALE", REFUSALS[code as CustomerErrorCode] ?? "Nothing was held.") : reject("QUOTE_STALE", REFUSALS.QUOTE_STALE ?? "Nothing was held.");
 };
 
-const attemptKindOf = (record: ProjectRecord): FinalAttemptKind => (record.bundle?.state === "closed" ? "later_revision" : "first_final");
-
 export function authorizeFinal(ctx: EngineContext, record: ProjectRecord, command: Readonly<{ quoteId: string }>): Outcome {
   const bundle = record.bundle, stored = record.finish.finalQuote;
   if (!bundle) return reject("WRONG_STAGE", "Ask for the final quote before confirming it.");

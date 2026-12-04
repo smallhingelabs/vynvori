@@ -21,7 +21,7 @@ import { authorizePromo, quotePromo } from "./promo";
 import { authorizeBundle } from "./post/authorize";
 import { openCase } from "./post/cases";
 import { advanceFinal, authorizeFinal, quoteFinal, requestQuotedRevision } from "./post/final";
-import { saveVersion, useVersion } from "./post/history";
+import { saveVersion, chooseVersion } from "./post/history";
 import { advanceOperation } from "./post/outcomes";
 import { advanceRefinement, authorizeRefinement, restoreRefinement, skipRefinement } from "./post/refinements";
 import { applyRevocation } from "./post/revocation";
@@ -104,7 +104,7 @@ export function createStudioEngine(options: StudioEngineOptions = {}): StudioEng
       case "restore_refinement": return restoreRefinement(ctx, record, { slot: command.slot });
       case "quote_final": return quoteFinal(ctx, record, { sourceVersionId: command.sourceVersionId, tier: command.tier });
       case "authorize_final": return authorizeFinal(ctx, record, { quoteId: command.quoteId });
-      case "use_version": return useVersion(ctx, record, { versionId: command.versionId });
+      case "use_version": return chooseVersion(ctx, record, { versionId: command.versionId });
       case "save_version": return saveVersion(ctx, record, { versionId: command.versionId });
       case "request_quoted_revision": return requestQuotedRevision(ctx, record, { versionId: command.versionId });
       case "open_case": return openCase(ctx, record, { caseKind: command.caseKind, versionId: command.versionId });

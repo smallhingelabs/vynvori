@@ -282,7 +282,7 @@ test("final delivered (CF-24): the package closes, unused slots are forfeited wi
   assert.equal(finalOpOf(result.screen).receipt.kind, "reserved", "held while it runs");
   assert.equal(stateOf(result.screen), "closure_pending", "the package waits for the final to be stored (Plane C)");
   assert.ok(!result.screen.availableActions.includes("authorize_final"));
-  let screen = await drive(engine, state, operationId, 3);
+  const screen = await drive(engine, state, operationId, 3);
   assert.equal(finalOpOf(screen).state, "delivered");
   assert.equal(finalOpOf(screen).receipt.kind, "settled");
   assert.equal(stateOf(screen), "closed"); assert.deepEqual(slotsOf(screen).map(slot => slot.state), ["forfeited", "forfeited"]);
@@ -461,7 +461,7 @@ test("use and save (CF-24): non-financial, idempotent, and touch no receipt, slo
   const item = (at(used.screen, "history") as { versionId: string; saved: boolean }[]).find(entry => entry.versionId === finalId);
   assert.equal(item?.saved, true, "using a version also keeps it");
   assert.equal(canonicalJson(financials(used.screen)), money); assert.equal(stateOf(used.screen), "closed");
-  assert.equal(used.screen.stage === "project_next_action" || used.screen.stage === "final_review", true);
+  assert.equal(used.screen.stage, "final_review", "the next action is a record stage; the screen still shows the stored final");
   assert.equal(good(await run(engine, state.actor, state.projectId, { kind: "use_version", expectedRevision: used.revision, versionId: finalId }), "use again").revision, used.revision);
   bad(await run(engine, state.actor, state.projectId, { kind: "use_version", expectedRevision: used.revision, versionId: "mock-version-final" }), "NOT_FOUND", "an unknown version");
   bad(await run(engine, actorFor("owner-bbbbbbbb"), state.projectId, { kind: "save_version", expectedRevision: used.revision, versionId: conceptId }), "NOT_FOUND", "another owner");

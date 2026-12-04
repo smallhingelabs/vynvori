@@ -64,7 +64,7 @@ function afterChoice(record: ProjectRecord, version: KnownVersion): ProjectRecor
 }
 
 /** Use: make one stored version the customer's active version. A non-financial choice; the active version is never a refund, an export or a print approval. */
-export function useVersion(_ctx: EngineContext, record: ProjectRecord, command: Readonly<{ versionId: string }>): Outcome {
+export function chooseVersion(_ctx: EngineContext, record: ProjectRecord, command: Readonly<{ versionId: string }>): Outcome {
   const version = findVersion(record, command.versionId);
   if (!version) return reject("NOT_FOUND", "Unknown version.");
   const { finish } = record;
