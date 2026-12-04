@@ -10,6 +10,11 @@ import "server-only";
 // ownerKey of the session }: neither ever comes from a header, a body, a query or a path. GET routes call only the engine's read paths and
 // start nothing. Nothing here logs.
 //
+// SM3b adds the post-authorization routes on the same boundary: bundle authorize, the two included refinements (authorize, skip, restore),
+// select and use of a version, the final quote and authorize, customer cases, the read of one case and one operation, and the mock-only
+// `advance`. A path segment that names a slot or a version becomes a command field; the body may not name it as well. The status route also
+// accepts the read-only finish views. Every one of them is closed, guarded, owner-scoped and idempotent exactly like the SM3a routes.
+//
 // The mock imports no identity, database, commerce, Medusa, provider or storage code (tests/studio-isolation.test.ts follows the import
 // closure of this file). State is per process; the mock is local and CI only.
 import { activeBrand } from "../brands";
@@ -32,18 +37,33 @@ type BrandLike = Readonly<{ id: string; seo: Readonly<{ launchApproved: boolean 
 
 export const STUDIO_MOCK_OPERATIONS = [
   "config", "session", "createDraft", "saveBrief", "status", "directorPlans", "planApproval", "offers", "promoQuote", "promoAuthorize", "bundleQuote",
+  // SM3b
+  "bundleAuthorize", "refinementAuthorize", "refinementSkip", "refinementRestore", "versionSelect", "versionUse", "finalQuote", "finalAuthorize",
+  "openCase", "caseView", "operationView", "advance",
 ] as const;
 export type StudioMockOperation = (typeof STUDIO_MOCK_OPERATIONS)[number];
 
 /** The engine command each mutating project route runs. The route decides the kind; the body never does. */
 const PROJECT_COMMANDS = Object.freeze({
   saveBrief: "save_brief", directorPlans: "start_director", planApproval: "approve_plan", promoQuote: "quote_promo", promoAuthorize: "authorize_promo", bundleQuote: "quote_bundle",
+  // SM3b. `advance` is mock-only: it moves one named operation of this owner's project one step along its script.
+  bundleAuthorize: "authorize_bundle", finalQuote: "quote_final", finalAuthorize: "authorize_final", openCase: "open_case", advance: "advance",
 } as const);
 type ProjectCommandOperation = keyof typeof PROJECT_COMMANDS;
 
+/** SM3b: the mutating routes whose path names a slot or a version. The path decides that field; the body may not name it. */
+const PATH_COMMANDS = Object.freeze({
+  refinementAuthorize: { kind: "authorize_refinement", field: "slot" }, refinementSkip: { kind: "skip_refinement", field: "slot" },
+  refinementRestore: { kind: "restore_refinement", field: "slot" }, versionSelect: { kind: "select_version", field: "versionId" },
+  versionUse: { kind: "use_version", field: "versionId" },
+} as const);
+type PathCommandOperation = keyof typeof PATH_COMMANDS;
+
 /** Same shape as a record id in studio/scope.ts. Anything else cannot name a project and is the uniform 404. */
 const PROJECT_ID_PATTERN = /^[A-Za-z0-9_-]{1,96}$/;
-const STATUS_VIEWS = ["brief_review", "director_review"] as const;
+const STATUS_VIEWS = ["brief_review", "director_review", "concepts", "refinement_1", "refinement_2", "final", "history"] as const;
+/** The two included refinement slots. Any other path segment cannot name a slot and is the uniform 404. */
+const SLOT_SEGMENTS: Readonly<Record<string, 1 | 2>> = Object.freeze({ "1": 1, "2": 2 });
 
 export type StudioMockRuntime = Readonly<{
   open: boolean;
@@ -155,6 +175,50 @@ export function createStudioMockRuntime(env: Env, brand: BrandLike, options: Stu
     return engineResponse(await engineFor(session.scenarioId).execute(actorFor(session), { projectId }, command));
   }
 
+  /** The slot or version a path segment names, or null when the segment cannot name one (the uniform 404). */
+  const pathValueOf = (field: "slot" | "versionId", params: Readonly<Record<string, string>>): 1 | 2 | string | null => {
+    if (field === "slot") return typeof params.slot === "string" && Object.hasOwn(SLOT_SEGMENTS, params.slot) ? SLOT_SEGMENTS[params.slot]! : null;
+    return typeof params.version === "string" && PROJECT_ID_PATTERN.test(params.version) ? params.version : null;
+  };
+
+  /**
+   * SM3b: a mutating project route whose path names a slot or a version. The guard and the body checks run first (none of them depends on
+   * whether the project, slot or version exists); a body that names the path's field itself is refused, so the path is the only source.
+   */
+  async function pathCommand(operation: PathCommandOperation, request: Request, params: Readonly<Record<string, string>>): Promise<Response> {
+    guardMutation(request);
+    queryOf(request);
+    const { kind, field } = PATH_COMMANDS[operation], key = idempotencyKeyOf(request), body = await readJsonObject(request);
+    if (Object.hasOwn(body, field)) throw new StudioGuardError("INVALID_REQUEST");
+    const value = pathValueOf(field, params), { session } = sessionOf(request), projectId = projectIdOf(params);
+    if (!session || !projectId || value === null) return notFound();
+    const command = commandFrom(kind, key, { ...body, [field]: value });
+    return engineResponse(await engineFor(session.scenarioId).execute(actorFor(session), { projectId }, command));
+  }
+
+  /**
+   * SM3b: GET one customer case or one operation of the owner's project. Read-only: it builds the current screen and returns only the item's
+   * customer-safe projection (SupportCaseViewV1; PublicOperationV3 or the refinement slot that names it). An unknown item is the uniform 404.
+   */
+  async function readItem(operation: "caseView" | "operationView", request: Request, params: Readonly<Record<string, string>>): Promise<Response> {
+    guardRead(request);
+    queryOf(request);
+    const raw = operation === "caseView" ? params.caseId : params.opId, itemId = typeof raw === "string" && PROJECT_ID_PATTERN.test(raw) ? raw : null;
+    const { session } = sessionOf(request), projectId = projectIdOf(params);
+    if (!session || !projectId || !itemId) return notFound();
+    const result = await engineFor(session.scenarioId).screen(actorFor(session), projectId);
+    if (!result.ok) return engineResponse(result);
+    const base = { projectId: result.projectId, revision: result.revision };
+    if (operation === "caseView") {
+      const found = result.screen.supportCases.find(item => item.caseId === itemId);
+      return found ? jsonResponse({ ...base, case: found }) : notFound();
+    }
+    const status = result.screen.status;
+    const found = status?.customerOperations.find(item => item.operationId === itemId) ?? null;
+    const slot = status?.refinements.find(item => "operationId" in item && item.operationId === itemId) ?? null;
+    return found || slot ? jsonResponse({ ...base, operation: found, refinement: slot }) : notFound();
+  }
+
   /** GET status and GET offers. Read paths only: they build a screen from the stored record and change nothing. */
   async function read(operation: "status" | "offers", request: Request, params: Readonly<Record<string, string>>): Promise<Response> {
     guardRead(request);
@@ -175,7 +239,11 @@ export function createStudioMockRuntime(env: Env, brand: BrandLike, options: Stu
       case "createDraft": return createDraft(request);
       case "status": case "offers": return read(operation, request, params);
       case "saveBrief": case "directorPlans": case "planApproval": case "promoQuote": case "promoAuthorize": case "bundleQuote":
+      case "bundleAuthorize": case "finalQuote": case "finalAuthorize": case "openCase": case "advance":
         return projectCommand(operation, request, params);
+      case "refinementAuthorize": case "refinementSkip": case "refinementRestore": case "versionSelect": case "versionUse":
+        return pathCommand(operation, request, params);
+      case "caseView": case "operationView": return readItem(operation, request, params);
       default: return notFound();
     }
   }
