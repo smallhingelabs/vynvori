@@ -21,7 +21,14 @@ import { SupportCaseKindV1Schema, SupportCaseStateV1Schema, SupportPolicyVersion
 const PositiveIntSchema = z.number().int().min(1).max(2_147_483_647);
 /** One below the integer maximum, because the SQL is asked for one extra row to learn whether the page was cut. A page size has no default here. */
 const PageLimitSchema = z.number().int().min(1).max(2_147_483_646);
-const InstantSchema = z.date().refine(value => !Number.isNaN(value.getTime()), "invalid date");
+/**
+ * An instant is a Date (millisecond precision) or an ISO-8601 string with an explicit zone and up to six fractional digits. The database keeps
+ * microseconds, so a caller that holds a stored timestamp (a case `createdAt`) must pass the STRING: a Date would truncate it and could land
+ * before the approval it should see. The string is passed to the database as text and cast there.
+ */
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/;
+const InstantSchema = z.union([z.date().refine(value => !Number.isNaN(value.getTime()), "invalid date"), z.string().regex(ISO_INSTANT).refine(value => !Number.isNaN(Date.parse(value)), "invalid date")]);
+const instantText = (value: Date | string) => (typeof value === "string" ? value : value.toISOString());
 /** A database "data exception" (class 22: bad value, out of range) is the caller's malformed input; anything else is an outage. */
 const isMalformed = (error: unknown) => /^22/.test(String((error as { code?: unknown }).code ?? ""));
 
@@ -46,11 +53,11 @@ const AtSchema = z.object({ at: InstantSchema }).strict();
  * the latest decision was a withdrawal. `inForce: false` is the normal closed state, not an error: the caller must treat it as "no deadline, no
  * on-time claim, capability closed". Every number in `policy` may be `null` (unset), and a null number keeps the thing it governs closed.
  */
-export async function getPolicyInForce(db: Pool, input: { readonly at: Date }): Promise<PolicyInForceResult> {
+export async function getPolicyInForce(db: Pool, input: { readonly at: Date | string }): Promise<PolicyInForceResult> {
   const parsed = AtSchema.safeParse(input);
   if (!parsed.success) return fail("INVALID_REQUEST");
   try {
-    const result = await db.query<{ r: unknown }>("SELECT vynvori_support.support_policy_in_force($1::timestamptz) AS r", [parsed.data.at]);
+    const result = await db.query<{ r: unknown }>("SELECT vynvori_support.support_policy_in_force($1::timestamptz) AS r", [instantText(parsed.data.at)]);
     const row = InForceRowSchema.safeParse(result.rows[0]?.r);
     if (!row.success) return fail("UNAVAILABLE");
     if (!row.data.inForce) return Object.freeze({ ok: true as const, inForce: false as const });
@@ -92,10 +99,10 @@ const DEADLINE_SQL = `SELECT d_case_id AS case_id, d_storefront_id AS storefront
   CASE WHEN d_met_at IS NULL THEN NULL ELSE vynvori_support.support_ts(d_met_at) END AS met_at, d_status AS status
   FROM vynvori_support.support_case_deadlines($1::timestamptz, $2::uuid, $3::text, $4::boolean, $5::integer)`;
 
-type DeadlineQuery = { readonly asOf: Date; readonly caseId: string | null; readonly storefrontId: string | null; readonly overdueOnly: boolean; readonly rowLimit: number };
+type DeadlineQuery = { readonly asOf: Date | string; readonly caseId: string | null; readonly storefrontId: string | null; readonly overdueOnly: boolean; readonly rowLimit: number };
 async function readDeadlines(db: Pool, query: DeadlineQuery): Promise<{ readonly rows: readonly CaseDeadline[] } | { readonly code: PolicyReadCode }> {
   try {
-    const result = await db.query<Record<string, unknown>>(DEADLINE_SQL, [query.asOf, query.caseId, query.storefrontId, query.overdueOnly, query.rowLimit]);
+    const result = await db.query<Record<string, unknown>>(DEADLINE_SQL, [instantText(query.asOf), query.caseId, query.storefrontId, query.overdueOnly, query.rowLimit]);
     const rows: CaseDeadline[] = [];
     for (const raw of result.rows) {
       const parsed = DeadlineRowSchema.safeParse(raw);
@@ -118,7 +125,7 @@ export type CaseDeadlinesResult = { readonly ok: true; readonly deadlines: reado
  * bound version leaves these numbers unset), so it has no deadline and nothing may call it on time or late. A system read with NO authorization:
  * a staff or customer surface must authorize first (SA10), and the customer never sees a deadline.
  */
-export async function getCaseDeadlines(db: Pool, input: { readonly caseId: string; readonly asOf: Date }): Promise<CaseDeadlinesResult> {
+export async function getCaseDeadlines(db: Pool, input: { readonly caseId: string; readonly asOf: Date | string }): Promise<CaseDeadlinesResult> {
   const parsed = CaseDeadlinesSchema.safeParse(input);
   if (!parsed.success) return fail("INVALID_REQUEST");
   const read = await readDeadlines(db, { asOf: parsed.data.asOf, caseId: parsed.data.caseId, storefrontId: null, overdueOnly: false, rowLimit: SUPPORT_DEADLINE_KINDS.length });
@@ -141,5 +148,5 @@ export async function findOverdueCases(db: Pool, input: FindOverdueInput): Promi
   const { asOf, limit, storefrontId } = parsed.data;
   const read = await readDeadlines(db, { asOf, caseId: null, storefrontId, overdueOnly: true, rowLimit: limit + 1 });
   if (!("rows" in read)) return fail(read.code);
-  return Object.freeze({ ok: true as const, asOf: asOf.toISOString(), truncated: read.rows.length > limit, overdue: Object.freeze(read.rows.slice(0, limit)) });
+  return Object.freeze({ ok: true as const, asOf: instantText(asOf), truncated: read.rows.length > limit, overdue: Object.freeze(read.rows.slice(0, limit)) });
 }

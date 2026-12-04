@@ -106,6 +106,10 @@ BEGIN
   IF v_prev_at IS NOT NULL AND NEW.decided_at < v_prev_at THEN
     RAISE EXCEPTION 'approval time must not go backwards' USING ERRCODE = 'check_violation';
   END IF;
+  -- decided_at is the database clock of THIS statement: never back-dated to rebind a case, never future-dated to brick the chain.
+  IF NEW.decided_at < pg_catalog.statement_timestamp() OR NEW.decided_at > pg_catalog.clock_timestamp() THEN
+    RAISE EXCEPTION 'approval time must be the time of this statement' USING ERRCODE = 'check_violation';
+  END IF;
   IF NEW.action = 'approve' THEN
     SELECT (v.max_hold_seconds IS NOT NULL OR v.first_response_seconds IS NOT NULL OR v.remedy_decision_seconds IS NOT NULL
          OR v.remedy_execution_seconds IS NOT NULL OR v.step_up_max_age_seconds IS NOT NULL OR v.two_person_threshold_units IS NOT NULL
@@ -119,7 +123,7 @@ BEGIN
       RAISE EXCEPTION 'this policy version is already in force' USING ERRCODE = 'check_violation';
     END IF;
   ELSE
-    IF NOT (v_prev_action = 'approve' AND v_prev_version = NEW.policy_version) THEN
+    IF v_prev_action IS DISTINCT FROM 'approve' OR v_prev_version IS DISTINCT FROM NEW.policy_version THEN -- NULL-safe: a withdrawal can never be the first row
       RAISE EXCEPTION 'only the policy version in force can be withdrawn' USING ERRCODE = 'check_violation';
     END IF;
   END IF;
@@ -180,8 +184,8 @@ END
 $fn$;
 
 -- Records one approval or withdrawal and returns its sequence number. Idempotent on approval_id: the same arguments again return the
--- same number; a different payload under the same id raises unique_violation. Two concurrent decisions cannot both take the next
--- number: the loser fails loudly (unique_violation) and the operator retries; nothing is silently reordered.
+-- same number; a different payload under the same id raises unique_violation. Decisions are serialised by a table lock on support_cases
+-- (see below); if two still collide the loser fails loudly and the operator retries; nothing is silently reordered. Run in autocommit.
 CREATE FUNCTION vynvori_support.support_policy_decide(p_approval_id uuid, p_policy_version text, p_action text, p_actor_ref text, p_reason_code text)
 RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
@@ -191,6 +195,9 @@ BEGIN
   IF p_approval_id IS NULL OR p_policy_version IS NULL OR p_action IS NULL OR p_actor_ref IS NULL OR p_reason_code IS NULL OR p_action NOT IN ('approve','withdraw') THEN
     RAISE EXCEPTION 'every argument is required and the action is approve or withdraw' USING ERRCODE = 'invalid_parameter_value';
   END IF;
+  -- Commit-order guard: wait for every in-flight case write and hold new ones until this transaction ends, so decided_at (the insert time) is
+  -- also after the creation of every case that could not yet see this decision. It also serialises concurrent decisions. Run it in autocommit.
+  LOCK TABLE vynvori_support.support_cases IN SHARE ROW EXCLUSIVE MODE;
   SELECT * INTO v_existing FROM vynvori_support.policy_approvals a WHERE a.approval_id = p_approval_id;
   IF FOUND THEN
     IF v_existing.policy_version = p_policy_version AND v_existing.action = p_action AND v_existing.approved_by = p_actor_ref AND v_existing.reason_code = p_reason_code THEN
@@ -310,7 +317,7 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fn$
   UNION ALL
   SELECT o.approval_id::text, 'approve_is_not_a_repeat' FROM o WHERE o.action = 'approve' AND o.prev_action = 'approve' AND o.prev_version = o.policy_version
   UNION ALL
-  SELECT o.approval_id::text, 'withdraw_matches_version_in_force' FROM o WHERE o.action = 'withdraw' AND NOT (o.prev_action = 'approve' AND o.prev_version = o.policy_version)
+  SELECT o.approval_id::text, 'withdraw_matches_version_in_force' FROM o WHERE o.action = 'withdraw' AND NOT COALESCE(o.prev_action = 'approve' AND o.prev_version = o.policy_version, false)
 $fn$;
 
 -- Everything that reads a table, runs a trigger or decides is revoked from PUBLIC. EXECUTE on support_policy_in_force is granted by the

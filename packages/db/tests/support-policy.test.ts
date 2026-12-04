@@ -35,7 +35,7 @@ const CREATE_ARGS = "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12";
 type Numbers = Partial<Record<(typeof NUMERIC_COLUMNS)[number], number>>;
 const createArgs = (version: string, numbers: Numbers, actor = "founder-synthetic") => [version, ...NUMERIC_COLUMNS.map(column => numbers[column] ?? null), actor];
 /** State shared by the order-dependent sub-tests of the Postgres test (they walk ONE approval chain on purpose). */
-const ctx: { noPolicyCases: string[]; gapCases: string[]; b: string; h: string } = { noPolicyCases: [], gapCases: [], b: "", h: "" };
+const ctx: { noPolicyCases: string[]; gapCases: string[]; guardCases: string[]; b: string; h: string } = { noPolicyCases: [], gapCases: [], guardCases: [], b: "", h: "" };
 
 // ---- pure: the migration, the contract and the library ----------------------------------------------------------------------------------
 
@@ -131,7 +131,12 @@ test("library: malformed input is refused before any SQL; the clock, the limit a
     assert.deepEqual(await findOverdueCases(pool, input as never), { ok: false, code: "INVALID_REQUEST" }, JSON.stringify(input));
   for (const input of [undefined, {}, { caseId: CASE_ID }, { asOf }, { caseId: "not-a-uuid", asOf }, { caseId: CASE_ID, asOf, extra: 1 }])
     assert.deepEqual(await getCaseDeadlines(pool, input as never), { ok: false, code: "INVALID_REQUEST" });
+  for (const text of ["2026-01-01", "2026-01-01T02:00:00", "2026-01-01 02:00:00Z", "2026-13-01T02:00:00Z", "2026-01-01T02:00:00.1234567Z", "now"])
+    assert.deepEqual(await getPolicyInForce(pool, { at: text }), { ok: false, code: "INVALID_REQUEST" }, text);
   assert.equal(calls.length, 0, "no SQL ran for any malformed input");
+  const micro = fake(() => [{ r: { inForce: false } }]);
+  await getPolicyInForce(micro.pool, { at: "2026-01-01T02:00:00.123456Z" });
+  assert.deepEqual(micro.calls[0]!.values, ["2026-01-01T02:00:00.123456Z"], "a stored microsecond instant reaches the database untruncated");
 });
 
 test("library: the finder asks for one extra row, reports truncation, returns frozen results and never passes a default clock or limit", async () => {
@@ -140,14 +145,14 @@ test("library: the finder asks for one extra row, reports truncation, returns fr
   const asOf = new Date("2026-01-01T02:00:00Z");
   const cut = await findOverdueCases(pool, { asOf, limit: 2 });
   assert.ok(cut.ok && cut.truncated && cut.overdue.length === 2 && cut.asOf === asOf.toISOString());
-  assert.deepEqual(calls[0]!.values, [asOf, null, null, true, 3], "limit + 1 rows are requested; overdue only; no case; no storefront");
+  assert.deepEqual(calls[0]!.values, [asOf.toISOString(), null, null, true, 3], "limit + 1 rows are requested; overdue only; no case; no storefront");
   assert.ok(Object.isFrozen(cut) && Object.isFrozen(cut.overdue) && Object.isFrozen(cut.overdue[0]));
   const whole = await findOverdueCases(pool, { asOf, limit: 3, storefrontId: STORE });
   assert.ok(whole.ok && !whole.truncated && whole.overdue.length === 3);
-  assert.deepEqual(calls[1]!.values, [asOf, null, STORE, true, 4]);
+  assert.deepEqual(calls[1]!.values, [asOf.toISOString(), null, STORE, true, 4]);
   const one = await getCaseDeadlines(pool, { caseId: CASE_ID, asOf });
   assert.ok(one.ok && one.deadlines.length === 3);
-  assert.deepEqual(calls[2]!.values, [asOf, CASE_ID, null, false, SUPPORT_DEADLINE_KINDS.length]);
+  assert.deepEqual(calls[2]!.values, [asOf.toISOString(), CASE_ID, null, false, SUPPORT_DEADLINE_KINDS.length]);
   assert.match(calls[0]!.text, /FROM vynvori_support\.support_case_deadlines\(/);
   assert.ok(!/INSERT|UPDATE|DELETE/i.test(calls[0]!.text), "a SELECT of one report function");
 });
@@ -288,6 +293,18 @@ test("0004 policy: journal, empty tables, definer set, privileges, approval stat
       assert.equal(await scalar("SELECT count(*)::int FROM vynvori_support.policy_approvals"), 0, "every refusal left no approval");
     });
 
+    await t.test("a withdrawal can never be the first approval row, and an approval time can only be the time of its own statement", async () => {
+      await assert.rejects(decide(randomUUID(), "syn-v1", "withdraw"), sqlMessage(/only the policy version in force can be withdrawn/), "nothing is in force to withdraw on an empty chain");
+      assert.equal(await scalar("SELECT count(*)::int FROM vynvori_support.policy_approvals"), 0);
+      // Even the function owner cannot back-date or future-date a row (the chain check compares with the statement clock).
+      await admin.query("ALTER TABLE vynvori_support.policy_approvals DISABLE TRIGGER policy_approvals_write_guard");
+      try {
+        for (const at of ["now() - interval '1 hour'", "now() + interval '10 years'"])
+          await assert.rejects(admin.query(`INSERT INTO vynvori_support.policy_approvals(approval_id, approval_seq, policy_version, action, approved_by, reason_code, decided_at) VALUES (gen_random_uuid(),1,'syn-v1','approve','owner','founder_decision',${at})`), sqlMessage(/time of this statement/), at);
+      } finally { await admin.query("ALTER TABLE vynvori_support.policy_approvals ENABLE ALWAYS TRIGGER policy_approvals_write_guard"); }
+      assert.equal(await scalar("SELECT count(*)::int FROM vynvori_support.policy_approvals"), 0);
+    });
+
     await t.test("the approval chain is a state machine: approve, replay, conflict, repeat refused, withdraw only the version in force, nothing older resurrects; time is database time", async () => {
       assert.equal(await decide(ids.a1, "syn-v1", "approve"), 1);
       assert.equal(await decide(ids.a1, "syn-v1", "approve"), 1, "a replay converges on the same number");
@@ -329,6 +346,37 @@ test("0004 policy: journal, empty tables, definer set, privileges, approval stat
       await assert.rejects(admin.query("SET LOCAL session_replication_role = replica; UPDATE vynvori_support.policy_approvals SET action = 'withdraw' WHERE approval_seq = 3"), sqlMessage(/append-only/), "replica mode does not silence the guards");
     });
 
+    await t.test("commit-order guard: a decision waits for in-flight case writes and holds new ones until it ends, so no case binds to an approval it could not see", async () => {
+      const { pool: locker } = await supportPool("policy", "standard");
+      const known = new Set((await admin.query("SELECT case_id FROM vynvori_support.support_cases")).rows.map(row => String((row as Row).case_id)));
+      const settled = (promise: Promise<unknown>) => Promise.race([promise.then(() => true, () => true), sleep(400).then(() => false)]);
+      try {
+        // (1) an open case write holds the decision back (a replay of an existing decision takes the same lock before it reads, and writes nothing)
+        const holder = await locker.connect();
+        try {
+          await holder.query("BEGIN");
+          await holder.query("SELECT vynvori_support.support_case_open_system($1,$2,'provider_unknown','unknown_hold',$3,$4,NULL,NULL,'ledger-observer')", [customer, STORE, "hold-" + randomUUID().slice(0, 8), "op-" + randomUUID().slice(0, 8)]);
+          const waiting = decide(ids.a1, "syn-v1", "approve");
+          assert.equal(await settled(waiting), false, "the decision waits while a case write is open");
+          await holder.query("COMMIT");
+          assert.equal(await waiting, 1, "then it completes (here: converges on the existing decision)");
+        } finally { holder.release(); }
+        // (2) an open decision holds new case writes back
+        const decider = await locker.connect();
+        try {
+          await decider.query("BEGIN");
+          await decider.query("SELECT vynvori_support.support_policy_decide($1,'syn-v1','approve','founder-synthetic','founder_decision')", [ids.a1]);
+          const blocked = openCustomer();
+          assert.equal(await settled(blocked), false, "a new case waits while a decision is open");
+          await decider.query("COMMIT");
+          await blocked;
+        } finally { decider.release(); }
+      } finally { await locker.end().catch(() => undefined); }
+      ctx.guardCases = (await admin.query("SELECT case_id FROM vynvori_support.support_cases")).rows.map(row => String((row as Row).case_id)).filter(id => !known.has(id));
+      assert.equal(ctx.guardCases.length, 2, "the two cases this test opened");
+      assert.deepEqual(await caseInvariants(), []);
+    });
+
     await t.test("deadlines come only from the version bound at the case's creation: none before an approval or in a withdrawn gap, a later version never rewrites an earlier case, the staff-only kind has no first-response clock", async () => {
       for (const caseId of [...ctx.noPolicyCases, ...ctx.gapCases]) assert.deepEqual(await deadlines(caseId, soon(400 * 24 * 3_600_000)), [], "opened with no approved policy in force");
       const b = await openCustomer(), h = await openHold();
@@ -352,7 +400,7 @@ test("0004 policy: journal, empty tables, definer set, privileges, approval stat
       assert.deepEqual((await deadlines(b.caseId, new Date(Date.parse(bd[0]!.dueAt) + 5))).map(row => row.status), ["overdue"], "just after it");
       const report = await findOverdueCases(monitor!, { asOf: ninety, limit: 10 });
       assert.ok(report.ok && !report.truncated);
-      assert.deepEqual(report.overdue.map(row => [row.caseId, row.deadlineKind]).sort(), [[b.caseId, "first_response"], [h.caseId, "first_response"]].sort(), "only unmet, past-due clocks; none of the no-policy cases");
+      assert.deepEqual(report.overdue.map(row => [row.caseId, row.deadlineKind]).sort(), [[b.caseId, "first_response"], [h.caseId, "first_response"], ...ctx.guardCases.map(id => [id, "first_response"])].sort(), "only unmet, past-due clocks; none of the no-policy cases");
       assert.ok(report.overdue.every(row => row.status === "overdue" && row.policyVersion === "syn-v1" && row.storefrontId === STORE));
       assert.ok(report.overdue.every((row, index, rows) => index === 0 || rows[index - 1]!.dueAt <= row.dueAt), "oldest due first");
       assert.ok(!JSON.stringify(report).includes(customer), "the report names no owner");
