@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { LICENSED_FONTS, SYNTHETIC_PREVIEW_PROFILE } from "@vynvori/contracts";
-import { publicConfig } from "@vynvori/shared/public";
+import { featureDefaults } from "@vynvori/shared/public";
 import { unconfiguredScanPort, isScanPortConfigured } from "@vynvori/commerce/composition";
 import { activeBrand, resolveBrand } from "../src/brands";
 import { compositionSettings, editorCapabilities, scanPortFor, serviceConfigFor, uploadLimitsFor } from "../src/server/composition-runtime";
@@ -17,7 +17,7 @@ test("composition API and uploads are closed by default and never enabled in pro
   assert.equal(compositionSettings({}).enabled, false);
   assert.equal(compositionSettings({ M3_COMPOSITION_ENABLED: "true" }).enabled, false, "needs the identity canary");
   assert.equal(compositionSettings({ M3_COMPOSITION_ENABLED: "true", VERCEL_ENV: "production" }).enabled, false);
-  assert.equal(publicConfig.features["assets.production_uploads"], false);
+  assert.equal(featureDefaults["assets.production_uploads"], false);
   assert.equal(SYNTHETIC_PREVIEW_PROFILE.printReleaseEligible, false);
 });
 test("flag-off state: the editor UI offers no artwork upload under any default or partial configuration", () => {
@@ -39,7 +39,7 @@ test("M3_LIMIT_* variables alone never enable uploads or hand the editor any lim
   assert.equal(uploadLimitsFor({ ...SYNTHETIC_LIMIT_ENV, M3_LIMIT_IMAGE_MAX_PIXELS: undefined }), null, "one unset key closes the editor limits");
   assert.equal(uploadLimitsFor({ ...SYNTHETIC_LIMIT_ENV, M3_LIMIT_IMAGE_MAX_BYTES: "26214401" }), null, "above the structural ceiling is invalid");
   assert.deepEqual(uploadLimitsFor(SYNTHETIC_LIMIT_ENV), { maxBytes: 13, maxPixels: 14, maxSidePx: 15 });
-  assert.equal(publicConfig.features["assets.production_uploads"], false);
+  assert.equal(featureDefaults["assets.production_uploads"], false);
 });
 
 test("C4 service configuration: rate policies and the live-guest cap come only from M3_LIMIT_*; nothing is defaulted and each gap closes just its own operation", () => {
@@ -70,7 +70,7 @@ test("C5: without M3_SCAN_ADAPTER (M3-F2b) the runtime always wires unconfigured
   assert.deepEqual([serviceConfigFor({}, true).scanTimeoutMs, serviceConfigFor({}, true).scanLeaseMs], [undefined, undefined], "unset closes scanning; no default");
   const inverted = serviceConfigFor({ ...SYNTHETIC_FULL_ENV, M3_LIMIT_SCAN_LEASE_SECONDS: "18" }, true);
   assert.deepEqual([inverted.scanTimeoutMs, inverted.scanLeaseMs], [undefined, undefined], "a lease that does not outlive the timeout closes scanning");
-  assert.equal(publicConfig.features["assets.production_uploads"], false);
+  assert.equal(featureDefaults["assets.production_uploads"], false);
 });
 
 test("C6: the download-grant TTL comes only from M3_LIMIT_DOWNLOAD_GRANT_TTL_SECONDS; unset or invalid closes minting, with no default", () => {
@@ -108,7 +108,7 @@ test("M3-F2b: the structural port is wired only with M3_SCAN_ADAPTER=structural-
   closed({ M1B_CENTRAL_CLIENT_SECRET: "short" }, "an invalid private configuration fails closed, without throwing");
   for (const key of ["M3_LIMIT_IMAGE_MAX_BYTES", "M3_LIMIT_IMAGE_MAX_PIXELS", "M3_LIMIT_IMAGE_MAX_SIDE_PX", "M3_LIMIT_MAX_ASSETS_PER_COMPOSITION", "M3_LIMIT_MAX_BYTES_PER_COMPOSITION"]) closed({ [key]: undefined }, `${key} unset closes uploads`);
   assert.equal(editorCapabilities({ ...STAGE1_ENV, M3_LIMIT_SCAN_TIMEOUT_SECONDS: undefined }).artworkUpload, false, "unset scan limits still close uploads");
-  assert.equal(publicConfig.features["assets.production_uploads"], false);
+  assert.equal(featureDefaults["assets.production_uploads"], false);
 });
 
 test("M3-F2b: .env.example carries the new key name only, commented and without a value", () => {

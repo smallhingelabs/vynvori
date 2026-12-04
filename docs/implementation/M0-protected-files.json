@@ -831,6 +831,10 @@
     {
       "path": "logo/svg/vynvori-wordmark-white.svg",
       "sha256": "17e9adedd5f42b05858eaf289bdec14fcfd6a249d9f43ac2165fe2044945c8b5"
+    },
+    {
+      "path": "packages/shared/src/flags/activations.ts",
+      "sha256": "6058d2e3909d277c931975d04f65038ee6420f79ce3cdbadbe78d33719c3803b"
     }
   ]
 }
