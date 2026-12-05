@@ -22,6 +22,11 @@
     "./internal": "./src/internal.ts",
     "./ledger-internal": "./src/ledger-internal.ts",
     "./support-internal": "./src/support-internal.ts",
+    "./storefront": "./src/storefront.ts",
+    "./commerce-quote": "./src/commerce-quote.ts",
+    "./commerce-catalog": "./src/commerce-catalog.ts",
+    "./commerce-internal": "./src/commerce-internal.ts",
+    "./commerce-events": "./src/commerce-events.ts",
     ".": "./src/index.ts"
   },
   "scripts": {

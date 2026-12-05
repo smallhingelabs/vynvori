@@ -1,6 +1,6 @@
 /**
  * Public barrel. Deliberately excludes `./internal` (provider execution evidence and remedy
- * authorization/execution commands) — import that subpath explicitly only from server-only,
+ * authorization/execution commands) and the M4 `./commerce-internal` and `./commerce-events` modules — import that subpath explicitly only from server-only,
  * non-public-facing code, same convention as @vynvori/shared's public/server split.
  */
 export * from "./ids";
@@ -17,3 +17,6 @@ export * from "./recovery";
 export * from "./remedy-public";
 export * from "./state-machines";
 export * from "./invariants";
+export * from "./storefront";
+export * from "./commerce-quote";
+export * from "./commerce-catalog";
