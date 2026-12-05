@@ -95,6 +95,35 @@ S2 adds these contracts under the S2 grant to `packages/contracts`, with no runt
 
 Internal names are absent from the barrel, and the public schemas reject internal fields; tests in `packages/contracts/tests/commerce-contracts.test.ts` pin both.
 
+## S5 addendum (sandbox catalogue, 2026-12-05)
+
+**D14 amended (Root grant, 2026-12-05):** the environment opener `M4_COMMERCE_SANDBOX_ENABLED` is replaced by the registry flag `commerce.sandbox` ([ADR-0028](ADR-0028-Typed-Flag-Registry-and-Protected-Activations.md): environment may only close a flag). It is a launch-gate flag, risk financial, owner M4, requiring `identity.central_sso`, with **no brand, no deployment and no activation row**, so it is closed everywhere. The catalogue route additionally refuses a production deployment. The other D14 conditions (sandbox-marked Medusa, unset limits close) are unchanged.
+
+What S5 adds:
+
+- **Founder file schema** (`apps/medusa/src/catalog/sandbox-catalog-file.ts`, `sandbox-catalog.v1`): strict; storefronts (one channel and publishable key each), regions (currency and countries, a country in at most one region), one stock location, mock shipping (flat amounts per region in minor units, manual provider, D15), products (size variants with SKU and stock, the channels that sell them) and the price policy (print options with zones and minor-unit prices). The path comes from `M4_CATALOG_SEED_FILE`. A missing, relative or invalid file refuses, naming field paths and never a value. A file inside a checkout must be a `SYNTHETIC` fixture, and a synthetic or in-checkout file seeds only a local Medusa, so no repository value reaches a deployed sandbox.
+- **Idempotent seed** (`apps/medusa/src/catalog/seed.ts`, run as `medusa exec ./src/scripts/seed-sandbox-catalog.ts`): finds each entity by its natural key and creates only what is missing. It never edits or deletes, and stops with `CATALOG_DRIFT` when an existing entity disagrees with the file. It marks the store `metadata.vynvori_sandbox = true`. Variants are created with `prices: []` and an explicit `variant_rank` (size-chart order). **The seed never writes the price policy into Medusa** (founder decision 2026-12-05).
+- **Catalogue core and route** (`packages/commerce/src/commerce-catalog.ts`, `GET /api/v1/catalog/black-oversized-tee`): flag, then configuration (`M2_MEDUSA_ORIGIN`, `M4_MEDUSA_PUBLISHABLE_KEY`, deploy `BRAND`), then the price policy port, then `/store/products` only, with the brand's publishable key. Sizes are listed in variant-rank order. Availability is a boolean (managed stock above zero; no oversell), never a count. Responses: 503 `CATALOG_DISABLED`, 503 `CATALOG_NOT_CONFIGURED`, 503 `PRICE_POLICY_NOT_CONFIGURED`, 404 `CATALOG_NOT_FOUND`, 503 `CATALOG_UNAVAILABLE` (retryable). Cache lifetime is `M4_CATALOG_CACHE_SECONDS`, and unset means `no-store`.
+- **Price policy until S4.** The policy port belongs to S4 (not yet in a founder go). Every deploy uses `unconfiguredPricePolicyPort`, so the route answers `PRICE_POLICY_NOT_CONFIGURED` even with the flag open. Tests and the harness use a synthetic port.
+
+Harness facts added to `scripts/test-medusa-commerce.mjs`:
+- `s5.seed_refuses_without_file`
+- `s5.seed_refuses_repository_fixture_on_staging`
+- `s5.seed_is_idempotent` (21 created, then 0)
+- `s5.store_products_are_channel_scoped`
+- `s5.variants_have_no_catalogue_price`
+- `s5.catalog_core_reads_own_channel`
+- `s5.catalog_core_cannot_read_other_channel`
+
+They count as `NOT_RUN` until Root's CI step runs the harness.
+
+Owed by the founder before a sandbox seed (the file, kept outside the repository; values already given are in the founder's messages of 2026-12-05):
+- a flat mock shipping amount per region;
+- the street line of the Docklands stock location;
+- the country list for "worldwide";
+- which storefronts sell the tee;
+- the zone names behind "front, back and side".
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.

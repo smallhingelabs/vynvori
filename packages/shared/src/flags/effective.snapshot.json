@@ -20,6 +20,7 @@
         "studio.mock": "not_activated",
         "composition.enabled": "out_of_scope",
         "composition.uploads": "out_of_scope",
+        "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
         "payments.ctokens_purchase": "out_of_scope"
       },
@@ -40,6 +41,7 @@
         "studio.mock": "not_activated",
         "composition.enabled": "out_of_scope",
         "composition.uploads": "out_of_scope",
+        "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
         "payments.ctokens_purchase": "out_of_scope"
       },
@@ -60,6 +62,7 @@
         "studio.mock": "out_of_scope",
         "composition.enabled": "not_activated",
         "composition.uploads": "not_activated",
+        "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
         "payments.ctokens_purchase": "out_of_scope"
       },
@@ -80,6 +83,7 @@
         "studio.mock": "out_of_scope",
         "composition.enabled": "out_of_scope",
         "composition.uploads": "out_of_scope",
+        "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
         "payments.ctokens_purchase": "out_of_scope"
       }
@@ -102,6 +106,7 @@
         "studio.mock": "not_activated",
         "composition.enabled": "out_of_scope",
         "composition.uploads": "out_of_scope",
+        "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
         "payments.ctokens_purchase": "out_of_scope"
       },
@@ -122,6 +127,7 @@
         "studio.mock": "not_activated",
         "composition.enabled": "out_of_scope",
         "composition.uploads": "out_of_scope",
+        "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
         "payments.ctokens_purchase": "out_of_scope"
       },
@@ -142,6 +148,7 @@
         "studio.mock": "out_of_scope",
         "composition.enabled": "out_of_scope",
         "composition.uploads": "out_of_scope",
+        "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
         "payments.ctokens_purchase": "out_of_scope"
       },
@@ -162,6 +169,7 @@
         "studio.mock": "out_of_scope",
         "composition.enabled": "out_of_scope",
         "composition.uploads": "out_of_scope",
+        "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
         "payments.ctokens_purchase": "out_of_scope"
       }

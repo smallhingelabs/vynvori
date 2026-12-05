@@ -12,12 +12,12 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 // F4 folded three ad-hoc switches into the registry. They are appended, so the original 13 keys keep their exact text and order.
 const FOLDED = ["studio.mock", "composition.enabled", "composition.uploads"];
-// Payments P0 appended the two ctokens flags after them (closed, no scope, no activation).
-const PAYMENTS_ADDED = ["payments.ctokens_live", "payments.ctokens_purchase"];
-test("featureDefaults keeps its original 13 entries byte for byte, then the folded switches and the ctokens flags; frozen, and all false", () => {
+// Flags added after F4, appended in this order (M4 S5: the sandbox commerce gate, ADR-0030 D14 as amended; Payments P0: the two closed ctokens flags, ADR-0029).
+const APPENDED = ["commerce.sandbox", "payments.ctokens_live", "payments.ctokens_purchase"];
+test("featureDefaults keeps its original 13 entries byte for byte, then the folded switches and the appended flags; frozen, and all false", () => {
   const original = Object.fromEntries(Object.entries(featureDefaults).slice(0, 13));
   assert.equal(JSON.stringify(original), ORIGINAL_FEATURE_DEFAULTS);
-  assert.deepEqual(Object.keys(featureDefaults).slice(13), [...FOLDED, ...PAYMENTS_ADDED]);
+  assert.deepEqual(Object.keys(featureDefaults).slice(13), [...FOLDED, ...APPENDED]);
   assert.ok(Object.isFrozen(featureDefaults));
   for (const [flag, value] of Object.entries(featureDefaults)) assert.equal(value, false, flag);
 });
@@ -26,7 +26,7 @@ test("registry keys equal featureDefaults keys, in the same order, with no dupli
   assert.deepEqual(Object.keys(flagRegistry), Object.keys(featureDefaults));
   assert.deepEqual([...FLAG_KEYS], Object.keys(featureDefaults));
   assert.equal(new Set(FLAG_KEYS).size, FLAG_KEYS.length);
-  assert.equal(FLAG_KEYS.length, 13 + FOLDED.length + PAYMENTS_ADDED.length);
+  assert.equal(FLAG_KEYS.length, 13 + FOLDED.length + APPENDED.length);
 });
 
 test("every flag defines every field with a valid value", () => {
