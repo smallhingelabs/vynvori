@@ -33,6 +33,9 @@ export const FLAG_KEYS = [
   "composition.uploads",
   // M4 S5 (ADR-0030 D14 as amended): the sandbox commerce gate. Appended; closed, with no approved scope.
   "commerce.sandbox",
+  // Payments P0 (ADR-0029): the two ctokens flags, appended after the F4 switches. Both are closed with no scope and no activation.
+  "payments.ctokens_live",
+  "payments.ctokens_purchase",
 ] as const;
 export type FlagKey = (typeof FLAG_KEYS)[number];
 export type RegisteredFlag = FlagDefinition<FlagKey>;
@@ -150,6 +153,20 @@ const definitions: Record<FlagKey, RegisteredFlag> = {
     description: "Sandbox commerce (M4): the public sandbox catalogue and, later, sandbox cart and checkout. Never live payment.",
     brands: [], deployments: [], requires: { flags: ["identity.central_sso"], config: [] },
     evidence: ["ACC-08", "ACC-09"], reviewBy: REVIEW_BY,
+  },
+  // Payments P0 (ADR-0029 D11). `brands` and `deployments` are empty: no scope is approved. The prerequisites are TCM patches and values the
+  // repository cannot test, so they are written in the description and the activation review, not as `requires` entries.
+  "payments.ctokens_live": {
+    kind: "launch-gate", risk: "financial", owner: "M4",
+    description: "Live ctokens tender through service.relics. Opens only after TCM patches TP-1, TP-3 and TP-4 and the TP-6 confirmation are done and the PAYMENTS_CTOKENS_* caps are set (ADR-0029).",
+    brands: [], deployments: [], requires: NO_REQUIREMENTS,
+    evidence: ["ACC-10", "ACC-25", "ACC-27"], reviewBy: REVIEW_BY,
+  },
+  "payments.ctokens_purchase": {
+    kind: "launch-gate", risk: "financial", owner: "M4",
+    description: "Buying ctokens on a storefront through relics' embedded Checkout. Opens only after TCM patch TP-2 is done (ADR-0029 D8).",
+    brands: [], deployments: [], requires: NO_REQUIREMENTS,
+    evidence: ["ACC-25"], reviewBy: REVIEW_BY,
   },
 };
 

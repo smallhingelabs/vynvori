@@ -12,9 +12,9 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 // F4 folded three ad-hoc switches into the registry. They are appended, so the original 13 keys keep their exact text and order.
 const FOLDED = ["studio.mock", "composition.enabled", "composition.uploads"];
-// Flags added after F4, appended in this order (M4 S5: the sandbox commerce gate, ADR-0030 D14 as amended).
-const APPENDED = ["commerce.sandbox"];
-test("featureDefaults keeps its original 13 entries byte for byte, then the folded switches; frozen, and all false", () => {
+// Flags added after F4, appended in this order (M4 S5: the sandbox commerce gate, ADR-0030 D14 as amended; Payments P0: the two closed ctokens flags, ADR-0029).
+const APPENDED = ["commerce.sandbox", "payments.ctokens_live", "payments.ctokens_purchase"];
+test("featureDefaults keeps its original 13 entries byte for byte, then the folded switches and the appended flags; frozen, and all false", () => {
   const original = Object.fromEntries(Object.entries(featureDefaults).slice(0, 13));
   assert.equal(JSON.stringify(original), ORIGINAL_FEATURE_DEFAULTS);
   assert.deepEqual(Object.keys(featureDefaults).slice(13), [...FOLDED, ...APPENDED]);
