@@ -12,9 +12,10 @@ import { commercePool, commerceTarget, dropCommerce, freshCommerce, seedFrozenVe
 
 const code = (c: string) => (e: unknown) => e instanceof CommerceStoreError && e.code === c;
 const hex = (ch: string) => ch.repeat(64);
+const alter = (quote: CommerceQuoteRecordV1, over: Record<string, unknown>) => ({ ...quote, ...over }) as unknown as CommerceQuoteRecordV1;
 
 /** Synthetic quote record: every value is test data, none is a real price, key or id. */
-function quoteFor(seed: { owner: string; composition: string; version: string; scene: string; profileId: string; profileVersion: string; storefront: string }, over: Partial<CommerceQuoteRecordV1> = {}): CommerceQuoteRecordV1 {
+function quoteFor(seed: { owner: string; composition: string; version: string; scene: string; profileId: string; profileVersion: string; storefront: string }, over: Record<string, unknown> = {}): CommerceQuoteRecordV1 {
   return {
     schemaVersion: "commerce-quote.v1", quoteId: randomUUID(), ownerUserId: seed.owner, storefrontId: seed.storefront, medusaSalesChannelId: "sc_synthetic",
     compositionId: seed.composition, compositionVersionId: seed.version, sceneSha256: seed.scene, printProfileId: seed.profileId,
@@ -24,7 +25,7 @@ function quoteFor(seed: { owner: string; composition: string; version: string; s
     unitPriceMinor: 1, quantity: 1, pricePolicyVersion: "synthetic-1", taxPolicyVersion: "synthetic-tax-1",
     issuedAt: "2026-12-05T10:00:00.000Z", expiresAt: "2026-12-05T10:15:00.000Z", keyId: "synthetic-key", contentSha256: randomUUID().replace(/-/g, "").padEnd(64, "c"),
     signature: hex("e"), idempotencyKey: "idem-" + randomUUID(), ...over,
-  } as CommerceQuoteRecordV1;
+  } as unknown as CommerceQuoteRecordV1;
 }
 
 test("store is library-only, touches only vynvori_commerce, signs and prices nothing, and has no numeric defaults", () => {
@@ -38,15 +39,16 @@ test("store is library-only, touches only vynvori_commerce, signs and prices not
 
 test("canonicalJson sorts keys at every depth, keeps array order, and refuses non-JSON values", () => {
   assert.equal(canonicalJson({ b: 1, a: { d: [3, { f: 1, e: 2 }], c: null } }), '{"a":{"c":null,"d":[3,{"e":2,"f":1}]},"b":1}');
-  for (const bad of [undefined, NaN, Infinity, () => 1, 1n, { a: undefined }]) assert.throws(() => canonicalJson(bad), code("INVALID_ARGUMENT"));
+  for (const bad of [undefined, NaN, Infinity, -0, () => 1, 1n, { a: undefined }, { a: new Date(0) }, [new Map()], { a: Object.create(null) }]) assert.throws(() => canonicalJson(bad), code("INVALID_ARGUMENT"));
 });
 
 test("argument validation happens before SQL and no limit, lease or retry value is defaulted", async () => {
   const db: CommerceDb = { query: async () => { throw new Error("SQL must not run"); } };
   await assert.rejects(claimOutbox(db, {} as never), code("INVALID_ARGUMENT"));
   await assert.rejects(claimOutbox(db, { limit: 10 } as never), code("INVALID_ARGUMENT"), "lease is required");
-  await assert.rejects(claimOutbox(db, { limit: 0, leaseSeconds: 30 }), code("INVALID_ARGUMENT"));
-  await assert.rejects(claimOutbox(db, { limit: 1.5, leaseSeconds: 30 }), code("INVALID_ARGUMENT"));
+  await assert.rejects(claimOutbox(db, { limit: 10, leaseSeconds: 30 } as never), code("INVALID_ARGUMENT"), "attempt cap is required");
+  await assert.rejects(claimOutbox(db, { limit: 0, leaseSeconds: 30, maxAttempts: 3 }), code("INVALID_ARGUMENT"));
+  await assert.rejects(claimOutbox(db, { limit: 1.5, leaseSeconds: 30, maxAttempts: 3 }), code("INVALID_ARGUMENT"));
   await assert.rejects(claimInboxEvents(db, undefined as never), code("INVALID_ARGUMENT"));
   await assert.rejects(failOutbox(db, randomUUID(), randomUUID(), { retryAfterSeconds: 5, errorCode: "X_FAIL" } as never), code("INVALID_ARGUMENT"), "maxAttempts is required");
   await assert.rejects(failOutbox(db, randomUUID(), randomUUID(), { retryAfterSeconds: 5, maxAttempts: 3, errorCode: "free text" }), code("INVALID_ARGUMENT"));
@@ -79,9 +81,9 @@ test("commerce store against disposable PostgreSQL: quotes, inbox and outbox", {
       const quote = quoteFor(seed);
       assert.deepEqual(await insertQuote(db, quote, hex("1")), { quote, replayed: false });
       assert.deepEqual(await insertQuote(db, quote, hex("1")), { quote, replayed: true });
-      await assert.rejects(insertQuote(db, { ...quote, quoteId: randomUUID(), contentSha256: hex("9") }, hex("2")), code("IDEMPOTENCY_CONFLICT"), "same key, different request");
-      await assert.rejects(insertQuote(db, { ...quote, idempotencyKey: "idem-other-key" }, hex("1")), code("QUOTE_ID_CONFLICT"), "same quote id under another key");
-      await assert.rejects(insertQuote(db, { ...quote, quoteId: randomUUID(), idempotencyKey: "idem-third-key" }, hex("1")), code("QUOTE_ID_CONFLICT"), "same content hash under another key");
+      await assert.rejects(insertQuote(db, alter(quote, { quoteId: randomUUID(), contentSha256: hex("9") }), hex("2")), code("IDEMPOTENCY_CONFLICT"), "same key, different request");
+      await assert.rejects(insertQuote(db, alter(quote, { idempotencyKey: "idem-other-key" }), hex("1")), code("QUOTE_ID_CONFLICT"), "same quote id under another key");
+      await assert.rejects(insertQuote(db, alter(quote, { quoteId: randomUUID(), idempotencyKey: "idem-third-key" }), hex("1")), code("QUOTE_ID_CONFLICT"), "same content hash under another key");
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_commerce.commerce_quotes")).rows[0].n, 1);
       assert.deepEqual(await getQuoteForOwner(db, quote.quoteId, seed.owner), quote);
     });
@@ -181,9 +183,9 @@ test("commerce store against disposable PostgreSQL: quotes, inbox and outbox", {
     });
 
     await t.test("claim leases each due message to one worker; ack needs the live token; delivered is final", async () => {
-      for (const left of await claimOutbox(db, { limit: 1000, leaseSeconds: 600 })) await ackOutbox(db, left.id, left.claimToken); // drain earlier subtests
+      for (const left of await claimOutbox(db, { limit: 1000, leaseSeconds: 600, maxAttempts: 5 })) await ackOutbox(db, left.id, left.claimToken); // drain earlier subtests
       const m = await enqueueOutbox(db, message());
-      const [a, b] = await Promise.all([claimOutbox(poolDb, { limit: 1000, leaseSeconds: 600 }), claimOutbox(poolDb, { limit: 1000, leaseSeconds: 600 })]);
+      const [a, b] = await Promise.all([claimOutbox(poolDb, { limit: 1000, leaseSeconds: 600, maxAttempts: 5 }), claimOutbox(poolDb, { limit: 1000, leaseSeconds: 600, maxAttempts: 5 })]);
       const claims = [...a, ...b];
       assert.equal(claims.length, 1, "exactly one worker leased it");
       assert.equal(claims[0]!.id, m.id); assert.equal(claims[0]!.attempts, 1);
@@ -191,15 +193,15 @@ test("commerce store against disposable PostgreSQL: quotes, inbox and outbox", {
       await ackOutbox(db, m.id, claims[0]!.claimToken);
       await assert.rejects(ackOutbox(db, m.id, claims[0]!.claimToken), code("STALE_CLAIM"), "ack is not repeatable");
       await assert.rejects(q("UPDATE vynvori_commerce.integration_outbox SET state='pending', delivered_at=NULL WHERE id=$1", [m.id]), /final/);
-      assert.deepEqual(await claimOutbox(db, { limit: 1000, leaseSeconds: 600 }), []);
+      assert.deepEqual(await claimOutbox(db, { limit: 1000, leaseSeconds: 600, maxAttempts: 5 }), []);
     });
 
     await t.test("an expired lease is re-claimed with a new token and the old token goes stale", async () => {
       const m = await enqueueOutbox(db, message());
-      const [first] = await claimOutbox(db, { limit: 1000, leaseSeconds: 600 });
+      const [first] = await claimOutbox(db, { limit: 1000, leaseSeconds: 600, maxAttempts: 5 });
       assert.equal(first!.id, m.id);
       await q("UPDATE vynvori_commerce.integration_outbox SET lease_until = now() - interval '1 second' WHERE id=$1", [m.id]);
-      const [second] = await claimOutbox(db, { limit: 1000, leaseSeconds: 600 });
+      const [second] = await claimOutbox(db, { limit: 1000, leaseSeconds: 600, maxAttempts: 5 });
       assert.equal(second!.id, m.id); assert.equal(second!.attempts, 2); assert.notEqual(second!.claimToken, first!.claimToken);
       await assert.rejects(ackOutbox(db, m.id, first!.claimToken), code("STALE_CLAIM"));
       await ackOutbox(db, m.id, second!.claimToken);
@@ -207,18 +209,49 @@ test("commerce store against disposable PostgreSQL: quotes, inbox and outbox", {
 
     await t.test("a failure waits for the caller's retry delay, and the caller's attempt cap makes it a final dead letter", async () => {
       const m = await enqueueOutbox(db, message());
-      const [c1] = await claimOutbox(db, { limit: 1000, leaseSeconds: 600 });
+      const [c1] = await claimOutbox(db, { limit: 1000, leaseSeconds: 600, maxAttempts: 5 });
       assert.equal(await failOutbox(db, m.id, c1!.claimToken, { retryAfterSeconds: 3600, maxAttempts: 2, errorCode: "CONSUMER_UNAVAILABLE" }), "pending");
-      assert.deepEqual(await claimOutbox(db, { limit: 1000, leaseSeconds: 600 }), [], "not due before the retry delay");
+      assert.deepEqual(await claimOutbox(db, { limit: 1000, leaseSeconds: 600, maxAttempts: 5 }), [], "not due before the retry delay");
       await assert.rejects(failOutbox(db, m.id, c1!.claimToken, { retryAfterSeconds: 1, maxAttempts: 2, errorCode: "X_FAIL" }), code("STALE_CLAIM"));
       await q("UPDATE vynvori_commerce.integration_outbox SET next_attempt_at = now() WHERE id=$1", [m.id]);
-      const [c2] = await claimOutbox(db, { limit: 1000, leaseSeconds: 600 });
+      const [c2] = await claimOutbox(db, { limit: 1000, leaseSeconds: 600, maxAttempts: 5 });
       assert.equal(c2!.attempts, 2);
       assert.equal(await failOutbox(db, m.id, c2!.claimToken, { retryAfterSeconds: 1, maxAttempts: 2, errorCode: "CONSUMER_UNAVAILABLE" }), "dead");
       assert.deepEqual((await q("SELECT state, attempts, last_error FROM vynvori_commerce.integration_outbox WHERE id=$1", [m.id])).rows[0], { state: "dead", attempts: 2, last_error: "CONSUMER_UNAVAILABLE" });
       await assert.rejects(q("UPDATE vynvori_commerce.integration_outbox SET state='pending' WHERE id=$1", [m.id]), /final/);
       await q("UPDATE vynvori_commerce.integration_outbox SET next_attempt_at = now() - interval '1 hour' WHERE state='pending'");
-      assert.ok((await claimOutbox(db, { limit: 1000, leaseSeconds: 600 })).every(c => c.id !== m.id), "a dead letter is never claimed");
+      assert.ok((await claimOutbox(db, { limit: 1000, leaseSeconds: 600, maxAttempts: 5 })).every(c => c.id !== m.id), "a dead letter is never claimed");
+    });
+
+    await t.test("a message whose lease keeps expiring is dead-lettered at the attempt cap, never re-leased forever", async () => {
+      for (const left of await claimOutbox(db, { limit: 1000, leaseSeconds: 600, maxAttempts: 5 })) await ackOutbox(db, left.id, left.claimToken);
+      const m = await enqueueOutbox(db, message());
+      const [c1] = await claimOutbox(db, { limit: 1000, leaseSeconds: 600, maxAttempts: 1 });
+      assert.equal(c1!.id, m.id);
+      await q("UPDATE vynvori_commerce.integration_outbox SET lease_until = now() - interval '1 second' WHERE id=$1", [m.id]);
+      assert.deepEqual(await claimOutbox(db, { limit: 1000, leaseSeconds: 600, maxAttempts: 1 }), []);
+      assert.deepEqual((await q("SELECT state, attempts, last_error FROM vynvori_commerce.integration_outbox WHERE id=$1", [m.id])).rows[0], { state: "dead", attempts: 1, last_error: "ATTEMPTS_EXHAUSTED" });
+      await assert.rejects(ackOutbox(db, m.id, c1!.claimToken), code("STALE_CLAIM"));
+    });
+
+    await t.test("claims respect the limit under concurrency", async () => {
+      for (let i = 0; i < 6; i += 1) await enqueueOutbox(db, message());
+      const batches = await Promise.all([1, 2, 3].map(() => claimOutbox(poolDb, { limit: 2, leaseSeconds: 600, maxAttempts: 5 })));
+      assert.ok(batches.every(b => b.length <= 2));
+      const ids = batches.flat().map(c => c.id);
+      assert.equal(new Set(ids).size, ids.length, "no message leased twice");
+      for (const c of batches.flat()) await ackOutbox(db, c.id, c.claimToken);
+    });
+
+    await t.test("the database itself refuses out-of-order outbox and inbox moves", async () => {
+      const m = await enqueueOutbox(db, message());
+      await assert.rejects(q("UPDATE vynvori_commerce.integration_outbox SET state='delivered', delivered_at=now() WHERE id=$1", [m.id]), /illegal move/, "no delivery without a claim");
+      await assert.rejects(q("UPDATE vynvori_commerce.integration_outbox SET attempts = attempts + 5 WHERE id=$1", [m.id]), /illegal move/);
+      const [c] = await claimOutbox(db, { limit: 1000, leaseSeconds: 600, maxAttempts: 5 });
+      await assert.rejects(q("UPDATE vynvori_commerce.integration_outbox SET claim_token = gen_random_uuid(), attempts = attempts + 1 WHERE id=$1", [m.id]), /illegal move/, "a live lease cannot be taken over");
+      await ackOutbox(db, m.id, c!.claimToken);
+      await assert.rejects(q("INSERT INTO vynvori_commerce.integration_outbox(id,topic,aggregate_id,idempotency_key,payload,payload_sha256,state,delivered_at) VALUES(gen_random_uuid(),'commerce.x','a','key-direct-1','{}',$1,'delivered',now())", [hex("7")]), /always pending/);
+      await assert.rejects(q("INSERT INTO vynvori_commerce.integration_inbox(producer,event_id,nonce,event_type,envelope,payload_sha256,status) VALUES('medusa','evt-direct','nonce-direct-1','order.placed','{}',$1,'processed')", [hex("7")]), /always received/);
     });
   } finally {
     await pool.end();

@@ -7,6 +7,8 @@ import { CommerceQuoteRecordV1Schema, type CommerceQuoteRecordV1 } from "@vynvor
  * database; it never connects to, reads or writes the Medusa database. It signs nothing and prices nothing: a quote row
  * arrives already signed by the S4 quote service and is stored byte-for-byte. No lifetime, lease, retry count or batch size
  * has a default here: every number is supplied by the caller from typed configuration, and a missing one is an error.
+ * Callers run these functions under READ COMMITTED (Postgres's default): an idempotent replay reads the conflicting row that
+ * another transaction committed, which a REPEATABLE READ snapshot taken earlier could not see.
  */
 export interface CommerceDb {
   query<R = Record<string, unknown>>(text: string, values?: unknown[]): Promise<{ rows: R[]; rowCount: number | null }>;
@@ -42,20 +44,26 @@ function positiveInt(value: unknown, max = Number.MAX_SAFE_INTEGER): number {
 /** A timestamp is stored as timestamptz and read back with toISOString(); only that exact form round-trips byte-for-byte. */
 const canonicalIso = (value: string) => { const parsed = Date.parse(value); return !Number.isNaN(parsed) && new Date(parsed).toISOString() === value; };
 
-/** Deterministic JSON: object keys sorted at every depth, arrays kept in order. Used for every payload hash here. */
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
+
+/**
+ * Deterministic JSON: object keys sorted at every depth, arrays kept in order. Used for every payload hash here. Only plain
+ * objects, arrays, strings, finite numbers (not -0), booleans and null are accepted, so two different payloads can never share
+ * one encoding (a Date, Map or class instance would otherwise collapse to {}).
+ */
 export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    if (typeof value === "number" && !Number.isFinite(value)) fail("INVALID_ARGUMENT");
-    if (value === undefined || typeof value === "function" || typeof value === "bigint" || typeof value === "symbol") fail("INVALID_ARGUMENT");
+  if (value === null || typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || Object.is(value, -0)) fail("INVALID_ARGUMENT");
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
-  const entries = Object.keys(value).sort().map(key => JSON.stringify(key) + ":" + canonicalJson((value as Record<string, unknown>)[key]));
-  return "{" + entries.join(",") + "}";
+  if (!isPlainObject(value)) fail("INVALID_ARGUMENT");
+  const record = value as Record<string, unknown>;
+  return "{" + Object.keys(record).sort().map(key => JSON.stringify(key) + ":" + canonicalJson(record[key])).join(",") + "}";
 }
 export const sha256Hex = (text: string) => createHash("sha256").update(text).digest("hex");
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
 
 const pgCode = (error: unknown) => (typeof error === "object" && error !== null && "code" in error ? String((error as { code: unknown }).code) : "");
 const pgConstraint = (error: unknown) => (typeof error === "object" && error !== null && "constraint" in error ? String((error as { constraint: unknown }).constraint) : "");
@@ -214,19 +222,26 @@ export async function enqueueOutbox(tx: CommerceDb, input: { topic: string; aggr
 
 /**
  * Leases up to `limit` due messages: pending ones whose next attempt is due, and in-flight ones whose lease expired (a worker
- * that died mid-delivery). Each claim gets a fresh token and counts one attempt. One statement, SKIP LOCKED, so concurrent
- * workers never lease the same message. Delivery is at-least-once: the consumer deduplicates on the idempotency key.
+ * that died mid-delivery). Each claim gets a fresh token and counts one attempt. A due message that already used
+ * `maxAttempts` is dead-lettered instead (ATTEMPTS_EXHAUSTED), so a message that crashes every worker cannot loop forever.
+ * One statement over a materialized, SKIP LOCKED pick, so concurrent workers never lease the same message and the limit holds.
+ * Delivery is at-least-once: the consumer deduplicates on the idempotency key.
  */
-export async function claimOutbox(db: CommerceDb, options: { limit: number; leaseSeconds: number }): Promise<OutboxMessage[]> {
-  const limit = positiveInt(options?.limit, MAX_BATCH), lease = positiveInt(options.leaseSeconds, 86_400);
+export async function claimOutbox(db: CommerceDb, options: { limit: number; leaseSeconds: number; maxAttempts: number }): Promise<OutboxMessage[]> {
+  const limit = positiveInt(options?.limit, MAX_BATCH), lease = positiveInt(options.leaseSeconds, 86_400), max = positiveInt(options.maxAttempts, 10_000);
   const rows = (await db.query<OutboxRow>(
-    `UPDATE ${S}.integration_outbox o SET state = 'in_flight', attempts = o.attempts + 1, lease_until = now() + make_interval(secs => $2),
+    `WITH picked AS MATERIALIZED (
+       SELECT id, attempts FROM ${S}.integration_outbox
+        WHERE (state = 'pending' AND next_attempt_at <= now()) OR (state = 'in_flight' AND lease_until <= now())
+        ORDER BY next_attempt_at, id LIMIT $1 FOR UPDATE SKIP LOCKED),
+     exhausted AS (
+       UPDATE ${S}.integration_outbox o SET state = 'dead', lease_until = NULL, claim_token = NULL, last_error = 'ATTEMPTS_EXHAUSTED'
+         FROM picked p WHERE o.id = p.id AND p.attempts >= $3 RETURNING o.id)
+     UPDATE ${S}.integration_outbox o SET state = 'in_flight', attempts = o.attempts + 1, lease_until = now() + make_interval(secs => $2),
             claim_token = gen_random_uuid()
-      WHERE o.id IN (SELECT id FROM ${S}.integration_outbox
-                      WHERE (state = 'pending' AND next_attempt_at <= now()) OR (state = 'in_flight' AND lease_until <= now())
-                      ORDER BY next_attempt_at, id LIMIT $1 FOR UPDATE SKIP LOCKED)
-      RETURNING o.id::text AS id,o.topic,o.aggregate_id,o.idempotency_key,o.payload,o.payload_sha256,o.attempts,o.claim_token::text AS claim_token`,
-    [limit, lease],
+       FROM picked p WHERE o.id = p.id AND p.attempts < $3
+     RETURNING o.id::text AS id,o.topic,o.aggregate_id,o.idempotency_key,o.payload,o.payload_sha256,o.attempts,o.claim_token::text AS claim_token`,
+    [limit, lease, max],
   )).rows;
   return rows.sort((a, b) => (a.id < b.id ? -1 : 1)).map(row => ({ id: row.id, topic: row.topic, aggregateId: row.aggregate_id, idempotencyKey: row.idempotency_key, payload: row.payload, attempts: row.attempts, claimToken: row.claim_token! }));
 }

@@ -4,6 +4,6 @@
   "requires": ["vynvori_identity", "vynvori_composition"],
   "journalSchema": "vynvori_commerce_migrations",
   "migrations": [
-    { "file": "0001_commerce_core.sql", "sha256": "4a586d3b541b5a329e2961a8f5dfd29fc9661e125adcf0db1c3f186350256f63" }
+    { "file": "0001_commerce_core.sql", "sha256": "9f939d55d4c22b8e180d12d5f043d86540aa8db0d473b1f864a02dbb04ea5b72" }
   ]
 }

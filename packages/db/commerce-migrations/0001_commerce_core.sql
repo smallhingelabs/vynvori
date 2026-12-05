@@ -4,7 +4,7 @@
 -- retry count or price) has a default here: every one is supplied by the caller from typed configuration.
 CREATE SCHEMA vynvori_commerce;
 
-CREATE FUNCTION vynvori_commerce.reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $fn$
+CREATE FUNCTION vynvori_commerce.reject_mutation() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
 BEGIN
   RAISE EXCEPTION 'vynvori_commerce.% is append-only', TG_TABLE_NAME USING ERRCODE = 'restrict_violation';
 END
@@ -50,7 +50,7 @@ CREATE TABLE vynvori_commerce.commerce_quotes (
 CREATE INDEX commerce_quotes_owner ON vynvori_commerce.commerce_quotes (owner_user_id, created_at DESC);
 
 -- Defence in depth: the quoted owner, brand, scene and print profile must be the frozen version's own (D2, D6, C-08).
-CREATE FUNCTION vynvori_commerce.check_quote_matches_version() RETURNS trigger LANGUAGE plpgsql AS $fn$
+CREATE FUNCTION vynvori_commerce.check_quote_matches_version() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE version_row record;
 BEGIN
   SELECT v.scene_sha256, v.print_profile_id, v.print_profile_version, c.owner_user_id, c.storefront_id
@@ -95,7 +95,7 @@ CREATE TABLE vynvori_commerce.integration_inbox (
 CREATE INDEX integration_inbox_open ON vynvori_commerce.integration_inbox (id) WHERE status = 'received';
 
 -- Only the status moves, and only forward: received -> processed | quarantined | parked; parked -> processed | quarantined.
-CREATE FUNCTION vynvori_commerce.check_inbox_transition() RETURNS trigger LANGUAGE plpgsql AS $fn$
+CREATE FUNCTION vynvori_commerce.check_inbox_transition() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
 BEGIN
   IF (NEW.id, NEW.producer, NEW.event_id, NEW.nonce, NEW.event_type, NEW.envelope, NEW.payload_sha256, NEW.received_at)
      IS DISTINCT FROM (OLD.id, OLD.producer, OLD.event_id, OLD.nonce, OLD.event_type, OLD.envelope, OLD.payload_sha256, OLD.received_at) THEN
@@ -109,6 +109,17 @@ BEGIN
   RETURN NEW;
 END
 $fn$;
+-- A row is born received: nothing can insert an already processed, quarantined or parked event.
+CREATE FUNCTION vynvori_commerce.check_inbox_insert() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+BEGIN
+  IF NEW.status <> 'received' OR NEW.status_reason IS NOT NULL THEN
+    RAISE EXCEPTION 'integration_inbox: a new event is always received' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+CREATE TRIGGER integration_inbox_insert BEFORE INSERT ON vynvori_commerce.integration_inbox
+  FOR EACH ROW EXECUTE FUNCTION vynvori_commerce.check_inbox_insert();
 CREATE TRIGGER integration_inbox_transition BEFORE UPDATE ON vynvori_commerce.integration_inbox
   FOR EACH ROW EXECUTE FUNCTION vynvori_commerce.check_inbox_transition();
 CREATE TRIGGER integration_inbox_no_delete BEFORE DELETE ON vynvori_commerce.integration_inbox
@@ -139,7 +150,7 @@ CREATE INDEX integration_outbox_due ON vynvori_commerce.integration_outbox (next
 
 -- The message itself never changes; only delivery bookkeeping moves. delivered and dead are final (a dead letter is replayed
 -- by enqueuing a new row with a new key, so history is never rewritten).
-CREATE FUNCTION vynvori_commerce.check_outbox_transition() RETURNS trigger LANGUAGE plpgsql AS $fn$
+CREATE FUNCTION vynvori_commerce.check_outbox_transition() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
 BEGIN
   IF (NEW.id, NEW.topic, NEW.aggregate_id, NEW.idempotency_key, NEW.payload, NEW.payload_sha256, NEW.created_at)
      IS DISTINCT FROM (OLD.id, OLD.topic, OLD.aggregate_id, OLD.idempotency_key, OLD.payload, OLD.payload_sha256, OLD.created_at) THEN
@@ -148,10 +159,35 @@ BEGIN
   IF OLD.state IN ('delivered', 'dead') THEN
     RAISE EXCEPTION 'integration_outbox: % is final', OLD.state USING ERRCODE = 'check_violation';
   END IF;
-  IF NEW.attempts < OLD.attempts THEN RAISE EXCEPTION 'integration_outbox: attempts never decrease' USING ERRCODE = 'check_violation'; END IF;
+  -- Allowed moves. A claim (pending -> in_flight, or re-claim of an EXPIRED lease under a new token) counts exactly one
+  -- attempt; every other move keeps the count. A live lease can only be extended under its own token, never taken over.
+  IF NOT (
+       (OLD.state = 'pending'   AND NEW.state = 'pending'   AND NEW.attempts = OLD.attempts)
+    OR (OLD.state = 'pending'   AND NEW.state = 'in_flight' AND NEW.attempts = OLD.attempts + 1)
+    OR (OLD.state = 'pending'   AND NEW.state = 'dead'      AND NEW.attempts = OLD.attempts)
+    OR (OLD.state = 'in_flight' AND NEW.state = 'in_flight' AND NEW.claim_token = OLD.claim_token AND NEW.attempts = OLD.attempts)
+    OR (OLD.state = 'in_flight' AND NEW.state = 'in_flight' AND NEW.claim_token <> OLD.claim_token AND OLD.lease_until <= now()
+        AND NEW.attempts = OLD.attempts + 1)
+    OR (OLD.state = 'in_flight' AND NEW.state IN ('pending', 'delivered', 'dead') AND NEW.attempts = OLD.attempts)
+  ) THEN
+    RAISE EXCEPTION 'integration_outbox: illegal move % -> % (attempts % -> %)', OLD.state, NEW.state, OLD.attempts, NEW.attempts
+      USING ERRCODE = 'check_violation';
+  END IF;
   RETURN NEW;
 END
 $fn$;
+-- A message is born pending with no attempt, no lease and no error.
+CREATE FUNCTION vynvori_commerce.check_outbox_insert() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+BEGIN
+  IF NEW.state <> 'pending' OR NEW.attempts <> 0 OR NEW.lease_until IS NOT NULL OR NEW.claim_token IS NOT NULL
+     OR NEW.last_error IS NOT NULL OR NEW.delivered_at IS NOT NULL THEN
+    RAISE EXCEPTION 'integration_outbox: a new message is always pending with no attempt' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+CREATE TRIGGER integration_outbox_insert BEFORE INSERT ON vynvori_commerce.integration_outbox
+  FOR EACH ROW EXECUTE FUNCTION vynvori_commerce.check_outbox_insert();
 CREATE TRIGGER integration_outbox_transition BEFORE UPDATE ON vynvori_commerce.integration_outbox
   FOR EACH ROW EXECUTE FUNCTION vynvori_commerce.check_outbox_transition();
 CREATE TRIGGER integration_outbox_no_delete BEFORE DELETE ON vynvori_commerce.integration_outbox

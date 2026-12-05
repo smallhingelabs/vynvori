@@ -8,12 +8,19 @@
 -- runner's journal-versus-schema drift check.
 DO $rollback$
 BEGIN
+  PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
   PERFORM pg_catalog.set_config('lock_timeout', '4s', true);
+  -- The emptiness check must see rows committed after the transaction began: refuse a snapshot isolation level.
+  IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'refusing rollback: run it under READ COMMITTED';
+  END IF;
   PERFORM pg_catalog.pg_advisory_xact_lock(742110, 5); -- same lock as the runner: never races an apply
-  IF to_regnamespace('vynvori_commerce') IS NULL THEN RAISE EXCEPTION 'schema not present'; END IF;
+  IF pg_catalog.to_regnamespace('vynvori_commerce') IS NULL THEN RAISE EXCEPTION 'schema not present'; END IF;
   IF EXISTS (SELECT 1 FROM vynvori_commerce_migrations.applied WHERE file <> '0001_commerce_core.sql') THEN
     RAISE EXCEPTION 'refusing rollback: a later commerce migration is still applied; roll it back first';
   END IF;
+  -- Block writers BEFORE the emptiness check: otherwise a row committed after the check but before the DROP would be destroyed.
+  LOCK TABLE vynvori_commerce.commerce_quotes, vynvori_commerce.integration_inbox, vynvori_commerce.integration_outbox IN ACCESS EXCLUSIVE MODE;
   IF EXISTS (SELECT 1 FROM vynvori_commerce.commerce_quotes) OR EXISTS (SELECT 1 FROM vynvori_commerce.integration_inbox)
      OR EXISTS (SELECT 1 FROM vynvori_commerce.integration_outbox) THEN
     RAISE EXCEPTION 'refusing rollback: commerce rows exist; restore from backup instead of dropping signed quotes or events';
@@ -22,7 +29,9 @@ BEGIN
   DROP TABLE vynvori_commerce.integration_outbox;
   DROP TABLE vynvori_commerce.integration_inbox;
   DROP TABLE vynvori_commerce.commerce_quotes;
+  DROP FUNCTION vynvori_commerce.check_outbox_insert();
   DROP FUNCTION vynvori_commerce.check_outbox_transition();
+  DROP FUNCTION vynvori_commerce.check_inbox_insert();
   DROP FUNCTION vynvori_commerce.check_inbox_transition();
   DROP FUNCTION vynvori_commerce.check_quote_matches_version();
   DROP FUNCTION vynvori_commerce.reject_mutation();

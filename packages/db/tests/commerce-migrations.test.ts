@@ -16,8 +16,8 @@ const DOWN = () => readFileSync(join(planDir, "rollback/0001_commerce_core.down.
 const strip = (sql: string) => sql.replace(/--.*$/gm, "");
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here (the planSha256 argument alone is circular).
-const GOLDEN_PLAN_JSON_SHA256 = "be475e9f6d924989bac433d6be1898572ec2597901157ed60793d573e36494aa";
-const GOLDEN_0001_SQL_SHA256 = "4a586d3b541b5a329e2961a8f5dfd29fc9661e125adcf0db1c3f186350256f63";
+const GOLDEN_PLAN_JSON_SHA256 = "172d5d87f8a45f94e29b08a4b4b4e6a14a07447ffbac9f276ee2e746a28d9c5d";
+const GOLDEN_0001_SQL_SHA256 = "9f939d55d4c22b8e180d12d5f043d86540aa8db0d473b1f864a02dbb04ea5b72";
 
 test("commerce plan loads, pins the reviewed SQL and lists 0001 only (journal 0001, ADR-0030 S3)", () => {
   const plan = commerceMigrationPlan();
