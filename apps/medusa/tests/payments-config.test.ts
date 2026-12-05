@@ -14,7 +14,9 @@ import {
   RELICS_UNKNOWN_REASONS as CONTRACT_UNKNOWNS,
 } from "../../../packages/contracts/src/commerce-payments";
 import { RELICS_ERROR_KINDS, RELICS_REFUSAL_REASONS, RELICS_UNKNOWN_REASONS } from "../src/modules/ctokens/relics-errors";
-import { cardSuffix, ctokensCapWindowStart, isValidStatementSuffix, PAYMENT_BRAND_IDS, PAYMENTS_ENV_KEYS, PaymentsConfigError, parsePaymentsConfig } from "../src/payments/config";
+import { inspect } from "node:util";
+import { SERVICE_TAG_PATTERN } from "../../../packages/contracts/src/commerce-payments";
+import { cardSuffix, ctokensCapWindowStart, isValidStatementSuffix, MAX_TIMER_DELAY_MS, PAYMENT_BRAND_IDS, PAYMENTS_ENV_KEYS, PaymentsConfigError, parsePaymentsConfig, SERVICE_TAG } from "../src/payments/config";
 
 // Stripe-shaped SYNTHETIC values are assembled at runtime so no key-shaped literal sits in the repository.
 const stripeShaped = (...parts: string[]) => parts.join("_");
@@ -58,6 +60,31 @@ test("a complete configuration opens both tenders with typed values", () => {
   assert.ok(Object.isFrozen(config));
 });
 
+test("the relics timeout is bounded by the largest delay a Node timer honours", () => {
+  // Above 2^31 - 1 ms, AbortSignal.timeout throws or fires after 1 ms, so every relics call would be an unknown outcome.
+  assert.equal(MAX_TIMER_DELAY_MS, 2 ** 31 - 1);
+  assert.doesNotThrow(() => AbortSignal.timeout(MAX_TIMER_DELAY_MS));
+  const config = parsePaymentsConfig({ ...full, PAYMENTS_RELICS_TIMEOUT_MS: String(MAX_TIMER_DELAY_MS) });
+  assert.equal(config.ctokens.open && config.ctokens.relics.timeoutMs, MAX_TIMER_DELAY_MS);
+  assert.throws(() => parsePaymentsConfig({ ...full, PAYMENTS_RELICS_TIMEOUT_MS: String(MAX_TIMER_DELAY_MS + 1) }), PaymentsConfigError);
+});
+
+test("logging the parsed configuration never prints a secret", () => {
+  const config = parsePaymentsConfig(full);
+  for (const shown of [JSON.stringify(config), inspect(config, { depth: 10 }), JSON.stringify(config.card), inspect(config.ctokens, { depth: 10 }), String(JSON.stringify({ context: config }))]) {
+    for (const secret of [SECRET, WEBHOOK, RELICS_SECRET]) assert.equal(shown.includes(secret), false, shown);
+    assert.ok(shown.includes("[redacted]"));
+  }
+  assert.ok(config.card.open && config.card.secretKey === SECRET, "code that asks for the secret still reads it");
+  assert.ok(config.ctokens.open && config.ctokens.relics.clientSecret === RELICS_SECRET);
+  assert.ok(config.ctokens.open && Object.isFrozen(config.ctokens.relics) && Object.isFrozen(config.card));
+});
+
+test("contracts: the service tag pattern equals the parser's", () => {
+  assert.equal(SERVICE_TAG.source, SERVICE_TAG_PATTERN.source);
+  assert.equal(SERVICE_TAG.flags, SERVICE_TAG_PATTERN.flags);
+});
+
 test("a brand without a suffix, or an unknown brand, gets no suffix, so card refuses for it", () => {
   const config = parsePaymentsConfig({ ...full, PAYMENTS_STRIPE_SUFFIX_MEMESKINS: undefined });
   assert.equal(cardSuffix(config, "vynvori"), "SYNTHETIC A");
@@ -89,6 +116,9 @@ test("malformed values stop startup, naming the key and never the value", () => 
     [{ PAYMENTS_RELICS_CLIENT_SECRET: `${RELICS_SECRET}\n` }, "PAYMENTS_RELICS_CLIENT_SECRET"],
     [{ PAYMENTS_RELICS_TIMEOUT_MS: "0" }, "PAYMENTS_RELICS_TIMEOUT_MS"],
     [{ PAYMENTS_RELICS_TIMEOUT_MS: "1.5" }, "PAYMENTS_RELICS_TIMEOUT_MS"],
+    [{ PAYMENTS_RELICS_TIMEOUT_MS: "2147483648" }, "PAYMENTS_RELICS_TIMEOUT_MS"],
+    [{ PAYMENTS_RELICS_TIMEOUT_MS: "5000000000" }, "PAYMENTS_RELICS_TIMEOUT_MS"],
+    [{ PAYMENTS_RELICS_CLIENT_ID: "synthetic:client" }, "PAYMENTS_RELICS_CLIENT_ID"],
     [{ PAYMENTS_CTOKENS_MAX_PER_ORDER: "-1" }, "PAYMENTS_CTOKENS_MAX_PER_ORDER"],
     [{ PAYMENTS_CTOKENS_MAX_PER_CUSTOMER_PER_DAY: "1e3" }, "PAYMENTS_CTOKENS_MAX_PER_CUSTOMER_PER_DAY"],
     [{ PAYMENTS_CTOKENS_MAX_PER_ORDER: "99999999999999999" }, "PAYMENTS_CTOKENS_MAX_PER_ORDER"],

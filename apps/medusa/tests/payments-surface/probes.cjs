@@ -12,7 +12,7 @@ const { settle, fact } = require("../commerce-surface/probes/util.cjs");
 
 const PROVIDER = "pp_vynprobe_probe";
 const dir = process.env.VYN_PAYPROBE_DIR;
-const setMode = mode => fs.writeFileSync(path.join(dir, "control.json"), JSON.stringify({ authorize: mode }));
+const setMode = (mode, throws = []) => fs.writeFileSync(path.join(dir, "control.json"), JSON.stringify({ authorize: mode, throw: throws }));
 const calls = () => fs.readFileSync(path.join(dir, "calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
 let mark = 0;
 const since = () => { const all = calls(); const fresh = all.slice(mark); mark = all.length; return fresh; };
@@ -42,7 +42,7 @@ exports.default = async function ({ container }) {
     const { result: collection } = await flows.createPaymentCollectionForCartWorkflow(container).run({ input: { cart_id: cart.id } });
     return { cart, collection };
   }
-  const browserData = { capture_method: "manual", metadata: { service: "SYNTHETIC_forged" }, statement_descriptor_suffix: "SYNTHETIC_FORGED", brand: "SYNTHETIC_forged_brand", account_id: "ffffffffffffffffffffffff" };
+  const browserData = { capture_method: "manual", metadata: { service: "SYNTHETIC_forged" }, statement_descriptor_suffix: "SYNTHETIC_FORGED", brand: "SYNTHETIC_forged_brand", account_id: "ffffffffffffffffffffffff", vynvori: { forged: true, set_by: "browser" } };
   since();
 
   // Fact 6: a provider can be enabled on one region only; a session for it in another region is refused.
@@ -73,6 +73,12 @@ exports.default = async function ({ container }) {
     });
     assert.equal(initiate.data.session_id, session.id, "Medusa adds session_id to the data it passes the provider");
     assert.equal(stored.data.capture_method, "automatic", "a key the provider returns overrides the browser value");
+    // The jsonb update deep-merges into the row created with the browser's data: the provider's fields win, but a nested
+    // browser key the provider does not return survives inside data.vynvori.
+    fact("pay.session_data_deep_merge", { storedVynvori: stored.data.vynvori, providerFieldsWin: stored.data.vynvori?.set_by === "provider", nestedBrowserKeySurvives: stored.data.vynvori?.forged === true });
+    assert.equal(stored.data.vynvori.set_by, "provider", "a field the provider returns inside data.vynvori wins");
+    assert.equal(stored.data.vynvori.session_id, session.id);
+    assert.equal(stored.data.vynvori.forged, true, "a nested browser key the provider does not return survives (deep merge)");
     assert.deepEqual(Object.keys(browserData).filter(k => !(k in initiate.data)), [], "every browser-supplied data key reaches initiatePayment");
     assert.deepEqual(browserKeysStored.sort(), ["account_id", "brand", "metadata", "statement_descriptor_suffix"], "browser keys the provider does not return persist in the stored session data");
     fact("pay.initiate_context", { contextKeys: initiate.contextKeys, idempotencyKeyIsSessionId: initiate.idempotencyKey === session.id, amount: initiate.amount, amountType: typeof initiate.amount, currency: initiate.currency });
@@ -85,6 +91,44 @@ exports.default = async function ({ container }) {
       viaQueryFromPaymentCollection: reachable.cart.sales_channel_id === usd.channel.id,
       providerContainerHasQuery: constructed?.hasQuery ?? null, providerContainerHasRemoteQuery: constructed?.hasRemoteQuery ?? null,
     });
+  }
+
+  // Fact 3c: a provider that refuses browser data by throwing from initiatePayment leaves no session behind.
+  {
+    const other = await cartReady(usd.region, "us", "usd");
+    setMode("captured", ["initiatePayment"]);
+    since();
+    let refused;
+    try { await flows.createPaymentSessionsWorkflow(container).run({ input: { payment_collection_id: other.collection.id, provider_id: PROVIDER, customer_id: customer.id, data: browserData } }); } catch (error) { refused = String(error.message); }
+    setMode("captured");
+    const seen = since();
+    const left = (await query.graph({ entity: "payment_session", filters: { payment_collection_id: other.collection.id }, fields: ["id"] })).data;
+    fact("pay.initiate_refusal_leaves_no_session", { refused: Boolean(refused), sessionsLeft: left.length, providerCalls: seen.map(c => c.method) });
+    assert.ok(refused);
+    assert.equal(left.length, 0, "a throwing initiatePayment removes the session row");
+    assert.equal(seen.some(c => c.method === "deleteSession" || c.method === "deletePayment"), false, "no delete call when initiate threw");
+  }
+
+  // Fact 3b: the Store route POST /store/payment-collections/:id/payment-sessions/:session_id (client_data) runs
+  // updatePaymentSessionClientDataWorkflow. The provider's updatePayment sees the stored data plus `client`, and Medusa
+  // stores exactly what updatePayment returns. A browser cannot reach the top level, so it cannot replace data.vynvori.
+  {
+    since();
+    const clientData = { vynvori: { forged: true, set_by: "browser" }, capture_method: "manual", amount: 1 };
+    await flows.updatePaymentSessionClientDataWorkflow(container).run({ input: { payment_collection_id: collection.id, payment_session_id: session.id, client_data: clientData } });
+    const update = since().find(c => c.method === "updatePayment");
+    const stored = (await query.graph({ entity: "payment_session", filters: { id: session.id }, fields: ["data", "amount"] })).data[0];
+    fact("pay.client_data_update", {
+      providerSeesStoredVynvori: update?.data?.vynvori?.set_by === "provider",
+      providerSeesClientNested: JSON.stringify(update?.data?.client) === JSON.stringify(clientData),
+      storedVynvori: stored.data.vynvori, storedCaptureMethod: stored.data.capture_method, storedClientKeys: Object.keys(stored.data.client ?? {}).sort(), amount: Number(stored.amount),
+    });
+    assert.ok(update, "client_data reaches updatePayment");
+    assert.deepEqual(update.data.client, clientData, "browser client_data arrives only under data.client");
+    assert.equal(stored.data.vynvori.set_by, "provider", "client_data cannot replace data.vynvori");
+    assert.equal(stored.data.vynvori.session_id, session.id);
+    assert.equal(stored.data.capture_method, "automatic", "client_data cannot replace a top-level key");
+    assert.equal(Number(stored.amount), Number(session.amount), "client_data does not change the amount");
   }
 
   // Fact 2: Medusa's own write fails after the provider succeeded -> Medusa calls cancelPayment.
@@ -100,6 +144,60 @@ exports.default = async function ({ container }) {
     assert.equal(cancels.length, 1, "exactly one cancelPayment after the provider succeeded and Medusa's write failed");
     const left = (await query.graph({ entity: "payment_session", filters: { id: session.id }, fields: ["status", "authorized_at", "payment.id"] })).data;
     fact("pay.session_after_cancel", { sessions: left.map(s => ({ status: s.status, authorized: Boolean(s.authorized_at), payment: Boolean(s.payment?.id) })) });
+  }
+
+  // Fact 2b: as fact 2, but the provider's cancelPayment throws (for card: a captured PaymentIntent cannot be cancelled).
+  {
+    const other = await cartReady(usd.region, "us", "usd");
+    await flows.createPaymentSessionsWorkflow(container).run({ input: { payment_collection_id: other.collection.id, provider_id: PROVIDER, customer_id: customer.id, data: {} } });
+    setMode("poison", ["cancelPayment"]);
+    since();
+    let failed;
+    try { await flows.completeCartWorkflow(container).run({ input: { id: other.cart.id } }); } catch (error) { failed = String(error.message); }
+    await settle(500);
+    const seen = since();
+    setMode("captured");
+    const orders = (await query.graph({ entity: "order_cart", filters: { cart_id: other.cart.id }, fields: ["order_id"] })).data;
+    const sessions = (await query.graph({ entity: "payment_session", filters: { payment_collection_id: other.collection.id }, fields: ["status", "authorized_at", "payment.id"] })).data;
+    fact("pay.cancel_throws_after_medusa_write_failure", {
+      completionFailed: Boolean(failed), message: failed?.slice(0, 160), authorizeCalls: seen.filter(c => c.method === "authorizePayment").length,
+      cancelPaymentCalls: seen.filter(c => c.method === "cancelPayment").length, order: seen.map(c => c.method), ordersCreated: orders.length,
+      sessions: sessions.map(s => ({ status: s.status, authorized: Boolean(s.authorized_at), payment: Boolean(s.payment?.id) })),
+    });
+    assert.ok(failed, "completion still fails");
+    assert.equal(orders.length, 0, "no order exists for the cart");
+    assert.equal(seen.filter(c => c.method === "cancelPayment").length, 1, "a throwing cancelPayment is not retried");
+  }
+
+  // Fact 8: the provider throws from capturePayment (an error or a timeout with an unknown outcome).
+  {
+    const other = await cartReady(usd.region, "us", "usd");
+    await flows.createPaymentSessionsWorkflow(container).run({ input: { payment_collection_id: other.collection.id, provider_id: PROVIDER, customer_id: customer.id, data: {} } });
+    setMode("authorized");
+    const { result: order } = await flows.completeCartWorkflow(container).run({ input: { id: other.cart.id } });
+    const payment = (await query.graph({ entity: "order", filters: { id: order.id }, fields: ["payment_collections.payments.id"] })).data[0].payment_collections[0].payments[0];
+    setMode("captured", ["capturePayment"]);
+    since();
+    let failed;
+    try { await flows.capturePaymentWorkflow(container).run({ input: { payment_id: payment.id } }); } catch (error) { failed = String(error.message); }
+    const firstCalls = since().filter(c => c.method === "capturePayment");
+    const afterFail = (await query.graph({ entity: "payment", filters: { id: payment.id }, fields: ["captured_at", "captures.id"] })).data[0];
+    setMode("captured");
+    await flows.capturePaymentWorkflow(container).run({ input: { payment_id: payment.id } });
+    const retryCalls = since().filter(c => c.method === "capturePayment");
+    const afterRetry = (await query.graph({ entity: "payment", filters: { id: payment.id }, fields: ["captured_at", "captures.id"] })).data[0];
+    fact("pay.capture_throws", {
+      errorReraised: Boolean(failed), providerCalls: firstCalls.length, captureRowsAfterThrow: afterFail.captures.length, capturedAtAfterThrow: Boolean(afterFail.captured_at),
+      retryProviderCalls: retryCalls.length, retryIdempotencyKeyDiffers: firstCalls[0]?.idempotencyKey !== retryCalls[0]?.idempotencyKey,
+      captureRowsAfterRetry: afterRetry.captures.length, capturedAtAfterRetry: Boolean(afterRetry.captured_at),
+    });
+    assert.ok(failed, "a throwing capturePayment fails the workflow");
+    assert.equal(firstCalls.length, 1, "Medusa does not retry a throwing capturePayment");
+    assert.equal(afterFail.captures.length, 0, "the Capture row is deleted when the provider throws");
+    assert.equal(afterFail.captured_at, null);
+    assert.equal(retryCalls.length, 1);
+    assert.notEqual(firstCalls[0].idempotencyKey, retryCalls[0].idempotencyKey, "a manual capture retry carries a new idempotency key (the new Capture id)");
+    assert.equal(afterRetry.captures.length, 1);
   }
 
   // Fact 1: authorizePayment returning `captured` -> one Payment, one Capture; completion is idempotent.
@@ -162,5 +260,31 @@ exports.default = async function ({ container }) {
     assert.equal(replay.length, 0, "a refund replay with the same key does not call the provider again");
     assert.ok(over); assert.equal(overCalls.length, 0);
     assert.equal(refunds.length, 2);
+  }
+
+  // Fact 9: the provider throws from refundPayment, then the same key is retried.
+  {
+    setMode("captured", ["refundPayment"]);
+    since();
+    let failed;
+    try { await flows.refundPaymentWorkflow(container).run({ input: { payment_id: paymentId, amount: 1, idempotency_key: "SYNTHETIC_refund_4" } }); } catch (error) { failed = String(error.message); }
+    const firstCalls = since().filter(c => c.method === "refundPayment");
+    const rows = async () => (await query.graph({ entity: "refund", filters: { idempotency_key: "SYNTHETIC_refund_4" }, fields: ["id", "status", "deleted_at"], withDeleted: true })).data;
+    const afterFail = await rows();
+    setMode("captured");
+    await flows.refundPaymentWorkflow(container).run({ input: { payment_id: paymentId, amount: 1, idempotency_key: "SYNTHETIC_refund_4" } });
+    const retryCalls = since().filter(c => c.method === "refundPayment");
+    const afterRetry = await rows();
+    fact("pay.refund_throws", {
+      errorReraised: Boolean(failed), providerCalls: firstCalls.length, rowsAfterThrow: afterFail.map(r => ({ status: r.status, softDeleted: Boolean(r.deleted_at) })),
+      retryProviderCalls: retryCalls.length, retrySameKey: retryCalls[0]?.idempotencyKey === "SYNTHETIC_refund_4",
+      rowsAfterRetry: afterRetry.map(r => ({ status: r.status, softDeleted: Boolean(r.deleted_at) })),
+    });
+    assert.ok(failed, "a throwing refundPayment fails the workflow");
+    assert.equal(firstCalls.length, 1, "Medusa does not retry a throwing refundPayment");
+    assert.equal(firstCalls[0].idempotencyKey, "SYNTHETIC_refund_4");
+    assert.equal(retryCalls.length, 1);
+    assert.equal(retryCalls[0].idempotencyKey, "SYNTHETIC_refund_4", "a refund retry with the same key reaches the provider with the same key");
+    assert.equal(afterRetry.length, 1, "the failed row is resumed, not duplicated");
   }
 };

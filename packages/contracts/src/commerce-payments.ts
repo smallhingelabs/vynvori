@@ -29,6 +29,9 @@ export const RelicsAuthorizationIdSchema = z.string().regex(/^pay_auth_[A-Za-z0-
 export const RelicsReferenceSchema = z.string().regex(/^[\x21-\x7e]{1,200}$/);
 const PositiveIntSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 
+/** The service tag on every PaymentIntent (D2): letters, digits, dot, dash, underscore. Pinned equal to the Medusa parser. */
+export const SERVICE_TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
 /**
  * Server-owned card data (ADR-0029 D2), stored under `data.vynvori` by `vynvori-stripe`. The Stripe PaymentIntent fields
  * the stock provider stores beside it are Stripe's own; this records what VYNVORI set and must match the intent.
@@ -38,7 +41,7 @@ export const CardPaymentDataV1Schema = z
     schemaVersion: z.literal("payments-card.v1"),
     tender: z.literal("card"),
     brand: StorefrontIdSchema,
-    service: z.string().min(1),
+    service: z.string().regex(SERVICE_TAG_PATTERN),
     cartId: MedusaIdSchema,
     paymentCollectionId: MedusaIdSchema,
     sessionId: MedusaIdSchema,

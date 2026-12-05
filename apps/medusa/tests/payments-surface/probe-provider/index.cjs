@@ -19,6 +19,10 @@ const record = (method, input, extra = {}) => {
   fs.appendFileSync(path.join(dir(), "calls.jsonl"), `${JSON.stringify(entry)}\n`);
 };
 
+const throwIfAsked = method => {
+  if ((control().throw ?? []).includes(method)) throw new Error(`SYNTHETIC_probe ${method} failed`);
+};
+
 class VynPaymentProbe extends AbstractPaymentProvider {
   static identifier = "vynprobe";
 
@@ -33,8 +37,12 @@ class VynPaymentProbe extends AbstractPaymentProvider {
 
   async initiatePayment(input) {
     record("initiatePayment", input);
+    throwIfAsked("initiatePayment");
     // The server-owned part of the session data lives under one key the provider controls.
-    return { id: `SYNTHETIC_probe_${input.data?.session_id ?? "none"}`, data: { vyn_probe: { set_by: "provider", session_id: input.data?.session_id ?? null }, capture_method: "automatic" } };
+    // `vynvori` is the contract's PAYMENT_DATA_KEY: the real providers return it, so the probes can show the provider's
+    // value replaces a browser-sent one.
+    const owned = { set_by: "provider", session_id: input.data?.session_id ?? null };
+    return { id: `SYNTHETIC_probe_${input.data?.session_id ?? "none"}`, data: { vyn_probe: owned, vynvori: owned, capture_method: "automatic" } };
   }
 
   async authorizePayment(input) {
@@ -49,11 +57,13 @@ class VynPaymentProbe extends AbstractPaymentProvider {
     return { status: mode === "authorized" ? PaymentSessionStatus.AUTHORIZED : PaymentSessionStatus.CAPTURED, data: { ...input.data, vyn_probe_authorized: true } };
   }
 
-  async capturePayment(input) { record("capturePayment", input); return { data: input.data }; }
-  async cancelPayment(input) { record("cancelPayment", input); return { data: input.data }; }
+  // control.json `throw: ["capturePayment", ...]` makes those methods throw after recording the call, standing in for a
+  // provider error or a timeout whose outcome is unknown.
+  async capturePayment(input) { record("capturePayment", input); throwIfAsked("capturePayment"); return { data: input.data }; }
+  async cancelPayment(input) { record("cancelPayment", input); throwIfAsked("cancelPayment"); return { data: input.data }; }
   async deletePayment(input) { record("deletePayment", input); return { data: input.data }; }
   async getPaymentStatus(input) { record("getPaymentStatus", input); return { status: PaymentSessionStatus.CAPTURED, data: input.data }; }
-  async refundPayment(input) { record("refundPayment", input); return { data: { ...input.data, vyn_probe_last_refund: input.amount } }; }
+  async refundPayment(input) { record("refundPayment", input); throwIfAsked("refundPayment"); return { data: { ...input.data, vyn_probe_last_refund: input.amount } }; }
   async retrievePayment(input) { record("retrievePayment", input); return { data: input.data }; }
   async updatePayment(input) { record("updatePayment", input); return { data: input.data }; }
   async getWebhookActionAndData(payload) {

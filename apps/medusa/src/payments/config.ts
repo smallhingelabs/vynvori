@@ -9,6 +9,7 @@
 //   the plan's stated fallback while the founder has not named a zone.
 // Opening here is configuration only: the flags (`payments.live`, `payments.ctokens_live`) and the sandbox gate stay
 // separate and closed.
+import { inspect } from "node:util";
 import type { RelicsClientConfig } from "../modules/ctokens/relics-client";
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -54,11 +55,35 @@ export type CtokensConfig =
 
 export type PaymentsConfig = Readonly<{ card: CardConfig; ctokens: CtokensConfig }>;
 
-/** Service tag: what `metadata.service` carries on every PaymentIntent (D2). Letters, digits, dot, dash, underscore. */
-const SERVICE_TAG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/**
+ * Service tag: what `metadata.service` carries on every PaymentIntent (D2). Letters, digits, dot, dash, underscore.
+ * A copy of SERVICE_TAG_PATTERN in packages/contracts/src/commerce-payments.ts (CommonJS cannot import it); a test pins
+ * both equal.
+ */
+export const SERVICE_TAG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** Stripe test-mode keys only: a standard or restricted test secret. A live key is refused here (payments.live is false). */
 const STRIPE_TEST_SECRET = /^(sk|rk)_test_[A-Za-z0-9]{10,255}$/;
 const STRIPE_WEBHOOK_SECRET = /^whsec_[A-Za-z0-9]{10,255}$/;
+/**
+ * The largest delay a Node timer accepts (2^31 - 1 ms). Above it, `AbortSignal.timeout` either throws
+ * (ERR_OUT_OF_RANGE) or, from 2^31 to 2^32 - 1, fires after 1 ms, so every relics call would end as an unknown outcome.
+ * This is the runtime's limit, not a policy value: the founder may set any timeout up to it.
+ */
+export const MAX_TIMER_DELAY_MS = 2_147_483_647;
+/** The relics client id goes into an HTTP Basic header as `id:secret`, so it must not contain a colon. */
+const RELICS_CLIENT_ID = /^[\x21-\x39\x3b-\x7e]{1,200}$/;
+const REDACTED = "[redacted]";
+
+/**
+ * Freezes `value` and makes JSON.stringify, console.log and util.inspect print `[redacted]` for each secret field, so a
+ * logged config or an error context never carries a key. The fields stay readable by code that asks for them.
+ */
+function redacting<T extends object>(value: T, secretFields: readonly (keyof T)[]): Readonly<T> {
+  const shown = () => Object.fromEntries(Object.entries(value).map(([key, field]) => [key, secretFields.includes(key as keyof T) ? REDACTED : field]));
+  Object.defineProperty(value, "toJSON", { value: shown, enumerable: false });
+  Object.defineProperty(value, inspect.custom, { value: (_depth: number, options: object) => inspect(shown(), options), enumerable: false });
+  return Object.freeze(value);
+}
 
 /**
  * Stripe's rules for a Latin statement-descriptor suffix (docs.stripe.com/get-started/account/statement-descriptors,
@@ -77,10 +102,11 @@ function read(env: Env, key: string): string | undefined {
   return value;
 }
 
-function positiveInteger(env: Env, key: string): number | undefined {
+function positiveInteger(env: Env, key: string, max = Number.MAX_SAFE_INTEGER): number | undefined {
   const value = read(env, key);
   if (value === undefined) return undefined;
   if (!/^[1-9][0-9]{0,15}$/.test(value) || !Number.isSafeInteger(Number(value))) throw new PaymentsConfigError(key, "must be a positive whole number");
+  if (Number(value) > max) throw new PaymentsConfigError(key, `must be at most ${max}`);
   return Number(value);
 }
 
@@ -111,7 +137,7 @@ export function parsePaymentsConfig(env: Env): PaymentsConfig {
     suffixes[brand as PaymentBrandId] = suffix;
   }
   const card: CardConfig = secretKey !== undefined && webhookSecret !== undefined && serviceTag !== undefined
-    ? { open: true, secretKey, webhookSecret, serviceTag, suffixes: Object.freeze(suffixes) }
+    ? redacting({ open: true as const, secretKey, webhookSecret, serviceTag, suffixes: Object.freeze(suffixes) }, ["secretKey", "webhookSecret"])
     : { open: false, reason: closedOrPartial([secretKey, webhookSecret, serviceTag]) };
 
   // ctokens.
@@ -122,9 +148,9 @@ export function parsePaymentsConfig(env: Env): PaymentsConfig {
     if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new PaymentsConfigError(k.relicsBaseUrl, "must be an https origin or path with no credentials, query or fragment");
   }
   const clientId = read(env, k.relicsClientId);
-  if (clientId !== undefined && !/^[\x21-\x7e]{1,200}$/.test(clientId)) throw new PaymentsConfigError(k.relicsClientId, "must be printable ASCII without spaces");
+  if (clientId !== undefined && !RELICS_CLIENT_ID.test(clientId)) throw new PaymentsConfigError(k.relicsClientId, "must be printable ASCII without spaces or colons");
   const clientSecret = read(env, k.relicsClientSecret);
-  const timeoutMs = positiveInteger(env, k.relicsTimeoutMs);
+  const timeoutMs = positiveInteger(env, k.relicsTimeoutMs, MAX_TIMER_DELAY_MS);
   const maxPerOrder = positiveInteger(env, k.ctokensMaxPerOrder);
   const maxPerCustomerPerDay = positiveInteger(env, k.ctokensMaxPerCustomerPerDay);
   if (maxPerOrder !== undefined && maxPerCustomerPerDay !== undefined && maxPerOrder > maxPerCustomerPerDay) {
@@ -132,7 +158,7 @@ export function parsePaymentsConfig(env: Env): PaymentsConfig {
   }
   const ctokensValues = [baseUrl, clientId, clientSecret, timeoutMs, maxPerOrder, maxPerCustomerPerDay];
   const ctokens: CtokensConfig = ctokensValues.every(value => value !== undefined)
-    ? { open: true, relics: { baseUrl: baseUrl as string, clientId: clientId as string, clientSecret: clientSecret as string, timeoutMs: timeoutMs as number }, maxPerOrder: maxPerOrder as number, maxPerCustomerPerDay: maxPerCustomerPerDay as number, capWindow: "utc_day" }
+    ? Object.freeze({ open: true as const, relics: redacting({ baseUrl: baseUrl as string, clientId: clientId as string, clientSecret: clientSecret as string, timeoutMs: timeoutMs as number }, ["clientSecret"]), maxPerOrder: maxPerOrder as number, maxPerCustomerPerDay: maxPerCustomerPerDay as number, capWindow: "utc_day" as const })
     : { open: false, reason: closedOrPartial(ctokensValues) };
 
   return Object.freeze({ card, ctokens });

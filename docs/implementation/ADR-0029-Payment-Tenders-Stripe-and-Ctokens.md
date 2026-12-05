@@ -328,8 +328,25 @@ The probe provider is never in `src/` or `medusa-config.ts`, and a test checks t
 | 5 | Webhook path for a custom provider | `POST /hooks/payment/<identifier>_<id>` (and the `pp_`-prefixed form) returns 200 and passes VYNVORI's foundation boundary. The provider's `getWebhookActionAndData` runs a few seconds later (Medusa delays it). An unknown provider returns 400 | `pay.webhook_route` | P2's webhook URL is `/hooks/payment/vynvori-stripe_<id>` (identifier plus registration id), set by the founder (D12) |
 | 6 | Provider on one region only | A session for a provider not enabled in the cart's region is refused (`Payment provider … is not enabled in the cart's region`), and the provider is never called | `pay.provider_is_region_scoped` | D1 and D6 hold: enable `ctokens` only on USD regions |
 | 7 | Refund after a capture inside authorize | `refundPaymentWorkflow` calls `refundPayment` once with the workflow's `idempotency_key` in `context.idempotency_key`. **The amount arrives as a BigNumber, not a plain number.** A replay with the same key creates no second refund and makes no provider call. An over-refund is refused by Medusa before the provider is called. Partial refunds add up as rows | `pay.refund_after_capture_in_authorize` | D5 holds. P4 converts the BigNumber, and refuses anything that is not a whole number of cents, before calling relics |
+| 8 | Does the stored `data` merge deeply? | **Yes.** The session row is created with the request's `data` and then updated with the provider's answer, and the jsonb update **deep-merges**. A field the provider returns inside `data.vynvori` wins, but **a nested browser key the provider does not return survives inside `data.vynvori`** (`forged: true` stayed). A provider that throws from `initiatePayment` leaves no session row, and Medusa makes no delete call | `pay.session_data_deep_merge`, `pay.initiate_refusal_leaves_no_session` | Fact 3's rule is not enough on its own. **P2 and P4 refuse (throw from `initiatePayment`) when the request `data` has any key other than `session_id` and the server-owned `vynvori` built by the S6 route.** Every reader parses `data.vynvori` with the strict v1 schema, so an extra key fails closed and raises a finding |
+| 9 | Can `client_data` rewrite server data? | The Store route `POST /store/payment-collections/:id/payment-sessions/:session_id` runs `updatePaymentSessionClientDataWorkflow`. `updatePayment` receives the **stored** data plus the browser's object under **`data.client` only**, and Medusa stores what `updatePayment` returns (deep-merged). `client_data` cannot change `data.vynvori`, a top-level key or the amount | `pay.client_data_update` | P2 and P4 ignore `data.client`, and `updatePayment` returns only server-computed data. The route stays behind the foundation boundary unless M4 S6 allows it |
+| 10 | Provider throws from `cancelPayment` during compensation | Completion fails with a generic `Payment authorization failed`. **The cancel error is not surfaced, `cancelPayment` is not retried, and no order or payment exists.** The session stays `pending` | `pay.cancel_throws_after_medusa_write_failure` | **A failed cancel leaves no trace in Medusa.** P2 and P4 must record a finding *before* throwing from `cancelPayment` (for card: refund the succeeded PaymentIntent, see the card compensation note below). The P6 pass must look for captured provider objects with no Medusa payment |
+| 11 | Provider throws from `capturePayment` | The workflow fails with the error. The provider is called once. **The Capture row is deleted** and `captured_at` stays unset. A manual retry succeeds, but **with a new idempotency key** (the new Capture id) | `pay.capture_throws` | Medusa treats a throw as "nothing captured", so a provider must never throw on an unknown outcome it cannot rule out. It returns an error result and raises a finding, and P6 reconciles. Capture idempotency at the provider must not rely on Medusa's capture key. It uses a key derived from the session, as P3 already does with `settlementReference` |
+| 12 | Provider throws from `refundPayment` | The workflow fails with the error. The provider is called once. The Refund row is marked `failed` and soft-deleted. **A retry with the same `idempotency_key` resumes that row** and reaches the provider with the same key, and the row ends `succeeded` | `pay.refund_throws` | Refund retries are key-stable. The operator refund command (P6) always passes an explicit `idempotency_key` and reuses it on retry |
 
 **Also observed (for P4).** Medusa amounts are decimals in the currency's **major** unit (M4 S1 fact `line.server_unit_price_is_major_unit_decimal`; a USD total of 36 means $36.00). `amount_ctokens` is therefore the total × 100, and it must come out as an integer. A non-integer result refuses.
+
+**Card compensation (review A1).** Fact 2 applies to card too: with automatic capture, the stock Stripe provider can answer `captured` and then get `cancelPayment` after Medusa's write fails. A succeeded PaymentIntent cannot be cancelled. **P2's `cancelPayment` must refund the intent with the key `vyn:cancel:<session_id>`, or record a finding and throw if the refund outcome is unknown.** It must never swallow the error. Fact 10 shows Medusa keeps no trace, so the finding is the only record. P2 tests this path.
+
+**Push ingestion (review A4).** Until Root and M4 decide on fact 1, D10's push events do **not** speed up ingestion for either tender. P6 assumes pull only.
+
+**Carried to P4 (P3 review follow-ups, already on `main`).**
+- `RelicsClient.parseConfig` gets the same timeout bound as the parser (2^31 − 1 ms).
+- The relics client gets a response size cap.
+- An `authorize()` replay answers `ok` even for a hold that has been released or rejected, so P4 checks the hold's status before treating it as live.
+- The rule that a 401 means refused is checked against the TCM `service.relics` source.
+
+**Startup wiring (review A7).** P2 or P4 calls `parsePaymentsConfig` from `medusa-config.ts`, so that a malformed key really stops startup, and tests that wiring.
 
 **Configuration (`parsePaymentsConfig`).**
 - **Closed unless set.** A tender stays closed until all its keys are set. The closed state reports `reason: "unset"` (nothing set) or `"partial"`.
@@ -348,9 +365,13 @@ The probe provider is never in `src/` or `medusa-config.ts`, and a test checks t
 - **ctokens** opens when the four `PAYMENTS_RELICS_*` values and both caps are set:
   - the relics URL must be `https` with no credentials, query or fragment
   - the timeout and caps must be positive whole numbers
+  - the timeout must be at most 2,147,483,647 ms, the largest delay a Node timer honours. Above it, `AbortSignal.timeout` throws or fires after 1 ms, so every relics call would end as an unknown outcome. This is the runtime's limit, not a policy value, and the founder may set a lower one (review B1)
+  - the client id must not contain `:`, because it is sent in an HTTP Basic header (review A6)
   - the per-order cap must not exceed the daily cap
 - **Daily cap window: the UTC calendar day.** This is the plan's fallback while no zone is named (`ctokensCapWindowStart`). A zone needs a new key name from Root.
 - **Malformed values stop startup.** A set but malformed value throws `PaymentsConfigError`, which names the key and never the value (tested).
+- **Secrets are redacted when logged.** The open card config and the relics config print `[redacted]` for every secret through `JSON.stringify` and `util.inspect`. Code still reads the values. The objects are frozen (tested, review A5).
+- **Service tag pattern.** `SERVICE_TAG_PATTERN` in the contracts is pinned equal to the parser's pattern, and `CardPaymentDataV1.service` uses it (review A8).
 - **Brand list pinned.** `PAYMENT_BRAND_IDS` is pinned equal to the web brand registry. Every key name is pinned to `.env.example`.
 
 **Contracts (`commerce-payments.ts`, additive).**
