@@ -124,6 +124,40 @@ Owed by the founder before a sandbox seed (the file, kept outside the repository
 - which storefronts sell the tee;
 - the zone names behind "front, back and side".
 
+## S3 addendum (commerce journal 0001 and store, 2026-12-05)
+
+S3 adds the commerce journal `packages/db/commerce-migrations/` (allocated journal number `0001`, advisory-lock key `(742110, 5)`), its loopback-only runner `src/commerce-migrations.ts`, and the store `src/commerce-store.ts`. Nothing under `apps/` imports either yet; S4 is the first caller. No flag, route, grant, role, dependency or Medusa change.
+
+- **Schema `vynvori_commerce`.** Three tables, all protected against `DELETE` and `TRUNCATE` by triggers:
+  - `commerce_quotes` (D2): fully immutable. Unique on `quote_id`, on `content_sha256` and on `(owner_user_id, idempotency_key)`. It also stores `request_sha256`, the hash of the canonical create request, so the same key with a different request is a conflict and never a second quote. Composite foreign keys point to the frozen composition version and to the print profile. A `BEFORE INSERT` trigger also checks that the owner, storefront, scene hash and profile are the frozen version's own (D6, C-08), so a mismatched quote cannot be stored even by a buggy caller.
+  - `integration_inbox` (D8): unique on `(producer, event_id)` and on `(producer, nonce)`. Only the status moves, and only forward: `received` to `processed`, `quarantined` or `parked`, and `parked` to `processed` or `quarantined`. `quarantined` and `parked` need a reason code.
+  - `integration_outbox` (D11): the message (topic, aggregate, key, payload, hash) is immutable. Delivery bookkeeping uses `pending`, `in_flight` with a lease and claim token, `delivered` and `dead`. `delivered` and `dead` are final, and a dead letter is replayed by enqueuing a new row under a new key. `attempts` never decreases.
+- **No business value in the DDL or the store.** There is no default lifetime, lease, retry delay, attempt cap or batch size. Every number is a required argument from the caller's typed configuration, and a missing one is `INVALID_ARGUMENT` before any SQL runs. The store signs and prices nothing: it stores the S4-signed record as given. It rejects a timestamp that would not round-trip byte-for-byte through `timestamptz`, because the signature covers the string.
+- **Store semantics.**
+  - `insertQuote` is idempotent on `(owner, key)` and returns `replayed: true` with the stored row.
+  - `getQuoteForOwner` returns `null` for another owner's quote, exactly as for a missing one.
+  - `receiveInboxEvent` reports a redelivery as a same-payload duplicate. A reused event id or nonce with another payload is a duplicate with `samePayload: false`, which the caller must not process.
+  - `claimInboxEvents` uses `FOR UPDATE SKIP LOCKED` inside the caller's transaction.
+  - `enqueueOutbox` runs in the caller's transaction and is idempotent on its key; a different payload under the same key is `EVENT_CONFLICT`.
+  - `claimOutbox` is one `UPDATE ... SKIP LOCKED` that also re-leases expired leases with a fresh token.
+  - `ackOutbox` and `failOutbox` need the live token, otherwise `STALE_CLAIM`.
+  - Delivery is at least once, and consumers deduplicate on the key.
+- **Rollback** `rollback/0001_commerce_core.down.sql` is one `DO` block under the runner's lock. It refuses while a later commerce migration is journaled or while any quote, inbox or outbox row exists: real commerce data is restored from backup, never dropped. Otherwise it drops the three tables and four functions by name, drops `vynvori_commerce` without `CASCADE`, then drops the journal schema, so up, down, up passes the drift check.
+- **Tests** (`packages/db/tests/commerce-{fixture,migrations,store}.test.ts`). Disposable databases are named `vynvori_m4_<name>_test` and reached on loopback as the synthetic superuser, through `M4_TEST_POSTGRES_URL` or CI's `M2_CREATIVE_DATABASE_URL`. Under `CI_REQUIRE_PG_TESTS=1` a missing URL fails the run; locally it skips and is `NOT_RUN`. The tests cover:
+  - up, replay, drift, a missing prerequisite, and down then up;
+  - down refusing with rows and with a later migration;
+  - append-only and immutability;
+  - the same key and payload giving one row, and the same key with a different payload conflicting;
+  - 50 concurrent quote creates and 50 concurrent inbox deliveries each giving one row;
+  - two-worker inbox and outbox claims never overlapping;
+  - stale tokens after lease expiry;
+  - retry delay and the dead-letter cap.
+
+  The race pool is capped at 60 connections, within the budget under Resources.
+- **Prerequisite order.** The commerce runner requires `vynvori_identity` and `vynvori_composition`. No staging or production apply is authorized: that needs the founder's separate remote-database approval.
+
+**D8 note (payments P1 finding, 2026-12-05; recorded here, not acted on).** On Medusa 2.23.1, when a payment provider's `authorizePayment` returns `captured` (true for both tenders: ctokens per ADR-0029 D3, and Stripe with automatic capture), cart completion creates the Payment and the Capture without calling `capturePayment`. It emits no `payment.captured`: only `payment.capture.created`, `payment.payment.created` and `order.placed` fire (harness fact `pay.captured_in_authorize_events`, payments P1). So D8's `payment.captured` subscription would never fire for either tender, and only the pull reconciler would ingest paid orders. The open choice for S9 is to subscribe to `order.placed` and/or `payment.capture.created`, or to rely on pull only. S3 does not depend on it, because the inbox is producer- and event-type-agnostic. S9 needs the founder's go.
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.
