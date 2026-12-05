@@ -205,3 +205,93 @@ Every step is additive and behind closed gates:
 1. The statement suffix text per brand (Q7), the VYNVORI service tag value, and the D4 cap values.
 2. When to create the Stripe test-mode webhook endpoint and restricted key (Q8, D12).
 3. Handing TP-1 to TP-8 to TCM, and the order in which to run their council, grilling and planning.
+
+## P3: Relics merchant client (implemented)
+
+**Order.** P3 ran before P1 by the founder's choice on 2026-12-05 ("M4 base plus P3 now"), relayed by the coordinator. P1 waits for M4 S1, S2, S5 and S6. To stay off the `packages/contracts` lane, the error classes live in `apps/medusa/src/modules/ctokens/relics-errors.ts`. P1 re-exports them from `packages/contracts/src/commerce-payments.ts`. No dependency, contract, `.env.example`, flag, migration or lock key changed.
+
+**Files.**
+- `apps/medusa/src/modules/ctokens/relics-client.ts`: `RelicsClient`
+- `apps/medusa/src/modules/ctokens/relics-schemas.ts`: strict response schemas (`@medusajs/framework/zod`, already used by `apps/medusa/src/auth/provision-schema.ts`)
+- `apps/medusa/src/modules/ctokens/relics-errors.ts`: error classes and the pinned texts
+- `apps/medusa/tests/ctokens/fake-relics.ts` and `apps/medusa/tests/ctokens-relics-client.test.ts`: a synthetic fake relics and 17 tests
+
+**Source read.** `service.relics` at `dce63b9` (2026-11-16), read-only on 2026-12-05:
+- the four payment-authorization routes
+- `src/server/lib/paymentAuthorizationResponses.js` and `paymentAuthorizationRefund.js`
+- `src/app/api/relics/currencies/route.js`
+- `src/app/api/discord/external-currency/balance/route.js`
+
+**Operations.**
+
+| Operation | Route | Credentials |
+|---|---|---|
+| ctokens rate | `GET /api/relics/currencies` | none (public) |
+| balance | `GET /api/discord/external-currency/balance?userId=&relicType=ctokens` | HTTP Basic header |
+| authorize | `POST /api/relics/payment-authorizations` | JSON body |
+| capture | `POST .../{authorizationId}/capture` | JSON body |
+| reversal | `POST .../{authorizationId}/reversal` | JSON body |
+| refund | `POST .../{authorizationId}/refund` | JSON body |
+
+`relicType` is always `ctokens`. The client has no other route: no credit, transfer, checkout or admin call. A static test pins this list, and another test checks that the relics admin key name appears in no source file.
+
+**Facts found while building, for P4 and P5.**
+1. **The balance read is not on the payment-authorization surface.** The only relics route that takes merchant client credentials for a balance is the external-currency balance route under `/api/discord/`. It takes the credentials as an HTTP Basic header, because a GET has no body. This is the one exception to "secret only in the body". The secret is never in a URL. That route returns the **stored** balance, not net of active holds, so it is a display value for P5 and never an authorization check. TP-3's read endpoint should give a better surface.
+2. **Capture idempotency includes `settlementReference`.** Relics fingerprints `authorizationId`, the client, `settlementReference` and the treasury user. P4 must use a deterministic settlement reference per session, or a second capture call is refused as `capture_conflict`, not replayed.
+3. **Authorize replay does not compare amount or account** (TP-3). The client returns `matchesRequest.amount` and `matchesRequest.accountId`, and P4 refuses when either is false.
+4. **Relics gives no structured error codes on these routes.** Classification uses the HTTP status plus the pinned exact texts below. Where relics reports an error by a thrown message that does not reach a 4xx, the client sees a 500. An example is capture's `Reservation already processed with status …`. A 500 is an unknown outcome.
+
+**Rules as built.**
+- **Unset closes.** A missing base URL, client id, client secret or timeout means `config_closed`, with no call.
+- **Base URL.** It must be `https:`, or `http:` only for a loopback host. Userinfo, query and fragment are refused.
+- **Input checks before any call** (`refused` / `invalid_request`, no call):
+  - account ids must be 24 lowercase hex (D9)
+  - amounts must be positive safe integers
+  - references must be 1 to 200 printable ASCII characters, with no spaces
+  - notes must be at most 500 characters, with no control characters
+- **One call, no retry.** There is exactly one network call site. It sends one request with `redirect: "manual"` and `AbortSignal.timeout(timeoutMs)`. A redirect is never followed, so credentials never reach another host.
+- **Unknown outcome.** A timeout, network failure, 3xx or 5xx is `unknown_outcome`. So is a 2xx that fails the strict schema, a 2xx for another authorization, client, reference or currency, a capture that is not `confirmed`, or a 4xx whose text is not pinned.
+- **Errors carry no secrets.** An error carries only the operation, class, reason, HTTP status and whether a call was made. It never carries upstream text, bodies, balances or credentials. The secret is held in a private field and does not appear in `inspect` or `JSON.stringify` (tested).
+
+**Pinned refusal texts** (49 rows, each pinned by a test; any other 4xx text is `unknown_outcome`). 401 on any route is `client_rejected` by status alone, because relics returns it only from the credential check before any write, and its text can be Portal's own.
+
+| Operation | Status | Text | Reason |
+|---|---|---|---|
+| balance | 400 | `A canonical Portal user _id is required for cTokens`; `userId is required` | `invalid_request` |
+| balance | 403 | `Developer client is disabled for relic integrations` | `client_not_configured` |
+| balance | 403 | `Developer client is not allowed to use this relic branch` | `currency_not_allowed` |
+| balance, authorize | 404 | `Relic branch not found` | `currency_not_found` |
+| authorize | 400 | `accountId and merchantReference are required`; `amount must be a positive integer`; `notes cannot exceed 500 characters`; `expiresAt must be a valid date` | `invalid_request` |
+| authorize | 400 | `Amount exceeds client authorization limit of <n>` | `client_limit_exceeded` |
+| authorize | 400 | `Insufficient available relics. Available: <x>, Requested: <n>` | `insufficient_funds` |
+| authorize, capture | 400 | `User not found` | `account_not_found` |
+| authorize, capture, reversal | 403 | `Client is not configured for relic payment authorizations` | `client_not_configured` |
+| authorize, capture, reversal | 403 | `This client is not allowed to authorize` / `capture` / `reverse that currency` | `currency_not_allowed` |
+| authorize | 409 | `Authorization reference already exists for another client` | `reference_conflict` |
+| capture, reversal | 400 | `authorizationId is required`; `notes cannot exceed 500 characters` | `invalid_request` |
+| capture | 400 | `No treasury account configured for this client` | `client_not_configured` |
+| capture | 400 | `Relic branch payout ratio is not configured correctly` | `currency_misconfigured` |
+| capture | 400 | `Authorization cannot be captured from status <s>`; `Reservation not found or expired` | `authorization_not_capturable` |
+| capture | 400 | `Insufficient relics to confirm reservation` | `insufficient_funds` |
+| capture, reversal | 403 | `Authorization does not belong to this client` | `foreign_authorization` |
+| capture, reversal | 404 | `Authorization not found` | `authorization_not_found` |
+| capture | 409 | `Capture request conflicts with the confirmed authorization`; `Operation ID conflicts with a different request`; `Reservation was already confirmed` + one of `to a different settlement user`, `with a different settlement reference`, `by a different client`, `with a different capture request` | `capture_conflict` |
+| reversal | 400 | `Authorization cannot be reversed from status <s>` | `authorization_not_reversible` |
+| reversal | 404 | `Reservation not found or already processed` | `authorization_not_reversible` |
+| refund | 400 | `A refundReference (up to 200 characters) and positive integer amount are required` | `invalid_request` |
+| refund | 403 | `Client is not allowed to refund this authorization` | `refund_not_allowed` |
+| refund | 404 | `Authorization not found for this client` | `authorization_not_found` |
+| refund | 409 | `Only captured authorizations can be refunded` | `not_captured` |
+| refund | 409 | `Captured settlement lot does not match the authorization` | `settlement_mismatch` |
+| refund | 409 | `Refund exceeds the remaining captured amount` | `over_refund` |
+| refund | 409 | `Captured value is already allocated or paid out; merchant settlement review is required` | `paid_out` (a human, Q4) |
+| refund | 409 | `Merchant treasury is unavailable` | `treasury_unavailable` |
+| refund | 409 | `Insufficient available merchant treasury balance` | `treasury_insufficient` |
+| refund | 409 | `Operation ID conflicts with a different request` | `reference_conflict` |
+
+**Not done here (later steps).**
+- The provider: session snapshot, caps, rate re-check, `vyn:` references, cancel and refund mapping, and the 50-way concurrency test (P4).
+- The typed environment parser (P1). Key names come from Root in P0. Until then nothing constructs a `RelicsClient` outside tests.
+- Registration in `medusa-config.ts` (P4).
+
+**Rollback.** Revert the step. Nothing imports the module outside its own tests.
