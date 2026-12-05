@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "purpose": "vynvori-commerce",
+  "requires": ["vynvori_identity", "vynvori_composition"],
+  "journalSchema": "vynvori_commerce_migrations",
+  "migrations": [
+    { "file": "0001_commerce_core.sql", "sha256": "4a586d3b541b5a329e2961a8f5dfd29fc9661e125adcf0db1c3f186350256f63" }
+  ]
+}
