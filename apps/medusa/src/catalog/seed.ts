@@ -187,7 +187,7 @@ export async function seedSandboxCatalog(container: MedusaContainer, file: Sandb
         input: { products: [{
           title: wanted.title, handle: wanted.handle, status: "published", shipping_profile_id: profile.id,
           options: [{ title: wanted.sizeOptionTitle, values: wanted.sizes.map(s => s.label) }],
-          variants: wanted.sizes.map(size => ({ title: size.label, sku: size.sku, manage_inventory: true, options: { [wanted.sizeOptionTitle]: size.label }, prices: [] })),
+          variants: wanted.sizes.map((size, rank) => ({ title: size.label, sku: size.sku, manage_inventory: true, variant_rank: rank, options: { [wanted.sizeOptionTitle]: size.label }, prices: [] })),
           sales_channels: channelIds.map(id => ({ id })),
         }] },
       });

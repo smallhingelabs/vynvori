@@ -15,9 +15,9 @@ const POLICY: CatalogPricePolicy = { pricePolicyVersion: "SYNTHETIC-policy-1", c
 ] };
 const policyPort = (policy: CatalogPricePolicy | null = POLICY): CatalogPricePolicyPort => ({ async read() { return policy; } });
 const PRODUCT = { id: "prod_SYN", handle: "black-oversized-tee", title: "SYNTHETIC Tee", variants: [
-  { id: "variant_SYN_1", title: "SYN-1", manage_inventory: true, inventory_quantity: 7 },
-  { id: "variant_SYN_2", title: "SYN-2", manage_inventory: true, inventory_quantity: 0 },
   { id: "variant_SYN_3", title: "SYN-3", manage_inventory: false, inventory_quantity: null },
+  { id: "variant_SYN_2", title: "SYN-2", manage_inventory: true, inventory_quantity: 0, variant_rank: 1 },
+  { id: "variant_SYN_1", title: "SYN-1", manage_inventory: true, inventory_quantity: 7, variant_rank: 0 },
 ] };
 type Call = { url: URL; init: RequestInit };
 function medusa(body: unknown, status = 200) {
@@ -90,7 +90,7 @@ test("reads only the channel-scoped /store/products route with the brand's publi
   for (const route of ["/store/collections", "/store/product-categories", "/store/product-tags", "/store/product-types"]) assert.ok(!source.includes(route), route);
 });
 
-test("the projection carries availability as yes or no, never a stock count, and prices only from the policy", async () => {
+test("the projection keeps size-chart order (variant rank), carries availability as yes or no, never a stock count, and prices only from the policy", async () => {
   const { fetcher } = medusa({ products: [{ ...PRODUCT, variants: PRODUCT.variants.map(v => ({ ...v, calculated_price: { calculated_amount: 999 } })) }] });
   const response = await catalogProductResponse(request(), "black-oversized-tee", { gateOpen: true, config: config(), pricePolicy: policyPort(), fetcher });
   const body = await response.json() as Record<string, unknown>;
@@ -104,7 +104,7 @@ test("the projection carries availability as yes or no, never a stock count, and
     printOptions: POLICY.printOptions, pricePolicyVersion: "SYNTHETIC-policy-1",
   });
   const text = JSON.stringify(body);
-  assert.ok(!/inventory|quantity|999|calculated/.test(text), text);
+  assert.ok(!/inventory|quantity|999|calculated|rank/.test(text), text);
   assert.equal(response.headers.get("cache-control"), "no-store, max-age=0", "unset cache seconds means no-store");
 });
 

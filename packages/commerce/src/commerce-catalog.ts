@@ -49,7 +49,7 @@ export function parseCatalogConfig(env: InfraEnv, storefrontId: string): { ok: t
   return { ok: true, config: Object.freeze({ origin, publishableKey, storefrontId, cacheSeconds }) };
 }
 
-export type StoreVariant = Readonly<{ id: string; title: string; manage_inventory?: boolean | null; inventory_quantity?: number | null }>;
+export type StoreVariant = Readonly<{ id: string; title: string; manage_inventory?: boolean | null; inventory_quantity?: number | null; variant_rank?: number | null }>;
 export type StoreProduct = Readonly<{ id: string; handle: string; title: string; variants?: readonly StoreVariant[] | null }>;
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const nonEmpty = (value: unknown): value is string => typeof value === "string" && value.length > 0;
@@ -57,7 +57,8 @@ const optional = <T>(value: unknown, check: (v: unknown) => v is T) => value ===
 function isStoreVariant(value: unknown): value is StoreVariant {
   return isRecord(value) && nonEmpty(value.id) && nonEmpty(value.title)
     && optional(value.manage_inventory, (v): v is boolean => typeof v === "boolean")
-    && optional(value.inventory_quantity, (v): v is number => typeof v === "number" && Number.isFinite(v));
+    && optional(value.inventory_quantity, (v): v is number => typeof v === "number" && Number.isFinite(v))
+    && optional(value.variant_rank, (v): v is number => typeof v === "number" && Number.isFinite(v));
 }
 function isStoreProduct(value: unknown): value is StoreProduct {
   return isRecord(value) && nonEmpty(value.id) && typeof value.handle === "string" && nonEmpty(value.title)
@@ -70,7 +71,7 @@ export class CatalogUpstreamError extends Error {}
 export async function fetchStoreProduct(config: CatalogConfig, handle: string, fetcher: typeof fetch, signal: AbortSignal): Promise<StoreProduct | null> {
   const url = new URL("/store/products", config.origin);
   url.searchParams.set("handle", handle);
-  url.searchParams.set("fields", "id,handle,title,*variants,+variants.inventory_quantity,+variants.manage_inventory");
+  url.searchParams.set("fields", "id,handle,title,*variants,+variants.inventory_quantity,+variants.manage_inventory,+variants.variant_rank");
   url.searchParams.set("limit", "2");
   const response = await fetcher(url, {
     method: "GET", redirect: "error", cache: "no-store",
@@ -85,6 +86,10 @@ export async function fetchStoreProduct(config: CatalogConfig, handle: string, f
   return matches[0] ?? null;
 }
 
+/** Size-chart order: Medusa's variant rank (the seed's file order), unranked last, then id for a stable result. */
+const byRank = (a: StoreVariant, b: StoreVariant) =>
+  (a.variant_rank ?? Number.MAX_SAFE_INTEGER) - (b.variant_rank ?? Number.MAX_SAFE_INTEGER) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
 /** Medusa product plus policy to the public projection. Availability needs managed stock above zero: no oversell. */
 export function projectCatalogProduct(storefrontId: string, product: StoreProduct, policy: CatalogPricePolicy): CatalogProductV1 {
   return CatalogProductV1Schema.parse({
@@ -93,7 +98,7 @@ export function projectCatalogProduct(storefrontId: string, product: StoreProduc
     handle: product.handle,
     title: product.title,
     currency: policy.currency,
-    sizes: (product.variants ?? []).map(variant => ({
+    sizes: [...(product.variants ?? [])].sort(byRank).map(variant => ({
       medusaVariantId: variant.id,
       sizeLabel: variant.title,
       available: variant.manage_inventory === true && typeof variant.inventory_quantity === "number" && variant.inventory_quantity > 0,
