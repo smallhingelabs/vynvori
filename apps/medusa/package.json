@@ -12,7 +12,8 @@
   "dependencies": {
     "@medusajs/cli": "2.23.1",
     "@medusajs/framework": "2.23.1",
-    "@medusajs/medusa": "2.23.1"
+    "@medusajs/medusa": "2.23.1",
+    "@medusajs/payment-stripe": "2.23.1"
   },
   "devDependencies": {
     "typescript": "5.9.3",

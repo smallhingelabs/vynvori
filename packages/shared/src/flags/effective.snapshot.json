@@ -19,7 +19,9 @@
         "shipping.australia_batch": "out_of_scope",
         "studio.mock": "not_activated",
         "composition.enabled": "out_of_scope",
-        "composition.uploads": "out_of_scope"
+        "composition.uploads": "out_of_scope",
+        "payments.ctokens_live": "out_of_scope",
+        "payments.ctokens_purchase": "out_of_scope"
       },
       "ci": {
         "identity.central_sso": "out_of_scope",
@@ -37,7 +39,9 @@
         "shipping.australia_batch": "out_of_scope",
         "studio.mock": "not_activated",
         "composition.enabled": "out_of_scope",
-        "composition.uploads": "out_of_scope"
+        "composition.uploads": "out_of_scope",
+        "payments.ctokens_live": "out_of_scope",
+        "payments.ctokens_purchase": "out_of_scope"
       },
       "preview": {
         "identity.central_sso": "not_activated",
@@ -55,7 +59,9 @@
         "shipping.australia_batch": "out_of_scope",
         "studio.mock": "out_of_scope",
         "composition.enabled": "not_activated",
-        "composition.uploads": "not_activated"
+        "composition.uploads": "not_activated",
+        "payments.ctokens_live": "out_of_scope",
+        "payments.ctokens_purchase": "out_of_scope"
       },
       "production": {
         "identity.central_sso": "out_of_scope",
@@ -73,7 +79,9 @@
         "shipping.australia_batch": "out_of_scope",
         "studio.mock": "out_of_scope",
         "composition.enabled": "out_of_scope",
-        "composition.uploads": "out_of_scope"
+        "composition.uploads": "out_of_scope",
+        "payments.ctokens_live": "out_of_scope",
+        "payments.ctokens_purchase": "out_of_scope"
       }
     },
     "memeskins": {
@@ -93,7 +101,9 @@
         "shipping.australia_batch": "out_of_scope",
         "studio.mock": "not_activated",
         "composition.enabled": "out_of_scope",
-        "composition.uploads": "out_of_scope"
+        "composition.uploads": "out_of_scope",
+        "payments.ctokens_live": "out_of_scope",
+        "payments.ctokens_purchase": "out_of_scope"
       },
       "ci": {
         "identity.central_sso": "out_of_scope",
@@ -111,7 +121,9 @@
         "shipping.australia_batch": "out_of_scope",
         "studio.mock": "not_activated",
         "composition.enabled": "out_of_scope",
-        "composition.uploads": "out_of_scope"
+        "composition.uploads": "out_of_scope",
+        "payments.ctokens_live": "out_of_scope",
+        "payments.ctokens_purchase": "out_of_scope"
       },
       "preview": {
         "identity.central_sso": "out_of_scope",
@@ -129,7 +141,9 @@
         "shipping.australia_batch": "out_of_scope",
         "studio.mock": "out_of_scope",
         "composition.enabled": "out_of_scope",
-        "composition.uploads": "out_of_scope"
+        "composition.uploads": "out_of_scope",
+        "payments.ctokens_live": "out_of_scope",
+        "payments.ctokens_purchase": "out_of_scope"
       },
       "production": {
         "identity.central_sso": "out_of_scope",
@@ -147,7 +161,9 @@
         "shipping.australia_batch": "out_of_scope",
         "studio.mock": "out_of_scope",
         "composition.enabled": "out_of_scope",
-        "composition.uploads": "out_of_scope"
+        "composition.uploads": "out_of_scope",
+        "payments.ctokens_live": "out_of_scope",
+        "payments.ctokens_purchase": "out_of_scope"
       }
     }
   }
