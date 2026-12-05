@@ -31,6 +31,8 @@ export const FLAG_KEYS = [
   "studio.mock",
   "composition.enabled",
   "composition.uploads",
+  // M4 S5 (ADR-0030 D14 as amended): the sandbox commerce gate. Appended; closed, with no approved scope.
+  "commerce.sandbox",
 ] as const;
 export type FlagKey = (typeof FLAG_KEYS)[number];
 export type RegisteredFlag = FlagDefinition<FlagKey>;
@@ -140,6 +142,14 @@ const definitions: Record<FlagKey, RegisteredFlag> = {
       "M3_LIMIT_MAX_ASSETS_PER_COMPOSITION", "M3_LIMIT_MAX_BYTES_PER_COMPOSITION", "M3_LIMIT_SCAN_TIMEOUT_SECONDS", "M3_LIMIT_SCAN_LEASE_SECONDS",
     ] },
     evidence: ["ACC-07"], reviewBy: REVIEW_BY,
+  },
+  // M4 S5. ADR-0030 D14 first named an environment opener (M4_COMMERCE_SANDBOX_ENABLED); ADR-0028 lets environment only
+  // close a flag, so the gate is this flag instead. No brand or deployment is approved yet, so it cannot open anywhere.
+  "commerce.sandbox": {
+    kind: "launch-gate", risk: "financial", owner: "M4",
+    description: "Sandbox commerce (M4): the public sandbox catalogue and, later, sandbox cart and checkout. Never live payment.",
+    brands: [], deployments: [], requires: { flags: ["identity.central_sso"], config: [] },
+    evidence: ["ACC-08", "ACC-09"], reviewBy: REVIEW_BY,
   },
 };
 
