@@ -242,7 +242,7 @@ Every step is additive and behind closed gates:
 4. **Relics gives no structured error codes on these routes.** Classification uses the HTTP status plus the pinned exact texts below. Where relics reports an error by a thrown message that does not reach a 4xx, the client sees a 500. An example is capture's `Reservation already processed with status …`. A 500 is an unknown outcome.
 
 **Rules as built.**
-- **Unset closes.** A missing base URL, client id, client secret or timeout means `config_closed`, with no call.
+- **Unset closes.** A missing base URL, client id, client secret or timeout means `config_closed`, with no call. (Amended in P1: an unset timeout is the 15 s default, and a timeout outside 1 to 60 s is `config_invalid`.)
 - **Base URL.** It must be `https:`, or `http:` only for a loopback host. Userinfo, query and fragment are refused.
 - **Input checks before any call** (`refused` / `invalid_request`, no call):
   - account ids must be 24 lowercase hex (D9)
@@ -341,7 +341,6 @@ The probe provider is never in `src/` or `medusa-config.ts`, and a test checks t
 **Push ingestion (review A4).** Until Root and M4 decide on fact 1, D10's push events do **not** speed up ingestion for either tender. P6 assumes pull only.
 
 **Carried to P4 (P3 review follow-ups, already on `main`).**
-- `RelicsClient.parseConfig` gets the same timeout bound as the parser (2^31 − 1 ms).
 - The relics client gets a response size cap.
 - An `authorize()` replay answers `ok` even for a hold that has been released or rejected, so P4 checks the hold's status before treating it as live.
 - The rule that a 401 means refused is checked against the TCM `service.relics` source.
@@ -362,10 +361,10 @@ The probe provider is never in `src/` or `medusa-config.ts`, and a test checks t
   - no surrounding spaces
 
   Rules read from Stripe's statement-descriptor page on 2026-12-05. `cardSuffix(config, brand)` returns undefined for a brand without a suffix, so card refuses for it (D2).
-- **ctokens** opens when the four `PAYMENTS_RELICS_*` values and both caps are set:
+- **ctokens** opens when the relics URL, client id and secret and both caps are set (the timeout has a default):
   - the relics URL must be `https` with no credentials, query or fragment
   - the timeout and caps must be positive whole numbers
-  - the timeout must be at most 2,147,483,647 ms, the largest delay a Node timer honours. Above it, `AbortSignal.timeout` throws or fires after 1 ms, so every relics call would end as an unknown outcome. This is the runtime's limit, not a policy value, and the founder may set a lower one (review B1)
+  - **the relics timeout is 1 to 60 seconds (1,000 to 60,000 ms), and 15 seconds when unset.** omor decided this on 2026-12-05 (project message `cmsg_01L7Nx1wY6F6wRJ3AY2nhcr5NS4soHhY84KUMwMN4aTPLS`, review B1). A value outside the range stops startup and is never clamped. `RelicsClient` enforces the same range and default (`RELICS_TIMEOUT_MIN_MS`, `_MAX_MS`, `_DEFAULT_MS`); out of range closes it as `config_invalid`. The bound also stays well clear of Node's timer limit, above which `AbortSignal.timeout` throws or fires after 1 ms
   - the client id must not contain `:`, because it is sent in an HTTP Basic header (review A6)
   - the per-order cap must not exceed the daily cap
 - **Daily cap window: the UTC calendar day.** This is the plan's fallback while no zone is named (`ctokensCapWindowStart`). A zone needs a new key name from Root.

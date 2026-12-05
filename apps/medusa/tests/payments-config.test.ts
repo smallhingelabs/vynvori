@@ -16,7 +16,8 @@ import {
 import { RELICS_ERROR_KINDS, RELICS_REFUSAL_REASONS, RELICS_UNKNOWN_REASONS } from "../src/modules/ctokens/relics-errors";
 import { inspect } from "node:util";
 import { SERVICE_TAG_PATTERN } from "../../../packages/contracts/src/commerce-payments";
-import { cardSuffix, ctokensCapWindowStart, isValidStatementSuffix, MAX_TIMER_DELAY_MS, PAYMENT_BRAND_IDS, PAYMENTS_ENV_KEYS, PaymentsConfigError, parsePaymentsConfig, SERVICE_TAG } from "../src/payments/config";
+import { RELICS_TIMEOUT_DEFAULT_MS, RELICS_TIMEOUT_MAX_MS, RELICS_TIMEOUT_MIN_MS } from "../src/modules/ctokens/relics-client";
+import { cardSuffix, ctokensCapWindowStart, isValidStatementSuffix, PAYMENT_BRAND_IDS, PAYMENTS_ENV_KEYS, PaymentsConfigError, parsePaymentsConfig, SERVICE_TAG } from "../src/payments/config";
 
 // Stripe-shaped SYNTHETIC values are assembled at runtime so no key-shaped literal sits in the repository.
 const stripeShaped = (...parts: string[]) => parts.join("_");
@@ -46,7 +47,7 @@ test("unset closes both tenders; a partial set closes the tender as partial", ()
     assert.deepEqual(config.card, { open: false, reason: "partial" }, key);
     assert.equal(config.ctokens.open, true);
   }
-  for (const key of ["PAYMENTS_RELICS_BASE_URL", "PAYMENTS_RELICS_CLIENT_ID", "PAYMENTS_RELICS_CLIENT_SECRET", "PAYMENTS_RELICS_TIMEOUT_MS", "PAYMENTS_CTOKENS_MAX_PER_ORDER", "PAYMENTS_CTOKENS_MAX_PER_CUSTOMER_PER_DAY"] as const) {
+  for (const key of ["PAYMENTS_RELICS_BASE_URL", "PAYMENTS_RELICS_CLIENT_ID", "PAYMENTS_RELICS_CLIENT_SECRET", "PAYMENTS_CTOKENS_MAX_PER_ORDER", "PAYMENTS_CTOKENS_MAX_PER_CUSTOMER_PER_DAY"] as const) {
     const config = parsePaymentsConfig({ ...full, [key]: undefined });
     assert.deepEqual(config.ctokens, { open: false, reason: "partial" }, key);
     assert.equal(config.card.open, true);
@@ -60,13 +61,13 @@ test("a complete configuration opens both tenders with typed values", () => {
   assert.ok(Object.isFrozen(config));
 });
 
-test("the relics timeout is bounded by the largest delay a Node timer honours", () => {
-  // Above 2^31 - 1 ms, AbortSignal.timeout throws or fires after 1 ms, so every relics call would be an unknown outcome.
-  assert.equal(MAX_TIMER_DELAY_MS, 2 ** 31 - 1);
-  assert.doesNotThrow(() => AbortSignal.timeout(MAX_TIMER_DELAY_MS));
-  const config = parsePaymentsConfig({ ...full, PAYMENTS_RELICS_TIMEOUT_MS: String(MAX_TIMER_DELAY_MS) });
-  assert.equal(config.ctokens.open && config.ctokens.relics.timeoutMs, MAX_TIMER_DELAY_MS);
-  assert.throws(() => parsePaymentsConfig({ ...full, PAYMENTS_RELICS_TIMEOUT_MS: String(MAX_TIMER_DELAY_MS + 1) }), PaymentsConfigError);
+test("the relics timeout is 1 to 60 seconds, 15 seconds when unset (founder decision 2026-12-05)", () => {
+  assert.deepEqual([RELICS_TIMEOUT_MIN_MS, RELICS_TIMEOUT_DEFAULT_MS, RELICS_TIMEOUT_MAX_MS], [1_000, 15_000, 60_000]);
+  const timeout = (value: string | undefined) => { const config = parsePaymentsConfig({ ...full, PAYMENTS_RELICS_TIMEOUT_MS: value }); return config.ctokens.open ? config.ctokens.relics.timeoutMs : undefined; };
+  assert.equal(timeout(undefined), 15_000, "unset is the default and keeps ctokens open");
+  assert.equal(timeout("1000"), 1_000);
+  assert.equal(timeout("60000"), 60_000);
+  for (const bad of ["999", "60001", "2147483648"]) assert.throws(() => timeout(bad), PaymentsConfigError, bad);
 });
 
 test("logging the parsed configuration never prints a secret", () => {
@@ -116,6 +117,8 @@ test("malformed values stop startup, naming the key and never the value", () => 
     [{ PAYMENTS_RELICS_CLIENT_SECRET: `${RELICS_SECRET}\n` }, "PAYMENTS_RELICS_CLIENT_SECRET"],
     [{ PAYMENTS_RELICS_TIMEOUT_MS: "0" }, "PAYMENTS_RELICS_TIMEOUT_MS"],
     [{ PAYMENTS_RELICS_TIMEOUT_MS: "1.5" }, "PAYMENTS_RELICS_TIMEOUT_MS"],
+    [{ PAYMENTS_RELICS_TIMEOUT_MS: "999" }, "PAYMENTS_RELICS_TIMEOUT_MS"],
+    [{ PAYMENTS_RELICS_TIMEOUT_MS: "60001" }, "PAYMENTS_RELICS_TIMEOUT_MS"],
     [{ PAYMENTS_RELICS_TIMEOUT_MS: "2147483648" }, "PAYMENTS_RELICS_TIMEOUT_MS"],
     [{ PAYMENTS_RELICS_TIMEOUT_MS: "5000000000" }, "PAYMENTS_RELICS_TIMEOUT_MS"],
     [{ PAYMENTS_RELICS_CLIENT_ID: "synthetic:client" }, "PAYMENTS_RELICS_CLIENT_ID"],

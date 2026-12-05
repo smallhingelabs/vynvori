@@ -16,7 +16,7 @@ import {
   SYNTHETIC_TREASURY,
 } from "./ctokens/fake-relics";
 
-const TIMEOUT_MS = 500;
+const TIMEOUT_MS = 1_000; // the smallest timeout the client accepts (RELICS_TIMEOUT_MIN_MS)
 
 async function withRelics(run: (relics: FakeRelics, client: RelicsClient) => Promise<void>, config: Partial<RelicsClientConfig> = {}) {
   const relics = await new FakeRelics().start();
@@ -55,8 +55,10 @@ test("unset or invalid configuration closes the client and makes no call", async
       [{ ...complete, baseUrl: "" }, "config_missing"],
       [{ ...complete, clientId: undefined }, "config_missing"],
       [{ ...complete, clientSecret: "" }, "config_missing"],
-      [{ ...complete, timeoutMs: undefined }, "config_missing"],
       [{ ...complete, timeoutMs: 0 }, "config_invalid"],
+      [{ ...complete, timeoutMs: 999 }, "config_invalid"],
+      [{ ...complete, timeoutMs: 60_001 }, "config_invalid"],
+      [{ ...complete, timeoutMs: 2 ** 31 }, "config_invalid"],
       [{ ...complete, timeoutMs: 1.5 }, "config_invalid"],
       [{ ...complete, baseUrl: "http://relics.example.invalid" }, "config_invalid"],
       [{ ...complete, baseUrl: "ftp://relics.example.invalid" }, "config_invalid"],
@@ -84,6 +86,8 @@ test("unset or invalid configuration closes the client and makes no call", async
     }
     assert.equal(relics.requests.length, 0);
     assert.equal(new RelicsClient(complete).isOpen, true);
+    assert.equal(new RelicsClient({ ...complete, timeoutMs: undefined }).isOpen, true, "an unset timeout is the 15 s default");
+    assert.equal(new RelicsClient({ ...complete, timeoutMs: 60_000 }).isOpen, true);
     assert.equal(new RelicsClient({ ...complete, baseUrl: "https://relics.example.invalid/base/" }).isOpen, true);
   } finally {
     await relics.stop();

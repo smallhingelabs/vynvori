@@ -41,7 +41,15 @@ export const RELICS_CLIENT_ROUTES = {
   refund: { method: "POST", path: "/api/relics/payment-authorizations/{authorizationId}/refund" },
 } as const satisfies Record<RelicsOperation, { method: "GET" | "POST"; path: string }>;
 
-/** Per-deployment configuration. Any field unset means the client is closed. */
+/**
+ * Relics request timeout: 1 to 60 seconds, 15 seconds when unset (founder decision 2026-12-05, ADR-0029 P1). Values
+ * outside the range are invalid, never clamped.
+ */
+export const RELICS_TIMEOUT_MIN_MS = 1_000;
+export const RELICS_TIMEOUT_MAX_MS = 60_000;
+export const RELICS_TIMEOUT_DEFAULT_MS = 15_000;
+
+/** Per-deployment configuration. An unset URL, client id or secret means the client is closed; an unset timeout is 15 s. */
 export type RelicsClientConfig = {
   baseUrl?: string;
   clientId?: string;
@@ -81,11 +89,12 @@ export type RelicsAuthorizeResult = {
 type ParsedConfig = { baseUrl: string; clientId: string; clientSecret: string; timeoutMs: number };
 
 function parseConfig(config: RelicsClientConfig): { ok: true; value: ParsedConfig } | { ok: false; reason: "config_missing" | "config_invalid" } {
-  const { baseUrl, clientId, clientSecret, timeoutMs } = config;
-  if (baseUrl === undefined || baseUrl === "" || clientId === undefined || clientId === "" || clientSecret === undefined || clientSecret === "" || timeoutMs === undefined) {
+  const { baseUrl, clientId, clientSecret } = config;
+  const timeoutMs = config.timeoutMs ?? RELICS_TIMEOUT_DEFAULT_MS;
+  if (baseUrl === undefined || baseUrl === "" || clientId === undefined || clientId === "" || clientSecret === undefined || clientSecret === "") {
     return { ok: false, reason: "config_missing" };
   }
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return { ok: false, reason: "config_invalid" };
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < RELICS_TIMEOUT_MIN_MS || timeoutMs > RELICS_TIMEOUT_MAX_MS) return { ok: false, reason: "config_invalid" };
   if (!REFERENCE.test(clientId) || /[\x00-\x1f\x7f]/.test(clientSecret)) return { ok: false, reason: "config_invalid" };
   let url: URL;
   try {

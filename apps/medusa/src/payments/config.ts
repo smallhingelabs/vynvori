@@ -5,12 +5,12 @@
 // The two tenders open independently:
 // - card opens when the Stripe test-mode secret, the webhook secret and the service tag are all set. A brand without a
 //   suffix still refuses at initiate (ADR-0029 D2), so `cardSuffix(brand)` is the per-brand gate.
-// - ctokens opens when the four relics values and both caps are set (D4). The daily cap is counted per UTC calendar day,
+// - ctokens opens when the three relics values and both caps are set (D4); the timeout defaults to 15 s. The daily cap is counted per UTC calendar day,
 //   the plan's stated fallback while the founder has not named a zone.
 // Opening here is configuration only: the flags (`payments.live`, `payments.ctokens_live`) and the sandbox gate stay
 // separate and closed.
 import { inspect } from "node:util";
-import type { RelicsClientConfig } from "../modules/ctokens/relics-client";
+import { RELICS_TIMEOUT_DEFAULT_MS, RELICS_TIMEOUT_MAX_MS, RELICS_TIMEOUT_MIN_MS, type RelicsClientConfig } from "../modules/ctokens/relics-client";
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -64,12 +64,6 @@ export const SERVICE_TAG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** Stripe test-mode keys only: a standard or restricted test secret. A live key is refused here (payments.live is false). */
 const STRIPE_TEST_SECRET = /^(sk|rk)_test_[A-Za-z0-9]{10,255}$/;
 const STRIPE_WEBHOOK_SECRET = /^whsec_[A-Za-z0-9]{10,255}$/;
-/**
- * The largest delay a Node timer accepts (2^31 - 1 ms). Above it, `AbortSignal.timeout` either throws
- * (ERR_OUT_OF_RANGE) or, from 2^31 to 2^32 - 1, fires after 1 ms, so every relics call would end as an unknown outcome.
- * This is the runtime's limit, not a policy value: the founder may set any timeout up to it.
- */
-export const MAX_TIMER_DELAY_MS = 2_147_483_647;
 /** The relics client id goes into an HTTP Basic header as `id:secret`, so it must not contain a colon. */
 const RELICS_CLIENT_ID = /^[\x21-\x39\x3b-\x7e]{1,200}$/;
 const REDACTED = "[redacted]";
@@ -102,11 +96,11 @@ function read(env: Env, key: string): string | undefined {
   return value;
 }
 
-function positiveInteger(env: Env, key: string, max = Number.MAX_SAFE_INTEGER): number | undefined {
+function positiveInteger(env: Env, key: string, min = 1, max = Number.MAX_SAFE_INTEGER): number | undefined {
   const value = read(env, key);
   if (value === undefined) return undefined;
   if (!/^[1-9][0-9]{0,15}$/.test(value) || !Number.isSafeInteger(Number(value))) throw new PaymentsConfigError(key, "must be a positive whole number");
-  if (Number(value) > max) throw new PaymentsConfigError(key, `must be at most ${max}`);
+  if (Number(value) < min || Number(value) > max) throw new PaymentsConfigError(key, `must be between ${min} and ${max}`);
   return Number(value);
 }
 
@@ -150,15 +144,16 @@ export function parsePaymentsConfig(env: Env): PaymentsConfig {
   const clientId = read(env, k.relicsClientId);
   if (clientId !== undefined && !RELICS_CLIENT_ID.test(clientId)) throw new PaymentsConfigError(k.relicsClientId, "must be printable ASCII without spaces or colons");
   const clientSecret = read(env, k.relicsClientSecret);
-  const timeoutMs = positiveInteger(env, k.relicsTimeoutMs, MAX_TIMER_DELAY_MS);
+  // 1 to 60 s, 15 s when unset (founder decision 2026-12-05). An unset timeout does not keep ctokens closed.
+  const timeoutMs = positiveInteger(env, k.relicsTimeoutMs, RELICS_TIMEOUT_MIN_MS, RELICS_TIMEOUT_MAX_MS) ?? RELICS_TIMEOUT_DEFAULT_MS;
   const maxPerOrder = positiveInteger(env, k.ctokensMaxPerOrder);
   const maxPerCustomerPerDay = positiveInteger(env, k.ctokensMaxPerCustomerPerDay);
   if (maxPerOrder !== undefined && maxPerCustomerPerDay !== undefined && maxPerOrder > maxPerCustomerPerDay) {
     throw new PaymentsConfigError(k.ctokensMaxPerOrder, "is larger than the daily cap");
   }
-  const ctokensValues = [baseUrl, clientId, clientSecret, timeoutMs, maxPerOrder, maxPerCustomerPerDay];
+  const ctokensValues = [baseUrl, clientId, clientSecret, maxPerOrder, maxPerCustomerPerDay];
   const ctokens: CtokensConfig = ctokensValues.every(value => value !== undefined)
-    ? Object.freeze({ open: true as const, relics: redacting({ baseUrl: baseUrl as string, clientId: clientId as string, clientSecret: clientSecret as string, timeoutMs: timeoutMs as number }, ["clientSecret"]), maxPerOrder: maxPerOrder as number, maxPerCustomerPerDay: maxPerCustomerPerDay as number, capWindow: "utc_day" as const })
+    ? Object.freeze({ open: true as const, relics: redacting({ baseUrl: baseUrl as string, clientId: clientId as string, clientSecret: clientSecret as string, timeoutMs }, ["clientSecret"]), maxPerOrder: maxPerOrder as number, maxPerCustomerPerDay: maxPerCustomerPerDay as number, capWindow: "utc_day" as const })
     : { open: false, reason: closedOrPartial(ctokensValues) };
 
   return Object.freeze({ card, ctokens });
