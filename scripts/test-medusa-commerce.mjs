@@ -25,6 +25,7 @@ const env = {
   M2_MEDUSA_STORE_CORS: "http://localhost:3000", M2_MEDUSA_ADMIN_CORS: `http://localhost:${port}`, M2_MEDUSA_AUTH_CORS: `http://localhost:${port}`,
   M4_PROBE_OUT: idsFile,
 };
+delete env.M4_CATALOG_SEED_FILE; // the S5 section sets it per run; an inherited path must never reach the seed
 if (!env.M2_MEDUSA_DATABASE_URL) throw new Error("A disposable local Medusa database is required (M2_MEDUSA_DATABASE_URL)");
 await fs.access(path.join(cwd, ".medusa/server/medusa-config.js")).catch(() => { throw new Error("Build Medusa first (npm run build:medusa)"); });
 
@@ -52,6 +53,40 @@ await exec("p2-cancel-fulfil-events.cjs");
 await exec("p5-nested-lock.cjs");
 await exec("p4-event-restart.cjs", "emit");
 await exec("p4-event-restart.cjs", "release"); // a new process: the queued event group must be gone
+
+// 1b. M4 S5: the sandbox catalogue seed. It refuses without a file, seeds the SYNTHETIC two-storefront fixture, and a
+//     second run with the same file creates nothing (idempotent). The fixture is in the repository, so it seeds only a local Medusa.
+const seedScript = path.join("src", "scripts", "seed-sandbox-catalog.ts");
+const seedFixture = path.join(cwd, "tests", "commerce-surface", "fixtures", "SYNTHETIC_sandbox-catalog.v1.json");
+async function seed(extra) {
+  const handle = startProcess(process.execPath, [cli, "exec", seedScript], { cwd, env: { ...env, ...extra } });
+  let output = "";
+  for (const stream of [handle.child.stdout, handle.child.stderr]) stream.on("data", bytes => { output += bytes; log += bytes; });
+  let code;
+  try { code = (await Promise.race([handle.completion, new Promise((_, reject) => setTimeout(() => reject(new Error("seed timed out")), 240000))])).code; }
+  finally { await stopProcess(handle); }
+  const line = (prefix) => { const match = output.split("\n").find(l => l.startsWith(`${prefix} `)); return match ? JSON.parse(match.slice(prefix.length + 1)) : undefined; };
+  return { code, report: line("SANDBOX_CATALOG_SEED"), refused: line("SANDBOX_CATALOG_SEED_REFUSED") };
+}
+const unset = await seed({});
+assert.equal(unset.code, 2);
+assert.equal(unset.refused?.code, "CATALOG_FILE_NOT_CONFIGURED");
+const stagingFixture = await seed({ M2_ENV: "staging", M4_CATALOG_SEED_FILE: seedFixture });
+// On a staging-labelled run Medusa's own config refuses to load first (it needs the staging-only settings), so nothing seeds;
+// the seed's own refusal of a repository file on staging is unit-tested in apps/medusa/tests/sandbox-catalog-file.test.ts.
+assert.notEqual(stagingFixture.code, 0, "a repository fixture never seeds a deployed sandbox");
+assert.equal(stagingFixture.report, undefined);
+const first = await seed({ M4_CATALOG_SEED_FILE: seedFixture });
+const second = await seed({ M4_CATALOG_SEED_FILE: seedFixture });
+assert.equal(first.code, 0); assert.equal(second.code, 0);
+assert.ok(first.report.created.length > 0 && first.report.synthetic === true);
+assert.deepEqual(second.report.created, [], "a second run with the same file creates nothing");
+assert.deepEqual(second.report.existing.slice().sort(), first.report.created.filter(entry => !/_link:/.test(entry)).sort());
+assert.deepEqual(second.report.storefronts, first.report.storefronts);
+const seeded = Object.fromEntries(first.report.storefronts.map(storefront => [storefront.storefrontId, storefront]));
+record("s5.seed_refuses_without_file", { code: unset.refused.code, exit: unset.code });
+record("s5.seed_refuses_repository_fixture_on_staging", { exit: stagingFixture.code, seeded: false, refusedBy: stagingFixture.refused?.code ?? "Medusa staging config" });
+record("s5.seed_is_idempotent", { firstCreated: first.report.created.length, secondCreated: second.report.created.length, sameKeysAndChannels: true });
 
 // 2. Build-layout fact (reconciliation R9): a Medusa source file cannot import a packages/commerce *-core.ts module directly.
 //    packages/commerce is an ES module package and apps/medusa compiles to CommonJS, so tsc stops at TS1479. The compiled
@@ -152,6 +187,33 @@ try {
   record("store.issue_18112_reproduces_on_2_23_1", { channelAKeyReturnsChannelBProduct: leaks, mitigation: "serve the public catalogue from /store/products only and deny the taxonomy routes in the foundation boundary" });
   const regions = await request("/store/regions", { key: a.key });
   record("store.regions_are_not_channel_scoped", { aKeyListsRegionOfB: regions.json.regions.some(region => region.id === b.region) });
+
+  // M4 S5: the seeded catalogue is channel scoped and carries no catalogue price.
+  const s5 = { a: seeded.vynvori, b: seeded.memeskins };
+  const s5Products = async key => (await request("/store/products?limit=50&fields=id,handle,*variants,+variants.inventory_quantity", { key })).json.products ?? [];
+  const [aProducts, bProducts] = [await s5Products(s5.a.publishableKey), await s5Products(s5.b.publishableKey)];
+  assert.deepEqual(aProducts.map(p => p.handle), ["synthetic-s5-tee-a"]);
+  assert.deepEqual(bProducts.map(p => p.handle), ["synthetic-s5-tee-b"]);
+  assert.equal((await request(`/store/products/${bProducts[0].id}`, { key: s5.a.publishableKey })).status, 404);
+  assert.equal((await request(`/store/products/${aProducts[0].id}`, { key: s5.b.publishableKey })).status, 404);
+  assert.deepEqual(aProducts[0].variants.map(v => [v.sku, v.inventory_quantity]).sort(), [["SYNTHETIC-S5-A-1", 3], ["SYNTHETIC-S5-A-2", 0]]);
+  record("s5.store_products_are_channel_scoped", { aSeesOnlyA: true, bSeesOnlyB: true, crossReadStatus: 404 });
+  const s5Region = (await request("/store/regions?limit=100", { key: s5.a.publishableKey })).json.regions.find(region => region.name === "SYNTHETIC_S5_REGION_1");
+  const priced = await request(`/store/products?handle=synthetic-s5-tee-a&region_id=${s5Region.id}&fields=id,*variants.calculated_price`, { key: s5.a.publishableKey });
+  assert.equal(priced.status, 200);
+  for (const variant of priced.json.products[0].variants) assert.ok(variant.calculated_price == null || variant.calculated_price.calculated_amount == null, "a seeded variant has no catalogue price");
+  record("s5.variants_have_no_catalogue_price", { calculatedPrice: "absent for every seeded variant" });
+  const core = startProcess(process.execPath, ["--conditions=react-server", "--import", "tsx", path.join(cwd, probes, "p6-catalog-core.mts")], {
+    cwd: root, env: { ...env, M4_PROBE_ORIGIN: `${base}/`, M4_PROBE_KEY_A: s5.a.publishableKey, M4_PROBE_KEY_B: s5.b.publishableKey },
+  });
+  let coreOutput = "";
+  for (const stream of [core.child.stdout, core.child.stderr]) stream.on("data", bytes => { coreOutput += bytes; log += bytes; });
+  try { await waitProcess(core, 60000, "p6-catalog-core"); } finally { await stopProcess(core); }
+  for (const line of coreOutput.split("\n")) {
+    const match = /^PROBE (\S+) (.*)$/.exec(line);
+    if (match) { facts.push({ name: match[1], value: JSON.parse(match[2]) }); console.log(line); }
+  }
+  assert.ok(facts.some(f => f.name === "s5.catalog_core_cannot_read_other_channel"), "the catalogue core probe ran");
 } catch (error) { failure = error; }
 finally {
   try {

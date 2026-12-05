@@ -1,0 +1,47 @@
+{
+  "schemaVersion": "sandbox-catalog.v1",
+  "sandbox": true,
+  "storefronts": [
+    { "storefrontId": "vynvori", "salesChannelName": "SYNTHETIC_S5_CHANNEL_A", "publishableKeyTitle": "SYNTHETIC_S5_KEY_A" },
+    { "storefrontId": "memeskins", "salesChannelName": "SYNTHETIC_S5_CHANNEL_B", "publishableKeyTitle": "SYNTHETIC_S5_KEY_B" }
+  ],
+  "regions": [
+    { "name": "SYNTHETIC_S5_REGION_1", "currency": "usd", "countries": ["fr", "de"] },
+    { "name": "SYNTHETIC_S5_REGION_2", "currency": "usd", "countries": ["jp"] }
+  ],
+  "stockLocation": {
+    "name": "SYNTHETIC_S5_LOCATION",
+    "address": { "address1": "SYNTHETIC 1 Test Way", "city": "SYNTHETIC City", "countryCode": "fr" }
+  },
+  "shipping": {
+    "profileName": "SYNTHETIC_S5_PROFILE",
+    "fulfillmentSetName": "SYNTHETIC_S5_SET",
+    "options": [
+      { "regionName": "SYNTHETIC_S5_REGION_1", "name": "SYNTHETIC_S5_SHIPPING_1", "amountMinor": 101 },
+      { "regionName": "SYNTHETIC_S5_REGION_2", "name": "SYNTHETIC_S5_SHIPPING_2", "amountMinor": 202 }
+    ]
+  },
+  "products": [
+    {
+      "handle": "synthetic-s5-tee-a", "title": "SYNTHETIC S5 Tee A", "sizeOptionTitle": "SYNTHETIC Size", "storefronts": ["vynvori"],
+      "sizes": [
+        { "label": "SYN-A1", "sku": "SYNTHETIC-S5-A-1", "stockedQuantity": 3 },
+        { "label": "SYN-A2", "sku": "SYNTHETIC-S5-A-2", "stockedQuantity": 0 }
+      ]
+    },
+    {
+      "handle": "synthetic-s5-tee-b", "title": "SYNTHETIC S5 Tee B", "sizeOptionTitle": "SYNTHETIC Size", "storefronts": ["memeskins"],
+      "sizes": [
+        { "label": "SYN-B1", "sku": "SYNTHETIC-S5-B-1", "stockedQuantity": 5 }
+      ]
+    }
+  ],
+  "pricePolicy": {
+    "version": "SYNTHETIC-policy-1",
+    "currency": "usd",
+    "printOptions": [
+      { "printOptionId": "SYNTHETIC-one-zone", "zones": ["front"], "priceMinor": 1111 },
+      { "printOptionId": "SYNTHETIC-two-zones", "zones": ["back", "front"], "priceMinor": 2222 }
+    ]
+  }
+}
