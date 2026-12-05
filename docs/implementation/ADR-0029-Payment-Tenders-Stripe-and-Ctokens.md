@@ -295,3 +295,68 @@ Every step is additive and behind closed gates:
 - Registration in `medusa-config.ts` (P4).
 
 **Rollback.** Revert the step. Nothing imports the module outside its own tests.
+
+## P1: Payment surface verified on Medusa 2.23.1; configuration and contracts (implemented)
+
+**Order and grants.** P1 started after P0 ([#141](https://github.com/smallhingelabs/vynvori/pull/141)) and M4 S2 ([#140](https://github.com/smallhingelabs/vynvori/pull/140)) merged. It uses three things Root granted:
+- the payments contracts grant (registry, P0), for the new `packages/contracts/src/commerce-payments.ts` and its subpath export
+- an append-only payments section at the end of `scripts/test-medusa-commerce.mjs`, granted on 2026-12-05 because CI runs only that harness
+- the P0 key names in `.env.example`, which are read and not edited
+
+It adds no migration, lock key, dependency, flag or `.env.example` change.
+
+**Files.**
+- `apps/medusa/src/payments/config.ts`: the typed parser
+- `packages/contracts/src/commerce-payments.ts`: server-only, subpath export `./commerce-payments`
+- `apps/medusa/tests/payments-surface/`:
+  - `probe-provider/index.cjs`: a test-only provider, `pp_vynprobe_probe`, that records every call
+  - `probes.cjs`: facts through `medusa exec`
+  - `harness.mjs`: copies the built server, wraps its config with the probe provider, runs the probes, then boots the copy for the HTTP facts
+- `apps/medusa/tests/payments-config.test.ts`: parser, contracts and pins
+- the appended section 5 of `scripts/test-medusa-commerce.mjs`
+
+The probe provider is never in `src/` or `medusa-config.ts`, and a test checks that.
+
+**Executed facts.** These run in the CI `db-integration` job ("Medusa commerce surface probes") and are asserted, so a Medusa change fails the job. A local Postgres 16 run was used only for feedback and counts as NOT RUN.
+
+| # | Plan question | Fact on 2.23.1 | Fact name | Consequence |
+|---|---|---|---|---|
+| 1 | `authorizePayment` returning `captured` | Completion creates **one Payment and one Capture**, and `captured_at` is set. The collection is `completed` and the captured amount equals the total. **Medusa never calls `capturePayment`.** A second completion returns the same order and calls the provider zero times. **No `payment.captured` workflow event is emitted.** Only module events fire: `payment.capture.created {id: capt_…}`, `payment.payment.created`, and `order.placed {id}` | `pay.captured_in_authorize`, `pay.captured_in_authorize_events`, `pay.completion_idempotent` | D3 holds. **Contradiction, escalated to Root:** ADR-0030 D8 pushes intake on `payment.captured`, which never fires for a capture inside authorize. That covers ctokens and the stock Stripe provider with automatic capture (Q6). Until M4 decides (`order.placed` or `payment.capture.created`, or pull only), the pull reconciler is the only ingestion path for both tenders |
+| 2 | Compensation when Medusa's own write fails | After the provider answers `captured` and Medusa's write fails (induced with a value jsonb cannot store), Medusa calls `cancelPayment` **exactly once**, with the provider's returned data. Completion fails. The session stays `pending`, with no payment and no `authorized_at` | `pay.cancel_after_medusa_write_failure`, `pay.session_after_cancel` | D3's `cancelPayment` refund is the right hook. **For P4:** the same session can be completed again, and relics replays the original `merchantReference`, a hold that is already captured and then refunded. So P4 must not reuse the reference after a cancel: it refuses until a new session exists |
+| 3 | Can the browser inject session `data`? | Yes. **Every key of the request's `data` reaches `initiatePayment`** (plus `session_id`). Medusa **stores `{...request data, ...provider answer}`**, so any key the provider does not return persists, and `authorizePayment` later receives it. A key the provider returns overrides the browser's value (`capture_method` tested). The stock Store route `POST /store/payment-collections/:id/payment-sessions` passes the body's `data` straight through. On VYNVORI it is **403 `M2_OPERATION_DISABLED`** (foundation boundary) | `pay.session_data_merge`, `pay.stock_store_session_route_blocked` | D2 "discard browser fields" means **read nothing from `data` except the provider's own key**. Contracts put all server-owned data under `data.vynvori` (`PAYMENT_DATA_KEY`). The server must create sessions through its own route (M4 S6 allowlist, P5). It calls `createPaymentSessionsWorkflow` with data it computed, and it never forwards a browser `data` |
+| 4 | Is the brand reachable at session creation? | **No.** The provider context holds only `customer` and `idempotency_key` (= the session id). The provider's module container has neither `query` nor `remoteQuery`. Server-side, `payment_collection → cart.sales_channel_id` resolves through Query | `pay.initiate_context`, `pay.sales_channel_reachable_server_side` | The brand cannot be derived inside a provider. The server route (P5) resolves the cart's sales channel, maps it to the storefront id and passes it in the server-owned data. P2 and P4 trust `data.vynvori.brand` only on that route, which is why fact 3's route rule matters |
+| 5 | Webhook path for a custom provider | `POST /hooks/payment/<identifier>_<id>` (and the `pp_`-prefixed form) returns 200 and passes VYNVORI's foundation boundary. The provider's `getWebhookActionAndData` runs a few seconds later (Medusa delays it). An unknown provider returns 400 | `pay.webhook_route` | P2's webhook URL is `/hooks/payment/vynvori-stripe_<id>` (identifier plus registration id), set by the founder (D12) |
+| 6 | Provider on one region only | A session for a provider not enabled in the cart's region is refused (`Payment provider … is not enabled in the cart's region`), and the provider is never called | `pay.provider_is_region_scoped` | D1 and D6 hold: enable `ctokens` only on USD regions |
+| 7 | Refund after a capture inside authorize | `refundPaymentWorkflow` calls `refundPayment` once with the workflow's `idempotency_key` in `context.idempotency_key`. **The amount arrives as a BigNumber, not a plain number.** A replay with the same key creates no second refund and makes no provider call. An over-refund is refused by Medusa before the provider is called. Partial refunds add up as rows | `pay.refund_after_capture_in_authorize` | D5 holds. P4 converts the BigNumber, and refuses anything that is not a whole number of cents, before calling relics |
+
+**Also observed (for P4).** Medusa amounts are decimals in the currency's **major** unit (M4 S1 fact `line.server_unit_price_is_major_unit_decimal`; a USD total of 36 means $36.00). `amount_ctokens` is therefore the total × 100, and it must come out as an integer. A non-integer result refuses.
+
+**Configuration (`parsePaymentsConfig`).**
+- **Closed unless set.** A tender stays closed until all its keys are set. The closed state reports `reason: "unset"` (nothing set) or `"partial"`.
+- **Card** opens when all three are set:
+  - `PAYMENTS_STRIPE_SECRET_KEY`: a **test-mode** `sk_test_` or `rk_test_` key only; a live key stops startup
+  - `PAYMENTS_STRIPE_WEBHOOK_SECRET`: `whsec_…`
+  - `PAYMENTS_SERVICE_TAG`
+- **Per-brand suffix.** `PAYMENTS_STRIPE_SUFFIX_<BRAND>` must name a known brand in upper case, and the value must follow Stripe's suffix rules:
+  - Latin characters
+  - 1 to 22 characters
+  - at least one letter
+  - none of `< > \ ' " *`
+  - no surrounding spaces
+
+  Rules read from Stripe's statement-descriptor page on 2026-12-05. `cardSuffix(config, brand)` returns undefined for a brand without a suffix, so card refuses for it (D2).
+- **ctokens** opens when the four `PAYMENTS_RELICS_*` values and both caps are set:
+  - the relics URL must be `https` with no credentials, query or fragment
+  - the timeout and caps must be positive whole numbers
+  - the per-order cap must not exceed the daily cap
+- **Daily cap window: the UTC calendar day.** This is the plan's fallback while no zone is named (`ctokensCapWindowStart`). A zone needs a new key name from Root.
+- **Malformed values stop startup.** A set but malformed value throws `PaymentsConfigError`, which names the key and never the value (tested).
+- **Brand list pinned.** `PAYMENT_BRAND_IDS` is pinned equal to the web brand registry. Every key name is pinned to `.env.example`.
+
+**Contracts (`commerce-payments.ts`, additive).**
+- `PAYMENT_TENDERS` (`card`, `ctokens`) and `PAYMENT_DATA_KEY` (`vynvori`)
+- strict `CardPaymentDataV1` and `CtokensPaymentDataV1`, with no secret fields (tested)
+- the relics error classes (P3's local copy is pinned equal by a test, because the CommonJS Medusa build cannot import contracts)
+- the payments finding codes for P6
+
+**Rollback.** Revert the step. Nothing in product code uses the parser yet (P2 and P4 do). The harness section and the probe files are test-only.
