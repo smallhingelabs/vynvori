@@ -27,6 +27,7 @@
     "./commerce-catalog": "./src/commerce-catalog.ts",
     "./commerce-internal": "./src/commerce-internal.ts",
     "./commerce-events": "./src/commerce-events.ts",
+    "./commerce-payments": "./src/commerce-payments.ts",
     ".": "./src/index.ts"
   },
   "scripts": {
