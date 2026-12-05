@@ -226,3 +226,17 @@ finally {
   console.log(`Medusa commerce-surface evidence: ${evidence} (${facts.length} facts)`);
 }
 if (failure) throw failure;
+
+// 5. Payments P1 (ADR-0029). Append-only section granted by Root on 2026-12-05 for the payments track. It runs the payment-
+//    surface facts on a copy of the built server whose config adds a test-only probe provider (pp_vynprobe_probe), in
+//    regions us and it, which no section above uses. Facts are asserted inside the probes; any change fails this run.
+{
+  const { runPaymentsSurface } = await import("../apps/medusa/tests/payments-surface/harness.mjs");
+  let paymentsFailure;
+  try { facts.push(...await runPaymentsSurface({ env, onLog: text => { log += text; } })); }
+  catch (error) { paymentsFailure = error; }
+  await fs.writeFile(path.join(evidence, "runtime.log"), log);
+  await fs.writeFile(path.join(evidence, "facts.json"), JSON.stringify(facts, null, 1));
+  console.log(`Payments-surface facts recorded: ${facts.filter(f => f.name.startsWith("pay.")).length}`);
+  if (paymentsFailure) throw paymentsFailure;
+}
