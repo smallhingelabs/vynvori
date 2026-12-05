@@ -309,6 +309,11 @@ jobs:
       - name: Medusa boots against Postgres
         run: node scripts/test-medusa.mjs
         timeout-minutes: 8
+      - name: Medusa commerce surface probes (M4 S1; fresh Medusa database, the probes seed regions au/ca/nz/gb/ie and do not clean up)
+        run: |
+          psql -h 127.0.0.1 -U synthetic -d postgres -c 'DROP DATABASE vynvori_medusa_staging WITH (FORCE)' -c 'CREATE DATABASE vynvori_medusa_staging'
+          node scripts/test-medusa-commerce.mjs
+        timeout-minutes: 10
 
   container:
     needs: changes
