@@ -81,6 +81,20 @@ Not run by S1 (reported `NOT_RUN`, never passed): the container build (no Docker
 | 16 core import | S4 (copied, pinned verifier), S6 (imports the copy) |
 | 17 admin | M5 (Admin API routes and scripts, no widgets) |
 
+## S2 addendum (contracts, 2026-12-05)
+
+**Founder decision (omor, 2026-12-05 09:44Z, message `cmsg_01L7Nx1wY6F6wRJ3AY2nhcr5YYtYLmri7JdbNRDXk4iN8K`, accepting the recommendation):** Medusa variants carry **no catalogue price**. Sandbox prices live only in the quote price policy, read from the out-of-repo sandbox catalogue file; this confirms D1 as changed by fact 5. The repository keeps synthetic values only.
+
+S2 adds these contracts under the S2 grant to `packages/contracts`, with no runtime caller yet:
+
+- `storefront.ts`: the shared `StorefrontIdSchema` (pattern pinned equal to SA1's support pattern by a test; `support-internal.ts` is not edited).
+- `commerce-quote.ts` (public): `CommerceQuoteViewV1` (quantity 1, zones unique and sorted, integer minor-unit components that sum to the unit price, expiry after issue), price component kinds, quote profile status (`approved`, `sandbox_quote_only`) and `PersonalizedLineMetadataV1` (D4).
+- `commerce-catalog.ts` (public): `CatalogProductV1`, with sizes (availability only, never a stock count) and print options priced from the policy.
+- `commerce-internal.ts` (`server-only`): the stored signed quote record, the Medusa order and payment snapshots (refunded never above captured, dispute state explicit) and the `MedusaCommercePort` interface the reconciler calls.
+- `commerce-events.ts` (`server-only`): doc 10 envelopes for `payment_captured`, `order_paid_verified`, `order_canceled` and `payment_refunded`, with a producer allowlist per type and `aggregateId` equal to `payload.medusaOrderId`. `payment_refunded` is fed by Medusa's `payment.refund.created` (fact 10).
+
+Internal names are absent from the barrel, and the public schemas reject internal fields; tests in `packages/contracts/tests/commerce-contracts.test.ts` pin both.
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.
