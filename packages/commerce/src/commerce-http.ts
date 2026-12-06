@@ -4,6 +4,7 @@ import type { CommerceQuoteRecordV1 } from "@vynvori/contracts/commerce-internal
 import { compositionCookies } from "./composition-http";
 import { CommerceQuoteError, issueQuote, verifyQuoteFor, type QuoteDeps } from "./commerce-quote";
 import { signedFieldsOf } from "./commerce-quote-core";
+import { PAYMENT_TENDERS, type CtokensBalanceView, type PaymentTender } from "./customer-access";
 
 /**
  * M4 S7: the framework-independent HTTP boundary for the website's commerce routes (ADR-0030 D5, D14, D16; plan S7). Next route
@@ -26,7 +27,6 @@ import { signedFieldsOf } from "./commerce-quote-core";
 const opaque = /^[A-Za-z0-9_-]{43}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const MEDUSA_ID = /^[A-Za-z0-9_]{1,128}$/;
-const PROVIDER_ID = /^pp_[a-z0-9_-]{1,100}$/;
 const SHIPPING_OPTION_ID = /^so_[A-Za-z0-9]{1,64}$/;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{8,128}$/;
 const COUNTRY = /^[a-z]{2}$/;
@@ -37,7 +37,7 @@ export type CommerceHttpErrorCode =
   | "DISABLED" | "NOT_CONFIGURED" | "AUTH_REQUIRED" | "FORBIDDEN" | "INVALID_REQUEST" | "PAYLOAD_TOO_LARGE" | "RATE_LIMITED"
   | "IDEMPOTENCY_CONFLICT" | "IDEMPOTENCY_IN_PROGRESS" | "NOT_FOUND" | "QUOTE_EXPIRED" | "QUOTE_STALE" | "QUOTE_REJECTED"
   | "COMPOSITION_INVALID" | "PRINT_PROFILE_UNAPPROVED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE"
-  | "STEP_REFUSED" | "REAUTH_REQUIRED" | "COMMERCE_SETUP_REQUIRED" | "UNAVAILABLE";
+  | "STEP_REFUSED" | "TENDER_UNAVAILABLE" | "REAUTH_REQUIRED" | "COMMERCE_SETUP_REQUIRED" | "UNAVAILABLE";
 export class CommerceHttpError extends Error {
   constructor(readonly code: CommerceHttpErrorCode) { super(code); this.name = "CommerceHttpError"; }
 }
@@ -61,6 +61,7 @@ const statuses: Readonly<Record<CommerceHttpErrorCode, readonly [number, string,
   CART_NOT_OPEN: [409, "This cart is already checked out.", false],
   CART_NOT_COMPLETABLE: [422, "This cart cannot be checked out. Review it and try again.", false],
   STEP_REFUSED: [422, "The store refused this change.", false],
+  TENDER_UNAVAILABLE: [422, "This payment method is not available for this cart.", false],
   REAUTH_REQUIRED: [401, "Sign in again to continue.", false],
   COMMERCE_SETUP_REQUIRED: [409, "Finish setting up your account to check out.", false],
   UNAVAILABLE: [503, "Checkout is temporarily unavailable.", true],
@@ -89,7 +90,7 @@ export type ShippingInput = Readonly<{
   province?: string; postalCode: string; countryCode: string; phone?: string;
 }>;
 /** Fixed outcome codes a bridge call may raise; anything else is UNAVAILABLE. */
-export type CommerceBridgeErrorCode = "NOT_FOUND" | "QUOTE_REJECTED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE" | "STEP_REFUSED" | "REAUTH_REQUIRED" | "COMMERCE_SETUP_REQUIRED" | "UNAVAILABLE";
+export type CommerceBridgeErrorCode = "NOT_FOUND" | "QUOTE_REJECTED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE" | "STEP_REFUSED" | "TENDER_UNAVAILABLE" | "REAUTH_REQUIRED" | "COMMERCE_SETUP_REQUIRED" | "UNAVAILABLE";
 export class CommerceBridgeError extends Error {
   constructor(readonly code: CommerceBridgeErrorCode) { super(code); this.name = "CommerceBridgeError"; }
 }
@@ -103,7 +104,10 @@ export interface CommerceBridgePort {
   readCart(sessionSecret: string, cartId: string, signal: AbortSignal): Promise<Readonly<{ cartId: string }>>;
   addPersonalizedLine(sessionSecret: string, cartId: string, input: Readonly<{ ownerUserId: string; quote: string }>, signal: AbortSignal): Promise<Readonly<{ cartId: string; lineId: string }>>;
   setShipping(sessionSecret: string, cartId: string, input: ShippingInput, signal: AbortSignal): Promise<void>;
-  createPaymentSession(sessionSecret: string, cartId: string, providerId: string, signal: AbortSignal): Promise<void>;
+  /** Payments P5a: opens the payment session for a tender; card answers the intent's client secret for Stripe.js. */
+  createPaymentSession(sessionSecret: string, cartId: string, tender: PaymentTender, signal: AbortSignal): Promise<Readonly<{ tender: PaymentTender; cardClientSecret?: string }>>;
+  /** Payments P5a: the ctokens confirmation figures for this owner's cart, read by Medusa from relics. */
+  readCtokensBalance(sessionSecret: string, cartId: string, signal: AbortSignal): Promise<CtokensBalanceView>;
   complete(sessionSecret: string, cartId: string, input: Readonly<{ ownerUserId: string; quotes: string }>, signal: AbortSignal): Promise<Readonly<{ orderId: string }>>;
   readOrder(sessionSecret: string, orderId: string, signal: AbortSignal): Promise<Readonly<{ orderId: string; status: string; createdAt: string }> | null>;
 }
@@ -200,6 +204,7 @@ function strictBody(value: unknown, required: Readonly<Record<string, Rule>>, op
 }
 const text = (max: number): Rule => value => value.length >= 1 && value.length <= max && !/[\x00-\x1f\x7f]/.test(value) && value.trim() === value;
 const matches = (pattern: RegExp): Rule => value => pattern.test(value);
+const oneOf = (values: readonly string[]): Rule => value => values.includes(value);
 
 /** Canonical request hash for idempotency: operation, path resource and the sorted body. */
 function requestHash(operation: string, resource: string, body: Readonly<Record<string, unknown>>): string {
@@ -278,13 +283,14 @@ export function commerceHttpHandlers(config: CommerceHttpConfig, deps?: Commerce
    * request has acted: `acted()` is called after each Medusa step that succeeded, and after that the refusal is stored instead.
    * If storing the outcome fails after Medusa acted, the client still gets the answer (the key then stays held; it uses a new key).
    */
-  async function idempotent(operation: IdempotentOperation, userId: string, key: string, hash: string, work: (acted: () => void) => Promise<readonly [number, unknown]>): Promise<Response> {
+  /** `work` answers [status, body] or [status, body, storedBody] when the replayable copy must leave something out (a card client secret). */
+  async function idempotent(operation: IdempotentOperation, userId: string, key: string, hash: string, work: (acted: () => void) => Promise<readonly [number, unknown] | readonly [number, unknown, unknown]>): Promise<Response> {
     const store = configured(deps!.idempotency);
     const begun = await store.begin({ ownerUserId: userId, operation, key, requestSha256: hash });
     if (begun.state === "replay") return json(begun.body, begun.status);
     if (begun.state === "conflict") throw new CommerceHttpError("IDEMPOTENCY_CONFLICT");
     if (begun.state === "in_progress") throw new CommerceHttpError("IDEMPOTENCY_IN_PROGRESS");
-    let result: readonly [number, unknown], anyActed = false;
+    let result: readonly [number, unknown] | readonly [number, unknown, unknown], anyActed = false;
     try { result = await work(() => { anyActed = true; }); }
     catch (error) {
       const failure = fromBridge(error), status = statuses[failure.code][0];
@@ -292,7 +298,7 @@ export function commerceHttpHandlers(config: CommerceHttpConfig, deps?: Commerce
       else if (status < 500) await store.finish({ token: begun.token, status, body: errorBody(failure.code, randomUUID()) });
       throw failure;
     }
-    try { await store.finish({ token: begun.token, status: result[0], body: result[1] }); } catch { /* outcome known to us: answer it; the held key is never retried */ }
+    try { await store.finish({ token: begun.token, status: result[0], body: result.length === 3 ? result[2] : result[1] }); } catch { /* outcome known to us: answer it; the held key is never retried */ }
     return json(result[1], result[0]);
   }
   function wrapped(handler: (request: Request, params: Record<string, string>) => Promise<Response>) {
@@ -358,9 +364,50 @@ export function commerceHttpHandlers(config: CommerceHttpConfig, deps?: Commerce
       });
     }),
     /**
-     * POST /api/v1/commerce/carts/:id/checkout: completes a sandbox checkout. `quoteIds` is the expected revision: it must name
-     * exactly the cart's personalized lines, which Medusa re-verifies under the completion lock (S6). The shipping option and the
-     * payment provider are customer choices that Medusa validates against the cart's region; no price, total or currency is read.
+     * POST /api/v1/commerce/carts/:id/payment (Payments P5a, ADR-0029 D1): sets shipping and opens the payment session for the
+     * tender the customer picked from the closed set. No provider id, price, total or currency is read from the browser: Medusa
+     * builds the provider input on the server. Card answers the PaymentIntent client secret for Stripe.js to confirm in the
+     * browser; the replayable copy of the answer leaves it out, so a replay must call again with a new key (which replaces the
+     * session). ctokens moves no money here: the hold and capture happen at checkout, after the customer confirms.
+     */
+    preparePayment: wrapped(async (request, params) => {
+      const { userId, session } = await owner(request, true);
+      const cartId = pathId(params, "id", MEDUSA_ID), bridge = configured(deps!.bridge);
+      await admit("CHECKOUT", userId);
+      const key = idempotencyKey(request);
+      const raw = await body(request);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new CommerceHttpError("INVALID_REQUEST");
+      const input = strictBody(raw as Record<string, unknown>, {
+        tender: oneOf(PAYMENT_TENDERS), shippingOptionId: matches(SHIPPING_OPTION_ID), firstName: text(200), lastName: text(200),
+        address1: text(200), city: text(200), postalCode: text(32), countryCode: matches(COUNTRY),
+      }, { address2: text(200), province: text(200), phone: text(40) });
+      return idempotent("CHECKOUT", userId, key, requestHash("payment", cartId, input), async (acted) => {
+        const { tender, ...shipping } = input;
+        await bridge.setShipping(session, cartId, { ...shipping } as ShippingInput, request.signal);
+        acted();
+        const opened = await bridge.createPaymentSession(session, cartId, tender as PaymentTender, request.signal);
+        acted();
+        if (opened.tender !== tender || (tender === "card") !== (typeof opened.cardClientSecret === "string")) throw new CommerceBridgeError("UNAVAILABLE");
+        const payment = { tender, ...(opened.cardClientSecret ? { cardClientSecret: opened.cardClientSecret } : {}) };
+        return [200, { payment }, { payment: { tender, ...(opened.cardClientSecret ? { cardClientSecretOmitted: true } : {}) } }] as const;
+      });
+    }),
+    /**
+     * GET /api/v1/commerce/carts/:id/ctokens-balance (Payments P5a, D4-D6): the confirmation figures for "Pay N ctokens": the
+     * cart total in ctokens, the balance before and after, and whether the caps allow it. Read through Medusa, never relics
+     * from the browser. Another owner's cart is NOT_FOUND; a closed ctokens tender is TENDER_UNAVAILABLE.
+     */
+    readCtokensBalance: wrapped(async (request, params) => {
+      const { userId, session } = await owner(request, false);
+      const cartId = pathId(params, "id", MEDUSA_ID), bridge = configured(deps!.bridge);
+      await admit("READ", userId);
+      const view = await bridge.readCtokensBalance(session, cartId, request.signal);
+      return json({ ctokens: { totalCtokens: view.totalCtokens, balanceCtokens: view.balanceCtokens, afterCtokens: view.afterCtokens, sufficient: view.sufficient, withinCaps: view.withinCaps } });
+    }),
+    /**
+     * POST /api/v1/commerce/carts/:id/checkout: completes a sandbox checkout after /payment. `quoteIds` is the expected revision:
+     * it must name exactly the cart's personalized lines, which Medusa re-verifies under the completion lock (S6). Payment is
+     * authorized inside completion (card: the intent Stripe.js confirmed; ctokens: hold then capture). Nothing else is read.
      */
     checkout: wrapped(async (request, params) => {
       const { userId, session } = await owner(request, true);
@@ -370,20 +417,13 @@ export function commerceHttpHandlers(config: CommerceHttpConfig, deps?: Commerce
       const raw = await body(request);
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new CommerceHttpError("INVALID_REQUEST");
       const { quoteIds, ...rest } = raw as Record<string, unknown>;
+      if (Object.keys(rest).length > 0) throw new CommerceHttpError("INVALID_REQUEST");
       if (!Array.isArray(quoteIds) || quoteIds.length === 0 || quoteIds.length > MAX_CHECKOUT_QUOTES || !quoteIds.every(id => typeof id === "string" && UUID.test(id)) || new Set(quoteIds).size !== quoteIds.length)
         throw new CommerceHttpError("INVALID_REQUEST");
-      const input = strictBody(rest, {
-        shippingOptionId: matches(SHIPPING_OPTION_ID), paymentProviderId: matches(PROVIDER_ID), firstName: text(200), lastName: text(200),
-        address1: text(200), city: text(200), postalCode: text(32), countryCode: matches(COUNTRY),
-      }, { address2: text(200), province: text(200), phone: text(40) });
       const ids = [...quoteIds as string[]].sort();
-      return idempotent("CHECKOUT", userId, key, requestHash("checkout", cartId, { ...input, quoteIds: ids }), async (acted) => {
+      return idempotent("CHECKOUT", userId, key, requestHash("checkout", cartId, { quoteIds: ids }), async (acted) => {
         const records: CommerceQuoteRecordV1[] = [];
         for (const quoteId of ids) records.push(await ownedQuote(quoteId, userId));
-        const { paymentProviderId, ...shipping } = input;
-        await bridge.setShipping(session, cartId, { ...shipping } as ShippingInput, request.signal);
-        acted();
-        await bridge.createPaymentSession(session, cartId, paymentProviderId!, request.signal);
         acted();
         const { orderId } = await bridge.complete(session, cartId, { ownerUserId: userId, quotes: JSON.stringify(records.map(signedQuotePayload)) }, request.signal);
         return [201, { order: { orderId } }] as const;

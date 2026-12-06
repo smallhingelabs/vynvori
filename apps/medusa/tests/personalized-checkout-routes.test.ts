@@ -12,7 +12,7 @@ import { stepError, CommerceStepError } from "../src/api/store/vynvori/commerce-
 import { CreateCartSchema } from "../src/api/store/vynvori/carts/route";
 import { AddPersonalizedLineSchema, parseQuote } from "../src/api/store/vynvori/carts/[id]/personalized-lines/route";
 import { ShippingSchema } from "../src/api/store/vynvori/carts/[id]/shipping/route";
-import { PaymentSessionSchema } from "../src/api/store/vynvori/carts/[id]/payment-session/route";
+import { assertTenderAllowed, PaymentSessionSchema } from "../src/api/store/vynvori/carts/[id]/payment-session/route";
 import { CompleteSchema, parseQuotes } from "../src/api/store/vynvori/carts/[id]/complete/route";
 
 // SYNTHETIC values only (M4 S6).
@@ -49,7 +49,7 @@ test("config: closed without the marker; exact and complete with it; never defau
 
 test("proof: the S6 steps are signable; anything else is not; both proof copies stay identical", () => {
   for (const path of ["/store/vynvori/carts", "/store/vynvori/carts/cart_01ABC/personalized-lines", "/store/vynvori/carts/cart_1/shipping",
-    "/store/vynvori/carts/cart_1/payment-session", "/store/vynvori/carts/cart_1/complete", "/auth/customer/tcm/owned"]) assert.equal(isBridgePath(path), true, path);
+    "/store/vynvori/carts/cart_1/payment-session", "/store/vynvori/carts/cart_1/ctokens-balance", "/store/vynvori/carts/cart_1/complete", "/auth/customer/tcm/owned"]) assert.equal(isBridgePath(path), true, path);
   for (const path of ["/store/carts", "/store/vynvori/carts/cart_1", "/store/vynvori/carts/cart_1/complete/x", "/store/vynvori/carts/a.b/complete",
     "/store/vynvori/carts//complete", "/store/vynvori/carts/cart_1/line-items", "/store/vynvori/carts?x=1"]) assert.equal(isBridgePath(path), false, path);
   const proof = bridgeRequestProof({ origin: "https://synthetic.invalid", projectId: "p", keyId: "k", keys: { k: randomBytes(32) } });
@@ -104,8 +104,11 @@ test("route bodies are strict flat strings; parsers refuse non-objects", () => {
   assert.ok(ShippingSchema.safeParse(address).success);
   for (const bad of [{ ...address, countryCode: "NZ" }, { ...address, city: "a\nb" }, { ...address, city: " x" }, { ...address, metadata: "x" }, { ...address, amount: "0" }])
     assert.equal(ShippingSchema.safeParse(bad).success, false);
-  assert.ok(PaymentSessionSchema.safeParse({ ...actor, providerId: "pp_system_default" }).success);
-  for (const bad of [{ ...actor, providerId: "pp_system_default", data: "{}" }, { ...actor, providerId: "stripe" }])
+  for (const tender of ["card", "ctokens", "sandbox"]) assert.ok(PaymentSessionSchema.safeParse({ ...actor, tender }).success, tender);
+  assert.throws(() => assertTenderAllowed("sandbox", false), (error: unknown) => error instanceof CommerceStepError && error.code === "TENDER_UNAVAILABLE", "no system provider off the sandbox");
+  assertTenderAllowed("sandbox", true);
+  for (const tender of ["card", "ctokens"]) { assertTenderAllowed(tender, false); assertTenderAllowed(tender, true); }
+  for (const bad of [{ ...actor, tender: "card", data: "{}" }, { ...actor, tender: "stripe" }, { ...actor, providerId: "pp_system_default" }, { ...actor, tender: "card", providerId: "pp_vynvori-stripe_card" }])
     assert.equal(PaymentSessionSchema.safeParse(bad).success, false, "no browser payment data");
   assert.ok(CompleteSchema.safeParse({ ...actor, ownerUserId: owner, quotes: "[{}]" }).success);
   assert.throws(() => parseQuote("[]"), (error: unknown) => error instanceof CommerceStepError && error.code === "QUOTE_REJECTED");

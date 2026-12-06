@@ -46,7 +46,7 @@ export function stepError(error: unknown): StepError {
 }
 
 export type StepContext<B> = Readonly<{
-  body: B; customerId: string; publishableChannelIds: readonly string[]; settings: PersonalizationSettings; cart: CartSnapshot | null; scope: MedusaRequest["scope"];
+  body: B; customerId: string; identity: Readonly<{ issuer: string; subject: string }>; publishableChannelIds: readonly string[]; settings: PersonalizationSettings; cart: CartSnapshot | null; scope: MedusaRequest["scope"];
 }>;
 
 type Query = { graph(config: { entity: string; fields: string[]; filters: Record<string, unknown> }): Promise<{ data: unknown[] }> };
@@ -80,7 +80,7 @@ export async function commerceStep<S extends z.ZodTypeAny>(
     }
     // No post-write identity re-check: the identity was verified live with the central authority just above, and a re-check after
     // a committed write would only turn a done step into an ambiguous 401.
-    const result = await work({ body, customerId: actor.customerId, publishableChannelIds: channels as string[], settings, cart, scope: req.scope });
+    const result = await work({ body, customerId: actor.customerId, identity: { issuer: actor.issuer, subject: actor.subject }, publishableChannelIds: channels as string[], settings, cart, scope: req.scope });
     res.status(200).json(result);
   } catch (error) {
     const { status, code } = stepError(error);

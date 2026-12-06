@@ -254,3 +254,18 @@ if (failure) throw failure;
   if (s6Failure) throw s6Failure;
   assert.ok(facts.filter(f => f.name.startsWith("s6.")).length >= 14, "every S6 fact ran");
 }
+
+// 7. Payments P4/P5a (ADR-0029). Append-only section granted by Root on 2026-12-06 (overnight run 2). The real ctokens provider
+//    on a copy of the built server, against the P3 fake relics in its own process, with the provider input built by the P5a
+//    server code. Its own synthetic channel and region (country pa); it asserts every fact it prints.
+{
+  const { runTenderSurface } = await import("../apps/medusa/tests/payments-surface/tender-harness.mjs");
+  let tenderFailure;
+  try { facts.push(...await runTenderSurface({ env, onLog: text => { log += text; } })); }
+  catch (error) { tenderFailure = error; }
+  await fs.writeFile(path.join(evidence, "runtime.log"), log);
+  await fs.writeFile(path.join(evidence, "facts.json"), JSON.stringify(facts, null, 1));
+  console.log(`Payments tender facts recorded: ${facts.filter(f => f.name.startsWith("pay5.")).length}`);
+  if (tenderFailure) throw tenderFailure;
+  assert.ok(facts.filter(f => f.name.startsWith("pay5.")).length >= 6, "every tender fact ran");
+}
