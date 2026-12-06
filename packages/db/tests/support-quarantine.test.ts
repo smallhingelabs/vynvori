@@ -33,6 +33,7 @@ const COMPOSITION_0005 = () => read("../composition-migrations/0005_quarantine_r
 const COMPOSITION_0005_DOWN = () => read("../composition-migrations/rollback/0005_quarantine_release.down.sql");
 const SUPPORT_0008 = () => read("../support-migrations/0008_quarantine_releases.sql");
 const SUPPORT_0008_DOWN = () => read("../support-migrations/rollback/0008_quarantine_releases.down.sql");
+const SUPPORT_0010_DOWN = () => read("../support-migrations/rollback/0010_rate_limits.down.sql");
 const SUPPORT_0009_DOWN = () => read("../support-migrations/rollback/0009_remedies_hardening.down.sql");
 const RECORD_SIG = "vynvori_composition.quarantine_decision_record(uuid,uuid,uuid,uuid,uuid,uuid,text,text,text)";
 const DECIDE_SIG = "vynvori_support.support_quarantine_decide(uuid,uuid,text,text,text,integer,text,timestamptz,integer,text)";
@@ -124,7 +125,9 @@ test("pure: nothing under apps/ or packages/commerce imports the quarantine modu
       const path = join(directory, name), info = statSync(path);
       if (info.isDirectory()) { walk(path); continue; }
       if (!/\.(ts|tsx|mjs|js)$/.test(name) || /\.test\.|[\\/]tests[\\/]/.test(path)) continue;
-      if (/support-quarantine|@vynvori\/db\/support/.test(readFileSync(path, "utf8"))) offenders.push(path);
+      const text = readFileSync(path, "utf8");
+      // The quarantine module is never imported outside packages/db. The one reviewed runtime (SA10a) may import the other support modules.
+      if (/support-quarantine/.test(text) || (/@vynvori\/db\/support/.test(text) && !/[\\/]apps[\\/]web[\\/]src[\\/]server[\\/]support-runtime\.ts$/.test(path))) offenders.push(path);
     }
   };
   for (const root of [here("../../../apps"), here("../../commerce/src")]) walk(root);
@@ -542,7 +545,8 @@ test("SA9 quarantine release across composition 0005 and support 0008 under dedi
     await t.test("rollback: both scripts refuse while decisions exist, at REPEATABLE READ too, and delete nothing", async () => {
       const before = await counts(admin);
       assert.ok(before.s > 0 && before.c > 0);
-      await assert.rejects(admin.query(SUPPORT_0008_DOWN()), sqlMessage(/later support migration is applied/), "0009 (SA8 follow-up) sits above 0008");
+      await assert.rejects(admin.query(SUPPORT_0008_DOWN()), sqlMessage(/later support migration is applied/), "0009 (SA8 follow-up) and 0010 (SA10a) sit above 0008");
+      await admin.query(SUPPORT_0010_DOWN());
       await admin.query(SUPPORT_0009_DOWN());
       await assert.rejects(admin.query(SUPPORT_0008_DOWN()), sqlMessage(/rows exist in quarantine_decisions/));
       await assert.rejects(admin.query(COMPOSITION_0005_DOWN()), sqlMessage(/quarantine decisions exist/));
@@ -559,6 +563,7 @@ test("SA9 quarantine release across composition 0005 and support 0008 under dedi
       await admin.end(); admin = await freshSupport("quarantine"); roles = newRoles();
       await setUp();
       await assert.rejects(admin.query(read("../support-migrations/rollback/0003_cases.down.sql")), sqlMessage(/later support migration/), "0008 sits above 0003");
+      await admin.query(SUPPORT_0010_DOWN());
       await admin.query(SUPPORT_0009_DOWN());
       await admin.query(SUPPORT_0008_DOWN());
       assert.equal((await admin.query("SELECT to_regclass('vynvori_support.quarantine_decisions') AS t")).rows[0].t, null);
@@ -575,7 +580,7 @@ test("SA9 quarantine release across composition 0005 and support 0008 under dedi
       assert.equal(restored, createHash("md5").update(original).digest("hex"), "the live trigger body is the 0002 body again");
       assert.equal((await admin.query("SELECT proconfig FROM pg_proc WHERE oid = 'vynvori_composition.check_scan_event()'::regprocedure")).rows[0].proconfig, null, "and its 0002 configuration (no pinned path)");
       // Support 0008 back while composition 0005 is absent: the command answers UNAVAILABLE and writes nothing.
-      assert.equal((await applySupportMigrations(admin, { database: databaseFor("quarantine"), role: "synthetic", planSha256: supportMigrationPlan().digest })).applied, 2);
+      assert.equal((await applySupportMigrations(admin, { database: databaseFor("quarantine"), role: "synthetic", planSha256: supportMigrationPlan().digest })).applied, 3);
       await admin.query(`ALTER FUNCTION ${DECIDE_SIG} OWNER TO ${q(roles.caseRoles.definer)}`);
       await admin.query(`GRANT EXECUTE ON FUNCTION ${DECIDE_SIG} TO ${q(roles.caseRoles.runtime)}`);
       const owner = await insertProfile(admin);

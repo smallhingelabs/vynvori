@@ -1,0 +1,88 @@
+import "server-only";
+import { randomUUID } from "node:crypto";
+import { addCustomerEvidence, getCustomerCase, listCustomerCases, openCustomerCase, parseCaseEvidenceLimits } from "@vynvori/db/support-cases";
+import { listCustomerNotices, type BrandNoticeMap } from "@vynvori/db/support-notifications";
+import { consumeSupportRate } from "@vynvori/db/support-rate";
+import { assertNoRetiredOpeners, contextFromEnv, defaultFlagDeps, type FlagDeps, isOpen } from "@vynvori/shared/flags";
+import { activeBrand, BRANDS } from "../brands";
+import { supportHttpHandlers, type SupportHttpConfig, type SupportHttpDeps, type SupportRateOperation, type RatePolicy } from "../support/support-http";
+import { getIdentityRuntime } from "./auth-runtime";
+import { identitySettings } from "./identity-settings";
+
+/**
+ * M8a SA10a composition root for the customer support routes (ADR-0027 D11; founder-delegated Root grant 2026-12-06 20:36Z). THE ONLY non-test module under apps/
+ * that imports `@vynvori/db/support*` (a static test in packages/db enforces that). Closed by default:
+ * - the gate is the `support.routes` registry flag (closed everywhere, no activation row), never a production deployment, and the staging identity canary must be
+ *   on (the routes need a verified M1b session; there is no guest support). A closed gate builds the handlers WITHOUT a database connection or a session service,
+ *   so a closed deployment makes no database call at all;
+ * - every value below is per-deployment configuration with no default. Unset or invalid closes only what needs it, and the route answers 503 SUPPORT_NOT_CONFIGURED to
+ *   an authenticated caller. No limit, window, page size or message length is in the repository (founder values 8 and 9).
+ * The database side is separately closed until the founder-run rollout (SA13 proposal): the migrations grant nothing, so a real database answers UNAVAILABLE until a
+ * runtime role exists.
+ */
+type Env = Readonly<Record<string, string | undefined>>;
+
+/** Structural ceilings, not chosen values: a JSON body cap of 1 MiB, a rate window of one day, a count within integer range, a page of at most one thousand. */
+const JSON_BYTES_CEILING = 1_048_576, RATE_WINDOW_CEILING = 86_400, RATE_MAX_CEILING = 1_000_000, PAGE_SIZE_CEILING = 1_000;
+function wholeNumber(env: Env, key: string, ceiling: number): number | undefined {
+  const raw = env[key];
+  if (raw === undefined || !/^[1-9][0-9]{0,9}$/.test(raw)) return undefined;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value <= ceiling ? value : undefined;
+}
+
+/** `M8A_LIMIT_RATE_<OPERATION>_WINDOW_SECONDS` and `_MAX`: both must be set and valid, else that operation has no policy and its routes answer NOT_CONFIGURED. */
+export function parseSupportRates(env: Env): Partial<Record<SupportRateOperation, RatePolicy>> {
+  const out: Partial<Record<SupportRateOperation, RatePolicy>> = {};
+  for (const operation of ["CASE_OPEN", "CASE_READ"] as const) {
+    const windowSeconds = wholeNumber(env, `M8A_LIMIT_RATE_${operation}_WINDOW_SECONDS`, RATE_WINDOW_CEILING), max = wholeNumber(env, `M8A_LIMIT_RATE_${operation}_MAX`, RATE_MAX_CEILING);
+    if (windowSeconds !== undefined && max !== undefined) out[operation] = Object.freeze({ windowSeconds, max });
+  }
+  return out;
+}
+
+/** The flag, never production, and the staging identity canary. Any invalid identity configuration also closes it. */
+export function supportGateOpen(env: Env, flags: FlagDeps = defaultFlagDeps): boolean {
+  assertNoRetiredOpeners(env);
+  if (env.VERCEL_ENV === "production") return false;
+  if (!isOpen("support.routes", contextFromEnv(env), flags).open) return false;
+  try { return identitySettings(env).enabled; } catch { return false; }
+}
+
+/** The brand name of every registered brand (the legal-entity line is a founder value that is unset, so it is omitted). */
+const noticeBrands = (): BrandNoticeMap => Object.freeze(Object.fromEntries(Object.entries(BRANDS).map(([id, brand]) => [id, Object.freeze({ brandName: brand.name })])));
+
+export function createSupportRuntime(env: Env, flags: FlagDeps = defaultFlagDeps) {
+  const gateOpen = supportGateOpen(env, flags), storefrontId = activeBrand().id;
+  const config: SupportHttpConfig = Object.freeze({
+    gateOpen, appOrigin: gateOpen ? (identitySettings(env) as { appOrigin: string }).appOrigin : "", storefrontId,
+    maxJsonBytes: wholeNumber(env, "M8A_LIMIT_JSON_MAX_BYTES", JSON_BYTES_CEILING), pageSizeMax: wholeNumber(env, "M8A_LIMIT_PAGE_SIZE", PAGE_SIZE_CEILING),
+    rates: parseSupportRates(env), evidenceLimits: parseCaseEvidenceLimits(env),
+  });
+  if (!gateOpen) return supportHttpHandlers(config);
+  const identity = getIdentityRuntime();
+  if (!identity.enabled || !identity.sessions || !identity.pool) throw new Error("Support requires the identity runtime");
+  const sessions = identity.sessions, pool = identity.pool, brands = noticeBrands();
+  const deps: SupportHttpDeps = {
+    sessions: { async verify(secret) { return { userId: (await sessions.verify(secret)).userId }; } },
+    cases: {
+      openCase: input => openCustomerCase(pool, input),
+      addMessage: (input, limits) => addCustomerEvidence(pool, input, limits),
+      getCase: (owner, caseId) => getCustomerCase(pool, owner, caseId),
+      listCases: (owner, page) => listCustomerCases(pool, owner, page),
+      listNotices: (owner, page) => listCustomerNotices(pool, owner, page, brands),
+    },
+    limiter: { consume: input => consumeSupportRate(pool, input) },
+  };
+  return supportHttpHandlers(config, deps);
+}
+
+let current: ReturnType<typeof createSupportRuntime> | undefined;
+export type SupportOperation = keyof ReturnType<typeof createSupportRuntime>;
+export async function invokeSupportRoute(operation: SupportOperation, request: Request, params: Record<string, string> = {}): Promise<Response> {
+  try { return await (current ??= createSupportRuntime(process.env))[operation](request, params); }
+  catch {
+    return Response.json({ error: { code: "SUPPORT_UNAVAILABLE", message: "Support is temporarily unavailable.", retryable: true, correlationId: randomUUID() } },
+      { status: 503, headers: { "cache-control": "private, no-store, max-age=0", pragma: "no-cache", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff", vary: "Cookie" } });
+  }
+}
