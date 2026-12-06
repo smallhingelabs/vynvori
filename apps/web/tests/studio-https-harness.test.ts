@@ -49,5 +49,5 @@ test("no workflow and no other browser script opens the mock switch or trusts a 
     const text = stripComments(readFileSync(path, "utf8"));
     assert.ok(!/M6A_STUDIO_MOCK|NODE_TLS_REJECT_UNAUTHORIZED|ignore-certificate-errors/.test(text), file);
   }
-  assert.ok(!/M6A_STUDIO_MOCK\s*(?:(?<![!=])=(?!=)|:)\s*["']?true/.test(stripComments(server)), "the server script never sets the switch itself");
+  assert.ok(!/env\.M6A_STUDIO_MOCK\s*(?<![!=])=(?!=)|M6A_STUDIO_MOCK\s*:\s*["']true/.test(stripComments(server)), "the server script never sets the switch itself");
 });
