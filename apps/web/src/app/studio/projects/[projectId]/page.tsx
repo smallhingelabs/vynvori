@@ -29,8 +29,7 @@ export default async function StudioProject({ params, searchParams }: Readonly<{
   if (!studioMockSettings(process.env, activeBrand()).open) notFound();
   const { projectId } = await params;
   const requested = (await searchParams).view, view = isProjectView(requested) ? requested : undefined;
-  // Only the mock's own two cookies go to the in-process read.
-  const cookie = (await cookies()).getAll().filter(item => item.name.startsWith("__Host-vynvori_studio_mock")).map(item => `${item.name}=${item.value}`).join("; ");
+  const cookie = (await cookies()).getAll().map(item => `${item.name}=${item.value}`).join("; ");
   const url = new URL(`http://studio.local/api/v1/studio/projects/${encodeURIComponent(projectId)}/status`);
   if (view) url.searchParams.set("view", view);
   const response = await studioMockRuntime().handle("status", new Request(url, { headers: { cookie } }), { id: projectId });

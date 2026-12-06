@@ -21,8 +21,7 @@ export const metadata: Metadata = privatePageMetadata("Studio history (simulatio
 export default async function StudioProjectHistory({ params }: Readonly<{ params: Promise<{ projectId: string }> }>) {
   if (!studioMockSettings(process.env, activeBrand()).open) notFound();
   const { projectId } = await params;
-  // Only the mock's own two cookies go to the in-process read.
-  const cookie = (await cookies()).getAll().filter(item => item.name.startsWith("__Host-vynvori_studio_mock")).map(item => `${item.name}=${item.value}`).join("; ");
+  const cookie = (await cookies()).getAll().map(item => `${item.name}=${item.value}`).join("; ");
   const response = await studioMockRuntime().handle("status", new Request(`http://studio.local/api/v1/studio/projects/${encodeURIComponent(projectId)}/status?view=history`, { headers: { cookie } }), { id: projectId });
   if (response.status !== 200) notFound();
   const body = (await response.json()) as { revision?: unknown; screen?: unknown };
