@@ -1,16 +1,39 @@
 "use client";
 import "./zod-jitless";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { CompositionReviewProjectionV1Schema } from "@vynvori/contracts";
 import { Button } from "@/components/ui/button";
 import { ApprovalStamp } from "@/components/home/stamp";
 import { Tee } from "@/components/home/tee";
+import { BAG_STORAGE_KEY } from "@/components/commerce/cart-model";
+import { AddToBag, type AddResult } from "./add-to-bag";
+import { addFailure, bagWithQuote, quoteFor, sizesFrom, type Answer, type Sizes } from "./add-to-bag-model";
 
 type Loaded = { review: ReturnType<typeof CompositionReviewProjectionV1Schema.parse>; issues: { code: string; severity: string; layerId?: string }[] };
-/** ED-03. Reads ONE immutable version; identity, validation and (future) quote must carry the same compositionVersionId + scene hash. */
-export function Review({ compositionId, versionId }: Readonly<{ compositionId: string; versionId: string }>) {
-  const [state, setState] = useState<{ status: "loading" } | { status: "error"; text: string } | { status: "ready"; value: Loaded }>({ status: "loading" });
+export type ReviewState = { status: "loading" } | { status: "error"; text: string } | { status: "ready"; value: Loaded };
+/** M4 S11d: what the review shows for the bag, only while the commerce gate is open (null: exactly the M3 page). */
+export type ReviewCommerce = Readonly<{ sizes: Sizes; onAdd: (medusaVariantId: string, sizeLabel: string) => Promise<AddResult> }> | null;
+
+/** The one catalogue product this page sells (the S5 route serves only it, and the proof shows only this garment). */
+const CATALOG_PATH = "/api/v1/catalog/black-oversized-tee";
+/** Engineering bound on one answer, not a business value. */
+const REQUEST_TIMEOUT_MS = 30_000;
+async function call(path: string, init: RequestInit): Promise<Answer> {
+  try {
+    const response = await fetch(path, { ...init, cache: "no-store", credentials: "same-origin", redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    let body: unknown = null;
+    try { body = await response.json(); } catch { /* read as unknown below */ }
+    return { status: response.status, body };
+  } catch { return null; }
+}
+
+/**
+ * ED-03. Reads ONE immutable version; identity, validation and quote must carry the same compositionVersionId + scene hash.
+ * `commerce` is the D14 gate, read per request by the page (M4 S11d): false renders the M3 review exactly, with no extra request.
+ */
+export function Review({ compositionId, versionId, commerce = false }: Readonly<{ compositionId: string; versionId: string; commerce?: boolean }>) {
+  const [state, setState] = useState<ReviewState>({ status: "loading" });
   const invalid = !compositionId || !versionId;
   useEffect(() => {
     if (invalid) return;
@@ -26,6 +49,47 @@ export function Review({ compositionId, versionId }: Readonly<{ compositionId: s
       .catch(() => { if (!cancelled) setState({ status: "error", text: "This version could not be opened. It may have expired or belong to another account." }); });
     return () => { cancelled = true; };
   }, [compositionId, versionId, invalid]);
+
+  // M4 S11d: sizes from the catalogue projection, read only while the gate is open.
+  const [sizes, setSizes] = useState<Sizes>({ status: "loading" });
+  useEffect(() => {
+    if (!commerce || invalid) return;
+    let cancelled = false;
+    void call(CATALOG_PATH, { method: "GET" }).then(answer => { if (!cancelled) setSizes(sizesFrom(answer)); });
+    return () => { cancelled = true; };
+  }, [commerce, invalid]);
+  // One Idempotency-Key per size, kept only while there was no answer, so a retry after a lost answer replays the same quote
+  // instead of issuing a second one; any answer frees it, and the next press is a new quote (a second, separate line).
+  const keys = useRef(new Map<string, string>());
+  const onAdd = useCallback(async (medusaVariantId: string, sizeLabel: string): Promise<AddResult> => {
+    const csrf = await call("/api/auth/csrf", { method: "GET" });
+    const token = csrf?.status === 200 && csrf.body && typeof csrf.body === "object" ? (csrf.body as { csrfToken?: unknown }).csrfToken : null;
+    if (typeof token !== "string" || token.length === 0) return { kind: "failed", code: "AUTH_REQUIRED" };
+    let key = keys.current.get(medusaVariantId);
+    if (!key) { key = crypto.randomUUID(); keys.current.set(medusaVariantId, key); }
+    const answer = await call(`/api/v1/compositions/${compositionId}/quote`, {
+      method: "POST", headers: { "content-type": "application/json", "x-vynvori-csrf": token, "idempotency-key": key },
+      body: JSON.stringify({ compositionVersionId: versionId, medusaVariantId }),
+    });
+    if (answer !== null) keys.current.delete(medusaVariantId);
+    if (answer?.status !== 200 && answer?.status !== 201) return { kind: "failed", code: addFailure(answer) };
+    const quote = quoteFor(answer, versionId, medusaVariantId);
+    if (!quote) return { kind: "failed", code: "MISMATCH" };
+    try {
+      const next = bagWithQuote(window.sessionStorage.getItem(BAG_STORAGE_KEY), quote, compositionId, sizeLabel);
+      if (next === null) return { kind: "failed", code: "BAG_FULL" };
+      window.sessionStorage.setItem(BAG_STORAGE_KEY, next);
+    } catch { return { kind: "failed", code: "STORAGE" }; }
+    return { kind: "added" };
+  }, [compositionId, versionId]);
+
+  return <ReviewView compositionId={compositionId} versionId={versionId} invalid={invalid} state={state} commerce={commerce ? { sizes, onAdd } : null} />;
+}
+
+/** The review's markup for one state. Exported for the closed-gate golden test, which pins it to the M3 page. */
+export function ReviewView({ compositionId, versionId, invalid, state, commerce }: Readonly<{
+  compositionId: string; versionId: string; invalid: boolean; state: ReviewState; commerce: ReviewCommerce;
+}>) {
   const ready = !invalid && state.status === "ready" ? state.value : null;
   const head = <>
     <p className="meta">Step 03 · Your proof</p>
@@ -64,7 +128,9 @@ export function Review({ compositionId, versionId }: Readonly<{ compositionId: s
         </div>
         <aside className="proof-side">
           <p className="lede">This is the frozen version of your design. Look at position, edges and any lettering. Nothing is made until you approve it, and a person checks the print against it before anything ships.</p>
-          <p className="notice">Preview only. Not approved for print. Print profile <strong>{identity.printProfileVersion}</strong> is a synthetic preview frame. No proof image, quote or cart exists in this release.</p>
+          {commerce
+            ? <p className="notice">Preview only. Not approved for print. Print profile <strong>{identity.printProfileVersion}</strong> is a synthetic preview frame. No proof image exists in this release. Sandbox: no real payment is taken, and a person checks every print before anything is made.</p>
+            : <p className="notice">Preview only. Not approved for print. Print profile <strong>{identity.printProfileVersion}</strong> is a synthetic preview frame. No proof image, quote or cart exists in this release.</p>}
           {newUnfrozenEditsExist && <p className="notice">You have newer edits that are not frozen. Editing starts a new version, and a new version needs a new proof.</p>}
           <section aria-labelledby="proof-issues">
             <h2 className="ed-h" id="proof-issues">Issues</h2>
@@ -72,9 +138,12 @@ export function Review({ compositionId, versionId }: Readonly<{ compositionId: s
               ? <ul className="ed-issues">{ready.issues.map((issue, index) => <li key={index} data-severity={issue.severity}>{issue.code}{issue.layerId ? ` (${issue.layerId})` : ""}</li>)}</ul>
               : <p className="ed-issues-none">No issues reported for this version.</p>}
           </section>
+          {commerce && <AddToBag sizes={commerce.sizes} onAdd={commerce.onAdd}
+            blocked={identity.compositionVersionId !== versionId ? "This proof does not match the version you opened. Reload the page."
+              : validation?.state === "blocked" ? "This version has blocking issues. Fix them in the editor first." : null} />}
           <div className="proof-actions">
             <Button disabled>Approve this proof (unavailable)</Button>
-            <Button disabled>Order — not available yet</Button>
+            {!commerce && <Button disabled>Order — not available yet</Button>}
             <Link className="button button-outline" href={`/customize/${compositionId}`}>Back to editor</Link>
           </div>
           <p className="meta proof-foot">If you change the art after approving, you get a new proof to approve.</p>
