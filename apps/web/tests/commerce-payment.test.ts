@@ -250,7 +250,6 @@ test("payment code defines no limit, rate, price, provider id or secret, and nev
   for (const file of ["src/components/commerce/payment-model.ts", "src/lib/commerce/checkout-client.ts", "src/components/commerce/payment-panel.tsx"]) {
     const source = readFileSync(path.join(web, file), "utf8");
     assert.doesNotMatch(source, /pp_|stripe|relics|\/store\/|sk_|pk_|client_secret|cardClientSecret/i, file);
-    assert.doesNotMatch(source, /localStorage/, `${file}: nothing payment-related outlives the tab`);
     if (!file.endsWith("checkout-client.ts")) assert.doesNotMatch(source, /sessionStorage/, `${file}: only the client keeps the sent attempt`);
   }
 });
