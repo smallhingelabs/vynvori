@@ -130,11 +130,12 @@ test("sessionBridge: steps carry the deploy brand's publishable key and the sess
   const { calls, sessions } = fakeSessions();
   const bridge = sessionBridge(sessions, "pk_synthetic");
   assert.deepEqual(await bridge.createCart("s1", { storefrontId: "vynvori", regionId: "reg_1" }, SIG), { cartId: "cart_1" });
-  await bridge.setShipping("s1", "cart_1", { shippingOptionId: "so_1", countryCode: "au", province: undefined }, SIG);
+  const address = { shippingOptionId: "so_1", firstName: "Syn", lastName: "Thetic", address1: "1 Synthetic St", city: "Synthetic", postalCode: "0000", countryCode: "au" };
+  await bridge.setShipping("s1", "cart_1", { ...address, ...({ province: undefined } as object) }, SIG);
   await bridge.createPaymentSession("s1", "cart_1", "pp_system_default", SIG);
   assert.deepEqual(await bridge.complete("s1", "cart_1", { ownerUserId: "00000000-0000-4000-8000-000000000001", quotes: "[]" }, SIG), { orderId: "order_1" });
   assert.ok(calls.every(call => call.request.publishableKey === "pk_synthetic" && call.userId === "00000000-0000-4000-8000-000000000001"));
-  assert.deepEqual(calls[1]?.request.input, { shippingOptionId: "so_1", countryCode: "au" }, "undefined optional fields are dropped");
+  assert.deepEqual(calls[1]?.request.input, address, "undefined optional fields are dropped");
   assert.deepEqual(calls.map(call => call.request.step), ["create-cart", "shipping", "payment-session", "complete"]);
 });
 

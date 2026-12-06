@@ -23,7 +23,7 @@ async function fixture(handler: (req: IncomingMessage, res: ServerResponse, body
   const address = server.address(); assert.ok(address && typeof address === "object");
   const config: PrivateMedusaConfig = { enabled: true, deployment: "local", origin: `http://127.0.0.1:${address.port}`, projectId: "synthetic-project", proofKeyId: "synthetic", proofKeys: keys };
   const client = privateMedusaClient(config, async () => "synthetic-service-identity");
-  const run = (step: CommerceStepRequest, over: Partial<typeof mapping> = {}) => client.commerceStep({ identity, mapping: { ...mapping, ...over }, accessToken: "synthetic-access", customerToken: "customer.jwt.SYN", step });
+  const run = (step: CommerceStepRequest, over: Partial<typeof mapping> = {}) => client.commerceStep!({ identity, mapping: { ...mapping, ...over }, accessToken: "synthetic-access", customerToken: "customer.jwt.SYN", step });
   return { config, seen, run, close: () => new Promise<void>(resolve => server.close(() => resolve())) };
 }
 const send = (res: ServerResponse, status: number, value: unknown) => { res.statusCode = status; res.setHeader("content-type", "application/json"); res.end(JSON.stringify(value)); };
@@ -76,5 +76,5 @@ test("S6 refusal codes pass through as fixed codes; anything else is UNAVAILABLE
 
 test("a disabled client refuses every step without a request", async () => {
   const client = privateMedusaClient({ enabled: false, deployment: "local", origin: "http://127.0.0.1:1", projectId: "p", proofKeyId: "synthetic", proofKeys: keys }, async () => "x");
-  await assert.rejects(client.commerceStep({ identity, mapping, accessToken: "a", customerToken: "c", step: { step: "create-cart", publishableKey: PK, input: { storefrontId: "vynvori", regionId: "reg_SYN" } } }), refuses("UNAVAILABLE"));
+  await assert.rejects(client.commerceStep!({ identity, mapping, accessToken: "a", customerToken: "c", step: { step: "create-cart", publishableKey: PK, input: { storefrontId: "vynvori", regionId: "reg_SYN" } } }), refuses("UNAVAILABLE"));
 });

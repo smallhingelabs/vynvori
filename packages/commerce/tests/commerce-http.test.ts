@@ -261,7 +261,8 @@ test("rate limits are per owner and operation; past the limit is 429 and Medusa 
   assert.equal((await reads.http.readCart(call("/x", { session: ALICE_SESSION }), { id: cartId })).status, 200);
   assert.equal((await reads.http.readCart(call("/x", { session: ALICE_SESSION }), { id: cartId })).status, 429, "reads are rate-limited too");
   assert.equal((await reads.http.readOrder(call("/x", { session: ALICE_SESSION }), { id: "order_x" })).status, 429);
-  const unset = setup({ rates: { QUOTE: CONFIG.rates.QUOTE, CART_WRITE: CONFIG.rates.CART_WRITE, CHECKOUT: CONFIG.rates.CHECKOUT } });
+  const { READ: _read, ...withoutRead } = CONFIG.rates;
+  const unset = setup({ rates: withoutRead });
   assert.equal((await read(await unset.http.readOrder(call("/x", { session: ALICE_SESSION }), { id: "order_x" }))).body.error.code, "COMMERCE_NOT_CONFIGURED", "an unset read limit closes reads");
 });
 

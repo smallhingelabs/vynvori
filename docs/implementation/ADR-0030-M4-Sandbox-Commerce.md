@@ -249,6 +249,74 @@ S6 adds, under `apps/medusa/src/workflows/`:
 
 **M1b reviewed-source fingerprints.** `middlewares.ts`, both proof files and `private-bridge.ts` are listed in `security/m1b-source-ci-policy.json`. Their recorded digests are now stale. That policy is the audit's fallback path, and `security:audit` passes without it. Re-pinning is a Root security-lane change after the founder's review; no step PR may edit it.
 
+## S7 addendum (BFF commerce routes, 2026-12-06)
+
+**Scope and grant.** The founder gave the S7 go on 2026-12-06 09:43Z. At 09:51Z the founder granted ("Grant both") two things. The first is S7 edits to four M1b files: `packages/commerce/src/medusa-private.ts`, `customer-access.ts`, `auth-sessions.ts`, and the `./commerce-http` export in `packages/commerce/package.json`. The second is a limiter and idempotency migration on a Root-allocated journal number. **Journal swap (Root, 09:53Z):** commerce `0002` is S7 (`0002_bff_limits.sql`), and S8 moves to `0003`. The runner requires applied files to be a prefix of `plan.json`, so the first migration to merge takes the lower number. Lock key 5 is unchanged. Root records the swap in the registry, and `M4-Plan.md` still names `0002_order_intake` for S8.
+
+**Shape.** `packages/commerce/src/commerce-http.ts` is a Request/Response core with ports, following the `composition-http` pattern. `apps/web/src/server/commerce-runtime.ts` wires it, and six route files forward to it. They live under `apps/web/src/app/api/v1/`: `compositions/[id]/quote`, `commerce/carts`, `commerce/carts/[id]`, `commerce/carts/[id]/items`, `commerce/carts/[id]/checkout` and `commerce/orders/[id]`.
+
+Every Medusa write goes to the S6 `/store/vynvori/*` routes through the new `commerceStep`, which runs as the session's own Medusa customer. The step uses the M1b cached customer credential and the bridge proof, and the browser never sees the publishable key, the customer token or any Medusa credential. The step uses native `fetch` because the Medusa JS SDK drops the nested S6 error code. It is pinned to the configured origin, with `redirect: "error"`, a 10 s timeout and a 32 KiB response cap. It returns only ids that are validated against `^[A-Za-z0-9_]{1,128}$`.
+
+**Controls on every route.**
+- **Gate (D14):** the `commerce.sandbox` flag, never a production deployment, plus the staging identity canary. While the gate is closed, every route answers `503 COMMERCE_DISABLED` before reading any session.
+- **Mutations:** each one needs:
+  - the exact origin;
+  - `Sec-Fetch-Site: same-origin` when the browser sends it;
+  - the M1b double-submit CSRF token;
+  - an `Idempotency-Key`;
+  - a bounded strict JSON body.
+- **Owner:** the owner comes only from the M1b session, never from the body. Cart and order ownership is enforced by Medusa through the S6 `commerceActor`, so there is no web cart table. Another owner's composition, quote, cart or order is `NOT_FOUND` (API-R2-08).
+- **Checkout revision:** the expected revision for checkout is the exact set of `quoteIds`, which Medusa re-verifies under the completion lock.
+- **Errors (D16):** errors map to fixed `COMMERCE_*` codes, and an unknown failure becomes `COMMERCE_UNAVAILABLE`. No internal text leaves the server.
+
+**Migration 0002** adds two tables:
+- `vynvori_commerce.rate_limit_buckets` is a fixed window on the database clock, keyed `^(QUOTE|CART_WRITE|CHECKOUT|READ):<uuid>$`.
+- `vynvori_commerce.bff_idempotency` is keyed by owner, operation and key. Its triggers keep the states honest:
+  - a row is born `pending`;
+  - it becomes `done` exactly once;
+  - only a `pending` row may be removed;
+  - TRUNCATE is refused.
+
+**Rollback:** `rollback/0002_bff_limits.down.sql` is one guarded block under lock 5. It refuses to run if a later commerce migration is applied or if any idempotency row exists. In practice it is one-way after the first sandbox checkout. Once that has happened, the code rollback is to revert the pull request and leave the tables in place.
+
+**Idempotency rule.**
+- **Known refusals (4xx):** stored, so a replay gets the same answer.
+- **Unknown outcomes (5xx or no answer):** never stored and never retried. The key stays held, and the client reads state and uses a new key.
+- **Nothing was sent:** a refusal that means nothing was sent (reauth, commerce setup, configuration) releases the key, but only if no earlier step of the same request acted. Once a step has been sent, `commerceStep` reports a failure, including the session re-check that follows it, as `unavailable`, never as reauth.
+- **Storage fails after Medusa acted:** the caller still gets the answer, and the key stays held.
+
+**Configuration** is per deployment and has no default. Each value that is unset or invalid closes only what needs it, with `503 COMMERCE_NOT_CONFIGURED` for a signed-in caller.
+
+| Name | What it holds |
+| --- | --- |
+| `M4_QUOTE_SIGNING_KEYS_JSON` | Same format as Medusa's verify ring. Keys must be at least 32 bytes and not constant. |
+| `M4_QUOTE_TTL_SECONDS` | Must be at or below the S4 ceiling. |
+| `M4_MEDUSA_REGION_ID`, `M4_MEDUSA_SALES_CHANNEL_ID`, `M4_TAX_POLICY_VERSION` | Region, sales channel and tax policy version. |
+| `M4_PRICE_POLICY_JSON` | The founder's out-of-repository prices. |
+| `M4_QUOTE_PROFILES_JSON` | Only `sandbox_quote_only` can be set; `approved` is a founder decision. |
+| `M4_LIMIT_JSON_MAX_BYTES` | Structural ceiling of 1 MiB. |
+| `M4_LIMIT_RATE_{QUOTE,CART_WRITE,CHECKOUT,READ}_{WINDOW_SECONDS,MAX}` | Rate limits. |
+
+The `.env.example` names wait for the founder's confirmation through Root and are not in this pull request.
+
+**Security review (read-only, independent pass):** no critical or high findings.
+- **Fixed and tested:**
+  - **MEDIUM, released key:** a session re-check after a step had acted could release the idempotency key. It is now an unknown outcome.
+  - **MEDIUM, later steps:** a reauth on a later checkout step released the key after shipping had acted. That refusal is now stored instead.
+  - **MEDIUM, lost answer:** a failure to store the outcome lost the order id. The answer is now returned anyway.
+  - **MEDIUM, reads:** the two read routes were not rate-limited. They now use the new `READ` operation.
+  - **LOW:** the cookie parser now requires `=`.
+- **Recorded:**
+  - **One-way rollback:** as described above.
+  - **Order lookup cap:** `readOrder` looks only at the newest 50 owned orders, so older orders are `NOT_FOUND`.
+  - **Abort signal:** the step uses its own 10 s timeout, not the request's abort signal.
+  - **Held keys:** pending keys from unknown outcomes have no sweeper, and old rate buckets have no pruning schedule. `pruneCommerceRateBuckets` exists and S10 or M5 schedules it.
+  - **Bridge refusals:** a `BRIDGE_FORBIDDEN` refusal maps to `UNAVAILABLE`.
+  - **Catalogue prices:** the catalogue route still shows no price, because wiring the price policy there needs `catalog-runtime.ts`, which is outside S7's list.
+  - **Untested re-check path:** the "sent, then the re-check fails" path in `auth-sessions.ts` has no executed test. Its database-backed suite (`packages/db/tests/auth-state.test.ts`) is outside the grant, so the path is covered by review only.
+
+**M1b reviewed-source fingerprints.** The four granted files are listed in `security/m1b-source-ci-policy.json`, and their digests are now stale. Root re-pins them in a Root pull request after the founder's review, and no step pull request edits that policy.
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.
