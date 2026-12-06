@@ -4,7 +4,7 @@ import { fetchStoreProduct, parseCatalogConfig, type CatalogPricePolicy, type Ca
 import {
   CommerceBridgeError, commerceHttpHandlers, type CommerceBridgePort, type CommerceHttpConfig, type CommerceHttpDeps, type CommerceRateOperation, type RatePolicy,
 } from "@vynvori/commerce/commerce-http";
-import { AuthSessionError, CommerceStepError, type CommerceStepRequest } from "@vynvori/commerce/identity";
+import { AuthSessionError, CommerceStepError, type CommerceStepRequest, type PaymentTender } from "@vynvori/commerce/identity";
 import { QUOTE_LIFETIME_SECONDS_CEILING, type ProfileQuoteStatusPort, type QuoteConfig, type VariantCataloguePort } from "@vynvori/commerce/quote";
 import { assertKeyRing, type QuoteKeyRing } from "@vynvori/commerce/quote-core";
 import { CatalogPrintOptionV1Schema } from "@vynvori/contracts/commerce-catalog";
@@ -145,7 +145,16 @@ export function sessionBridge(sessions: Pick<Sessions, "commerceStep" | "custome
       for (const [key, value] of Object.entries(input)) if (value !== undefined) fields[key] = value;
       await step(secret, { step: "shipping", publishableKey, cartId, input: fields });
     },
-    async createPaymentSession(secret: string, cartId: string, providerId: string) { await step(secret, { step: "payment-session", publishableKey, cartId, input: { providerId } }); },
+    async createPaymentSession(secret: string, cartId: string, tender: PaymentTender) {
+      const result = await step(secret, { step: "payment-session", publishableKey, cartId, input: { tender } });
+      if (result.tender !== tender) throw new CommerceBridgeError("UNAVAILABLE");
+      return result.cardClientSecret ? { tender, cardClientSecret: result.cardClientSecret } : { tender };
+    },
+    async readCtokensBalance(secret: string, cartId: string) {
+      const result = await step(secret, { step: "ctokens-balance", publishableKey, cartId, input: {} });
+      if (!result.ctokens) throw new CommerceBridgeError("UNAVAILABLE");
+      return result.ctokens;
+    },
     async complete(secret: string, cartId: string, input: { ownerUserId: string; quotes: string }) { return { orderId: id((await step(secret, { step: "complete", publishableKey, cartId, input })).orderId) }; },
     /** The M1b owned order list (newest 50). An order outside it, or another customer's, is NOT_FOUND. */
     async readOrder(secret: string, orderId: string) {

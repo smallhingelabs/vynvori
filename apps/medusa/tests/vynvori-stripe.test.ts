@@ -87,7 +87,7 @@ const initiate = (provider: VynvoriStripe, id: Ids, data: Params, amount = 36): 
 test("initiate builds the PaymentIntent from server values only, with Medusa's idempotency key", async () => {
   const { provider, fake } = makeProvider();
   const id = ids();
-  const session = await initiate(provider, id, { vynvori: serverInput("vynvori", id) });
+  const session = await initiate(provider, id, { vynvori_input: serverInput("vynvori", id) });
   const create = fake.calls.find(c => c.method === "paymentIntents.create")!;
   assert.equal(create.idempotencyKey, id.sessionId);
   assert.deepEqual(create.params, {
@@ -103,10 +103,10 @@ test("browser money and routing fields never reach Stripe: any key the server di
   for (const forged of [
     { capture_method: "manual" }, { metadata: { service: "relics" } }, { statement_descriptor_suffix: "FORGED" }, { statement_descriptor: "FORGED" },
     { payment_method_options: {} }, { confirm: true }, { off_session: true }, { return_url: "https://example.invalid" }, { payment_method_configuration: "pmc_x" },
-    { client: { capture_method: "manual" } },
+    { client: { capture_method: "manual" } }, { vynvori: { schemaVersion: "payments-card.v1" } },
   ]) {
     const id = ids();
-    await assert.rejects(initiate(provider, id, { vynvori: serverInput("vynvori", id), ...forged }), /did not build/, JSON.stringify(forged));
+    await assert.rejects(initiate(provider, id, { vynvori_input: serverInput("vynvori", id), ...forged }), /did not build/, JSON.stringify(forged));
   }
   for (const badInput of [
     (id: Ids) => ({ ...serverInput("vynvori", id), forged: true }),
@@ -115,7 +115,7 @@ test("browser money and routing fields never reach Stripe: any key the server di
     () => undefined,
   ]) {
     const id = ids();
-    await assert.rejects(initiate(provider, id, { vynvori: badInput(id) }));
+    await assert.rejects(initiate(provider, id, { vynvori_input: badInput(id) }));
   }
   assert.equal(fake.calls.length, 0, "no refused initiation calls Stripe");
 });
@@ -123,17 +123,17 @@ test("browser money and routing fields never reach Stripe: any key the server di
 test("suffix per brand; an unknown brand or an unset suffix refuses; two brands get distinct metadata and suffix", async () => {
   const { provider, fake } = makeProvider({ suffixes: { vynvori: "SYNTHETIC VYN" } });
   const a = ids();
-  await initiate(provider, a, { vynvori: serverInput("vynvori", a) });
+  await initiate(provider, a, { vynvori_input: serverInput("vynvori", a) });
   const b = ids();
-  await assert.rejects(initiate(provider, b, { vynvori: serverInput("memeskins", b) }), /not configured for this brand/);
+  await assert.rejects(initiate(provider, b, { vynvori_input: serverInput("memeskins", b) }), /not configured for this brand/);
   const c = ids();
-  await assert.rejects(initiate(provider, c, { vynvori: serverInput("other-brand", c) }), /unknown brand/);
+  await assert.rejects(initiate(provider, c, { vynvori_input: serverInput("other-brand", c) }), /unknown brand/);
   assert.equal(fake.calls.length, 1);
 
   const both = makeProvider();
   const x = ids(); const y = ids();
-  await initiate(both.provider, x, { vynvori: serverInput("vynvori", x) });
-  await initiate(both.provider, y, { vynvori: serverInput("memeskins", y) });
+  await initiate(both.provider, x, { vynvori_input: serverInput("vynvori", x) });
+  await initiate(both.provider, y, { vynvori_input: serverInput("memeskins", y) });
   const [first, second] = both.fake.calls.map(call => call.params!);
   assert.notEqual(first!.statement_descriptor_suffix, second!.statement_descriptor_suffix);
   assert.equal((first!.metadata as Params).brand, "vynvori");
@@ -143,26 +143,26 @@ test("suffix per brand; an unknown brand or an unset suffix refuses; two brands 
 test("the same session twice makes one PaymentIntent with the same idempotency key", async () => {
   const { provider, fake } = makeProvider();
   const id = ids();
-  const first = await initiate(provider, id, { vynvori: serverInput("vynvori", id) });
-  const second = await initiate(provider, id, { vynvori: serverInput("vynvori", id) });
+  const first = await initiate(provider, id, { vynvori_input: serverInput("vynvori", id) });
+  const second = await initiate(provider, id, { vynvori_input: serverInput("vynvori", id) });
   assert.equal(first.id, second.id);
   assert.equal(fake.intents.size, 1);
   assert.deepEqual(fake.calls.map(c => c.idempotencyKey), [id.sessionId, id.sessionId]);
   const other = ids();
-  await assert.rejects(provider.initiatePayment({ amount: 36, currency_code: "usd", data: { vynvori: serverInput("vynvori", other), session_id: other.sessionId }, context: { idempotency_key: "something-else" } }), /idempotency key/);
+  await assert.rejects(provider.initiatePayment({ amount: 36, currency_code: "usd", data: { vynvori_input: serverInput("vynvori", other), session_id: other.sessionId }, context: { idempotency_key: "something-else" } }), /idempotency key/);
 });
 
 test("a Stripe failure at initiate makes one call and throws (no retry loop)", async () => {
   const { provider, fake } = makeProvider();
   fake.failCreate = Object.assign(new Error("SYNTHETIC connection reset"), { type: "StripeConnectionError" });
   const id = ids();
-  await assert.rejects(initiate(provider, id, { vynvori: serverInput("vynvori", id) }));
+  await assert.rejects(initiate(provider, id, { vynvori_input: serverInput("vynvori", id) }));
   assert.equal(fake.calls.length, 1);
 });
 
 async function created(provider: VynvoriStripe, fake: FakeStripe, status = "succeeded") {
   const id = ids();
-  const session = await initiate(provider, id, { vynvori: serverInput("vynvori", id) });
+  const session = await initiate(provider, id, { vynvori_input: serverInput("vynvori", id) });
   fake.intents.get(session.id)!.status = status;
   return { id, data: session.data as Params };
 }
@@ -261,7 +261,7 @@ test("no secret appears in session data, logs, errors or an inspected provider",
 
 test("parseCardSessionInput is strict and contract pins hold", () => {
   const id = ids();
-  assert.equal(parseCardSessionInput({ session_id: id.sessionId, vynvori: serverInput("memeskins", id) }).input.brand, "memeskins");
+  assert.equal(parseCardSessionInput({ session_id: id.sessionId, vynvori_input: serverInput("memeskins", id) }).input.brand, "memeskins");
   assert.equal(PAYMENT_DATA_KEY, CONTRACT_DATA_KEY);
   for (const code of CARD_FINDING_CODES) assert.ok((PAYMENT_FINDING_CODES as readonly string[]).includes(code), code);
 });

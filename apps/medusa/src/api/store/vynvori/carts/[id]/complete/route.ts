@@ -4,8 +4,11 @@
  */
 import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http";
 import { z } from "@medusajs/framework/zod";
+import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils";
 import { completeCartWorkflow } from "@medusajs/medusa/core-flows";
+import { TenderRefused } from "../../../../../../payments/tender";
 import { actorFields, CommerceStepError, commerceStep, uuidField } from "../../../commerce-route";
+import { ctokensLimits, withCtokensCapAtCompletion } from "../../../payments-step";
 
 export const CompleteSchema = z.object({ ...actorFields, ownerUserId: uuidField, quotes: z.string().min(2).max(131072) }).strict();
 
@@ -17,12 +20,23 @@ export function parseQuotes(raw: string): unknown[] {
   return value;
 }
 
+type Query = Parameters<typeof withCtokensCapAtCompletion>[0];
+type Locks = Parameters<typeof withCtokensCapAtCompletion>[1];
+
 export async function POST(req: MedusaRequest, res: MedusaResponse) {
-  await commerceStep(req, res, { schema: CompleteSchema, step: "complete" }, async ({ body, customerId, publishableChannelIds, cart, scope }) => {
+  await commerceStep(req, res, { schema: CompleteSchema, step: "complete" }, async ({ body, customerId, publishableChannelIds, settings, cart, scope }) => {
     const quotes = parseQuotes(body.quotes);
-    const { result } = await completeCartWorkflow(scope).run({
+    const complete = async () => (await completeCartWorkflow(scope).run({
       input: { id: cart!.id, vynvori: { quotes, customerId, ownerUserId: body.ownerUserId, publishableChannelIds } } as { id: string },
-    });
-    return { orderId: result.id };
+    })).result;
+    // Payments P5a (ADR-0029 D4): a ctokens cart completes under the per-customer cap lock, with the caps re-read from Medusa.
+    try {
+      const result = await withCtokensCapAtCompletion(scope.resolve<Query>(ContainerRegistrationKeys.QUERY), scope.resolve<Locks>(Modules.LOCKING), cart!.id, customerId,
+        settings.lockTimeoutSeconds, ctokensLimits(), complete);
+      return { orderId: result.id };
+    } catch (error) {
+      if (error instanceof TenderRefused) throw new CommerceStepError(error.code === "TENDER_UNAVAILABLE" ? 422 : 503, error.code);
+      throw error;
+    }
   });
 }

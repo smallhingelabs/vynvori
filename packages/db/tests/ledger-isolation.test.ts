@@ -77,16 +77,16 @@ test("ledger-entitlements exposes exactly the reviewed API (S7: slot and bundle-
 });
 
 test("ledger-invariants exposes exactly the reviewed API (S8: two read-only checks; no repair, release or resolve export)", () => {
-  assert.deepEqual(Object.keys(ledgerInvariants).sort(), ["checkWalletInvariants", "findOrphanedReservations"]);
+  assert.deepEqual(Object.keys(ledgerInvariants).sort(), ["checkWalletInvariants", "findOrphanedReservations", "orphanFinderPort", "ownerReservationAmounts"]);
 });
 
 test("ledger-hold-resolution exposes exactly the reviewed API (SA6: two attested commands and one owner-scoped read; no timer, sweeper, retry, grant or amount)", () => {
   assert.deepEqual(Object.keys(ledgerHoldResolution).sort(), ["getHoldResolution", "recordPromoReconciliationDecision", "resolveReservationHold"]);
 });
 
-test("ledger-settlement and ledger-evidence expose exactly the reviewed API (S6; nothing resolves a hold, grants, or reads vendor cost)", () => {
+test("ledger-settlement and ledger-evidence expose exactly the reviewed API (S6; nothing resolves a hold or grants; SA10 adds the one internal vendor-cost read by operation id)", () => {
   assert.deepEqual(Object.keys(ledgerSettlement).sort(), ["holdReservation", "settleReservation"]);
-  assert.deepEqual(Object.keys(ledgerEvidence).sort(), ["recordVendorCostEvidence"]);
+  assert.deepEqual(Object.keys(ledgerEvidence).sort(), ["readVendorCostByOperation", "recordVendorCostEvidence"]);
 });
 
 const stripComments = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");

@@ -421,3 +421,64 @@ The probe provider is never in `src/` or `medusa-config.ts`, and a test checks t
 - The `security/m1b-source-ci-policy.json` re-pin of `medusa-config.ts` is a Root step after merge. The sealed M2 policies keep their historical digests.
 
 **Rollback.** Revert the step. With no sandbox marker or no card configuration, nothing registers.
+
+## P4: `ctokens` payment provider (implemented)
+
+**Files.**
+- `apps/medusa/src/modules/ctokens/{service,index}.ts`: a custom `AbstractPaymentProvider` over the P3 relics client.
+- `apps/medusa/src/payments/providers.ts`: ctokens registration and the USD-only region rule. `medusa-config.ts` is unchanged, as P2 planned.
+- `apps/medusa/tests/ctokens-provider.test.ts`, against the P3 fake relics.
+
+**Registration (D11).**
+- The provider registers only on the commerce sandbox (`M4_MEDUSA_COMMERCE_SANDBOX` exactly `true`), with the full ctokens configuration (three relics values and both caps), and only when the Portal bridge is enabled. The bridge supplies the Portal issuer that the provider checks (D5).
+- Medusa id: `pp_ctokens_ctokens`. No webhook route (relics emits no events).
+- The seed links it to USD regions only (D6). No flag is read or opened.
+
+**Behaviour.**
+- **Initiate** makes no money call. The request `data` may hold only Medusa's `session_id` and the server-built input under `vynvori_input` (`payments-ctokens-input.v1`: `brand`, `issuer`, `subject`, `spentTodayCtokens`). The input key is not the stored `vynvori` key: Medusa deep-merges the request data into the stored session data, so input under `vynvori` would leave its keys inside the stored payment data and break its strict parse at authorize. The P5a harness on Postgres showed exactly that, and a unit test replays the merge. It refuses a non-USD session, a non-Portal issuer, a subject that is not 24 hex, an amount that is not whole cents, either cap, and a rate other than 100 ctokens per USD. Stored data is the contract's `CtokensPaymentDataV1` under `data.vynvori`, with the rate snapshot and merchant reference `vyn:<session_id>:<amount_ctokens>`.
+- **Authorize** re-reads the rate (it must equal the snapshot), authorizes, and captures only an `active` hold whose amount and account match (`vyn:settle:<session_id>`). It returns `captured`.
+  - Insufficient funds at authorize refuses. A refused capture reverses the hold (`vyn:reverse:<session_id>`) and returns `error`.
+  - A replayed hold for another account or amount returns `error` with finding `relics_replay_mismatch`. A replayed hold in any state but `active` is never captured again.
+  - An unknown outcome at authorize or capture returns `pending` with one call only and a finding. P6 resolves it.
+- **Cancel** (Medusa's compensation) refunds the captured amount with `vyn:cancel:<session_id>`, or reverses an uncaptured hold. A failure raises a finding and throws.
+- **Refund** uses `vyn:refund:<Medusa idempotency key>`. A refusal after payout, any other refusal and an unknown outcome each raise a finding and throw, with no retry. Medusa's same-key retry resumes safely (P1 fact 12).
+- **Secrets.** The provider serialises and inspects as its identifier only. No secret or balance reaches session data, findings or errors (tested).
+
+**Divergence from the plan, recorded here.**
+- The plan computes the daily cap inside the provider from Medusa's captured ctokens payments. A provider cannot query Medusa, so the payment-session route supplies `spentTodayCtokens` from Medusa's own payments (UTC day, `ctokensCapWindowStart`), and the provider enforces the cap. P5 builds that value and re-checks it at completion.
+- "50 concurrent completions of one cart" is tested here as 50 concurrent authorizations of one session, giving one debit. Cart-level serialisation is the S6 cart lock (stock lock key = cart id); the P8 harness proves the end-to-end case on CI.
+
+**Not in P4.**
+- The S6 payment-session route still passes `data: {}`, so ctokens refuses until P5 builds the server input. That is the closed default.
+- Live ctokens stays closed: flag `payments.ctokens_live` is false and waits on TCM TP-1.
+
+**Rollback.** Revert the step. Without the sandbox marker, the full ctokens configuration or the Portal bridge, nothing registers.
+
+## P5a: Tender choice, server half (implemented)
+
+P5 is split (Root, 2026-12-06): P5a is the Medusa route and website BFF; P5b is the checkout UI after M4 S11.
+
+**Tender, not provider.** The browser names a tender from the closed set `card`, `ctokens`, `sandbox`. The Medusa payment-session route maps it to `pp_vynvori-stripe_card`, `pp_ctokens_ctokens` or `pp_system_default`. `sandbox` is refused unless this Medusa's registered settings say it is the commerce sandbox (ADR-0030 D7). Whether the region offers the provider stays Medusa's own check.
+
+**Provider input is built on the server** (`apps/medusa/src/payments/tender.ts`, `apps/medusa/src/api/store/vynvori/payments-step.ts`):
+- The brand comes from the cart's sales channel. A channel that is not exactly one payment brand refuses.
+- The Portal issuer and subject come from the live-verified private bridge (`commerceActor` now returns them).
+- ctokens spent today is read from Medusa's own captured ctokens payments on the customer's orders, UTC day. Refunds do not restore the allowance, so the cap errs on the side of refusing (founder note).
+- The input travels under `vynvori_input`, never under the stored `vynvori` key, because Medusa deep-merges request data into the stored session data (fact `pay5.ctokens_session_from_server_input`).
+
+**Caps at completion (security review HIGH 1).** The spent-today value in the session is a snapshot. Two carts opened before either captured would each pass it. The complete route therefore completes a cart that holds a ctokens session under one lock per customer (`vynvori:ctokens-cap:<customer>`), and re-reads the caps from Medusa just before authorize, which captures. Fact `pay5.daily_cap_rechecked_at_completion` shows the second cart refused with relics untouched. A capture whose outcome is unknown is not yet a Medusa capture, so it does not count. P6 reconciles it.
+
+**Balance read.** `POST /store/vynvori/carts/:id/ctokens-balance` (bridge-proofed, owner only) answers the cart total in ctokens, the relics balance before and after, `sufficient` and `withinCaps`. It answers no cap values. relics' balance is not net of holds, so `after` is a preview, and authorize is the real check.
+
+**Website BFF** (`packages/commerce/src/commerce-http.ts`):
+- `POST /api/v1/commerce/carts/:id/payment`: shipping plus tender. Card answers the PaymentIntent client secret once. The stored replay leaves it out (`cardClientSecretOmitted`), so a replay must call again with a new key.
+- `GET /api/v1/commerce/carts/:id/ctokens-balance`: the confirmation figures, rate-limited as a read.
+- `POST /api/v1/commerce/carts/:id/checkout`: `quoteIds` only, and it completes. Card authorizes the intent Stripe.js confirmed. ctokens holds, then captures.
+- New code `TENDER_UNAVAILABLE` (422).
+- The transport (`medusa-private.ts`) accepts the tender only when it echoes the requested one. It accepts a client secret only for card and only in its `pi_…_secret_…` shape. It accepts ctokens figures only as safe integers that add up.
+
+**Harness section 7** runs the real ctokens provider in Medusa against the P3 fake relics: 6 `pay5.*` facts. Card against Stripe test mode is P8.
+
+**Root follow-ups.** M1b re-pin of `private-bridge.ts`, `medusa-proof.ts`, `middlewares.ts` and the other pinned files after merge.
+
+**Rollback.** Revert the step. The S7 checkout contract returns to its single call with a provider id.

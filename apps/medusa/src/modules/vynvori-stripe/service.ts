@@ -29,6 +29,8 @@ import { PAYMENT_BRAND_IDS, type PaymentBrandId } from "../../payments/config";
 export const VYNVORI_STRIPE_IDENTIFIER = "vynvori-stripe";
 /** The data key every server-owned payment value lives under (contracts PAYMENT_DATA_KEY; pinned by a test). */
 export const PAYMENT_DATA_KEY = "vynvori";
+/** The request key of the server-built session input, kept apart from the stored key because Medusa deep-merges session data (P5a). */
+export const PAYMENT_INPUT_KEY = "vynvori_input";
 
 export type VynvoriStripeOptions = Readonly<{
   apiKey: string;
@@ -74,10 +76,10 @@ const isRecord = (value: unknown): value is Data => typeof value === "object" &&
 /** Parses the server-built card input, refusing any key the route did not build. Exported for tests. */
 export function parseCardSessionInput(data: unknown): { sessionId: string; input: CardSessionInput } {
   if (!isRecord(data)) refuse("Card payment needs the server-built session input");
-  if (Object.keys(data).some(key => key !== "session_id" && key !== PAYMENT_DATA_KEY)) refuse("Card payment refuses request data it did not build");
+  if (Object.keys(data).some(key => key !== "session_id" && key !== PAYMENT_INPUT_KEY)) refuse("Card payment refuses request data it did not build");
   const sessionId = data.session_id;
   if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId)) refuse("Card payment needs a payment session id");
-  const input = data[PAYMENT_DATA_KEY];
+  const input = data[PAYMENT_INPUT_KEY];
   if (!isRecord(input)) refuse("Card payment needs the server-built session input");
   if (Object.keys(input).sort().join(",") !== "brand,cartId,paymentCollectionId,schemaVersion" || input.schemaVersion !== "payments-card-input.v1") {
     refuse("Card payment input has an unexpected shape");

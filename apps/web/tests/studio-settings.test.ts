@@ -11,7 +11,7 @@ import { SimulationFrame } from "../src/studio/frame";
 import { GOLDEN_SCREENS, SCENARIOS } from "../src/studio/fixtures";
 import { SCREEN_REGISTRY } from "../src/studio/screens/registry";
 import { idempotencyScope, isStorefrontId, quoteIdBelongsToStorefront, quoteIdFor, recordKey, studioScope } from "../src/studio/scope";
-import { studioMockSettings } from "../src/studio/settings";
+import { STUDIO_MOCK_DEPLOYED_ENV_KEY, STUDIO_MOCK_ENV_KEY, studioMockSettings } from "../src/studio/settings";
 
 // M6a SM0. The closure switch, the storefront scope, the simulation frame and the closed-by-default evidence. Pure and deterministic: no
 // network, no database, no identity. Every value below is SYNTHETIC.
@@ -94,6 +94,49 @@ test("closure switch: an activation row alone opens the mock on local and ci, ne
 
 test("closure switch: VERCEL=1 without VERCEL_ENV closes the mock (an unknown host is not local)", () => {
   assert.equal(studioMockSettings({ ...OPEN_ENV, VERCEL: "1" }, brand).open, false);
+});
+
+// The second off-switch marker (ADR-0026, SM0 follow-up): for a host that is not Vercel. Presence closes, whatever the value.
+test("second marker: any defined value closes the mock, the empty string, \"false\" and \"0\" included", () => {
+  assert.equal(STUDIO_MOCK_DEPLOYED_ENV_KEY, "M6A_STUDIO_MOCK_DEPLOYED");
+  assert.ok(!STUDIO_MOCK_DEPLOYED_ENV_KEY.startsWith("VYNVORI_"), "packages/shared rejects unknown VYNVORI_* keys");
+  for (const value of ["", " ", "1", "0", "true", "false", "no", "TRUE", "deployed", "x".repeat(300)]) {
+    assert.deepEqual(studioMockSettings({ ...OPEN_ENV, [STUDIO_MOCK_DEPLOYED_ENV_KEY]: value }, brand), { open: false, reason: "deploy_marker_set" }, JSON.stringify(value.slice(0, 12)));
+  }
+  assert.deepEqual(studioMockSettings({ ...OPEN_ENV, VERCEL_ENV: "development", [STUDIO_MOCK_DEPLOYED_ENV_KEY]: "1" }, brand), { open: false, reason: "deploy_marker_set" }, "a marker beats a local Vercel dev host");
+});
+
+test("second marker: absent or undefined leaves the switch as before, and it never opens anything by itself", () => {
+  assert.deepEqual(studioMockSettings({ ...OPEN_ENV, [STUDIO_MOCK_DEPLOYED_ENV_KEY]: undefined }, brand), { open: true, storefrontId: "vynvori" });
+  for (const env of [{ [STUDIO_MOCK_DEPLOYED_ENV_KEY]: "true" }, { [STUDIO_MOCK_DEPLOYED_ENV_KEY]: "" }, { [STUDIO_MOCK_DEPLOYED_ENV_KEY]: "false" }, { [STUDIO_MOCK_DEPLOYED_ENV_KEY]: undefined }]) {
+    assert.deepEqual(studioMockSettings(env, brand), { open: false, reason: "switch_not_true" }, JSON.stringify(env));
+  }
+  assert.equal(studioMockSettings({ ...OPEN_ENV, M6A_STUDIO_MOCK_DEPLOY: "1", STUDIO_MOCK_DEPLOYED: "1", VYNVORI_M6A_STUDIO_MOCK_DEPLOYED: "1" }, brand).open, true, "only the exact key is read");
+});
+
+test("second marker: the reason follows the old order (switch, kill list, hosting, marker, brand)", () => {
+  const marker = { [STUDIO_MOCK_DEPLOYED_ENV_KEY]: "1" };
+  assert.deepEqual(studioMockSettings({ ...marker }, brand), { open: false, reason: "switch_not_true" });
+  assert.deepEqual(studioMockSettings({ ...OPEN_ENV, ...marker, FLAGS_KILL: "studio.mock" }, brand), { open: false, reason: "killed" });
+  assert.deepEqual(studioMockSettings({ ...OPEN_ENV, ...marker, VERCEL_ENV: "production" }, brand), { open: false, reason: "hosted_deployment" });
+  assert.deepEqual(studioMockSettings({ ...OPEN_ENV, ...marker }, { id: "vynvori", seo: { launchApproved: true } }), { open: false, reason: "deploy_marker_set" });
+  assert.deepEqual(studioMockSettings({ ...OPEN_ENV, ...marker }, { id: "Not A Brand", seo: { launchApproved: false } }), { open: false, reason: "deploy_marker_set" });
+  assert.ok(Object.isFrozen(studioMockSettings({ ...OPEN_ENV, ...marker }, brand)));
+});
+
+test("second marker: a live activation row cannot open the mock past the marker", () => {
+  const rowFor = (deployment: "local" | "ci"): ActivationRow => ({ flag: "studio.mock", brand: "vynvori", deployment, decision: "cmsg_SyntheticFounderDecision0000000000000000001", evidence: ["synthetic"], expires: "2999-01-01", note: "synthetic" });
+  const deps: FlagDeps = { ...defaultFlagDeps, activations: [rowFor("local"), rowFor("ci")] };
+  assert.equal(studioMockSettings({}, brand, deps).open, true, "the row alone opens a plain local run");
+  for (const env of [{ [STUDIO_MOCK_DEPLOYED_ENV_KEY]: "1" }, { CI: "true", [STUDIO_MOCK_DEPLOYED_ENV_KEY]: "" }]) {
+    assert.equal(studioMockSettings(env, brand, deps).open, false, JSON.stringify(env));
+  }
+});
+
+test("second marker: the source reads the marker and the switch from the environment and from no other place", () => {
+  const source = readFileSync(resolve(repo, "apps/web/src/studio/settings.ts"), "utf8");
+  assert.deepEqual([...new Set([...source.matchAll(/\bprocess\.env\b/g)].map(match => match[0]))], [], "the environment is passed in, never read globally");
+  assert.equal(STUDIO_MOCK_ENV_KEY, "M6A_STUDIO_MOCK");
 });
 
 test(".env.example holds one commented key name for the switch and no value", () => {

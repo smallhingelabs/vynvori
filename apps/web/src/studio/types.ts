@@ -113,6 +113,9 @@ export type FinalAvailability = z.infer<typeof FinalAvailabilitySchema>;
 
 // ---------- one command per doc-16 endpoint (F2) ----------
 
+// The shape of a mock operation id (`op-` plus hex, `mock-op-concept-1`): letters, digits, "_" and "-", at most 96 characters. SM0 follow-up.
+export const MOCK_OPERATION_ID_MAX_LENGTH = 96;
+export const MOCK_OPERATION_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const idem = { idempotencyKey: IdempotencyKeySchema };
 const rev = { expectedRevision: RevisionSchema };
 const threeDirections = z.tuple([DirectionIdSchema, DirectionIdSchema, DirectionIdSchema])
@@ -150,8 +153,9 @@ export const MockStudioCommandSchema = z.discriminatedUnion("kind", [
     caseKind: z.enum(["quality_issue", "financial_reconciliation", "lost_capability", "partial_bundle"]),
     versionId: VersionIdSchema.nullable(), description: FreeTextSchema(1000),
   }).strict(),
-  // Mock only: moves one operation one step along its scenario script. There is no clock and no timer (constraint 6).
-  z.object({ kind: z.literal("advance"), ...idem, operationId: z.string().min(1) }).strict(),
+  // Mock only: moves one operation one step along its scenario script. There is no clock and no timer (constraint 6). The operation id is
+  // bounded to the shape every mock id has (a prefix, then letters, digits, "_" or "-"): a format check on a mock id, not a business limit.
+  z.object({ kind: z.literal("advance"), ...idem, operationId: z.string().min(1).max(MOCK_OPERATION_ID_MAX_LENGTH).regex(MOCK_OPERATION_ID_PATTERN) }).strict(),
 ]);
 export type MockStudioCommand = z.infer<typeof MockStudioCommandSchema>;
 export type MockStudioCommandKind = MockStudioCommand["kind"];

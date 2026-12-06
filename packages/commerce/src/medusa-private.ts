@@ -47,8 +47,9 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
   }
   /** S6 refusal codes the website may see (ADR-0030 S6 `stepError`). BRIDGE_* and anything else are not passed through. */
   const STEP_CODES: Readonly<Record<string, CommerceStepErrorCode>> = Object.freeze({ NOT_FOUND: "NOT_FOUND", QUOTE_REJECTED: "QUOTE_REJECTED", LINE_CONFLICT: "LINE_CONFLICT",
-    CART_NOT_OPEN: "CART_NOT_OPEN", CART_NOT_COMPLETABLE: "CART_NOT_COMPLETABLE", COMMERCE_STEP_REFUSED: "STEP_REFUSED", BRIDGE_REAUTH_REQUIRED: "REAUTH_REQUIRED" });
+    CART_NOT_OPEN: "CART_NOT_OPEN", CART_NOT_COMPLETABLE: "CART_NOT_COMPLETABLE", COMMERCE_STEP_REFUSED: "STEP_REFUSED", TENDER_UNAVAILABLE: "TENDER_UNAVAILABLE", BRIDGE_REAUTH_REQUIRED: "REAUTH_REQUIRED" });
   const STEP_ID = /^[A-Za-z0-9_]{1,128}$/;
+  const CARD_CLIENT_SECRET = /^pi_[A-Za-z0-9]{1,128}_secret_[A-Za-z0-9]{1,128}$/;
   async function boundedJson(response: Response, limit: number): Promise<unknown> {
     if (!response.body) return null;
     const reader = response.body.getReader(), chunks: Uint8Array[] = []; let size = 0;
@@ -119,13 +120,28 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
         throw new CommerceStepError(typeof code === "string" && Object.hasOwn(STEP_CODES, code) ? STEP_CODES[code]! : response.status === 404 ? "NOT_FOUND" : "UNAVAILABLE");
       }
       if (!data || typeof data !== "object" || Array.isArray(data)) throw new CommerceStepError("UNAVAILABLE");
-      const out: Record<string, string> = {};
+      const out: Record<string, unknown> = {};
       for (const key of ["cartId", "lineId", "paymentCollectionId", "orderId"] as const) {
         if (data[key] === undefined) continue;
         if (typeof data[key] !== "string" || !STEP_ID.test(data[key] as string)) throw new CommerceStepError("UNAVAILABLE");
         out[key] = data[key] as string;
       }
-      return Object.freeze(out);
+      // Payments P5a (ADR-0029): the payment-session answer names its tender and, for card only, the intent's client secret.
+      if (request.step === "payment-session") {
+        if (data.tender !== request.input.tender) throw new CommerceStepError("UNAVAILABLE");
+        out.tender = data.tender;
+        const secret = data.cardClientSecret;
+        if (request.input.tender === "card" ? typeof secret !== "string" || !CARD_CLIENT_SECRET.test(secret) : secret !== undefined) throw new CommerceStepError("UNAVAILABLE");
+        if (secret !== undefined) out.cardClientSecret = secret;
+      }
+      if (request.step === "ctokens-balance") {
+        const whole = (value: unknown, min: number) => typeof value === "number" && Number.isSafeInteger(value) && value >= min;
+        if (!whole(data.totalCtokens, 1) || !whole(data.balanceCtokens, 0) || !whole(data.afterCtokens, Number.MIN_SAFE_INTEGER) || typeof data.sufficient !== "boolean" ||
+            typeof data.withinCaps !== "boolean" || data.afterCtokens !== (data.balanceCtokens as number) - (data.totalCtokens as number) ||
+            data.sufficient !== (data.balanceCtokens as number) >= (data.totalCtokens as number)) throw new CommerceStepError("UNAVAILABLE");
+        out.ctokens = Object.freeze({ totalCtokens: data.totalCtokens, balanceCtokens: data.balanceCtokens, afterCtokens: data.afterCtokens, sufficient: data.sufficient, withinCaps: data.withinCaps });
+      }
+      return Object.freeze(out) as CommerceStepResult;
     },
     async ensure(value: Parameters<NativeCustomerProvisioner["ensure"]>[0]): Promise<ProvisioningResult> {
       if (!config.enabled || !sdk || !proof) throw new CommerceIdentityError("disabled");
