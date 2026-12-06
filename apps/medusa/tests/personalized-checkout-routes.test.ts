@@ -84,6 +84,13 @@ test("boundary: S6 steps pass only with the bridge enrolled AND settings registe
   ] as const) assert.equal(call({ originalUrl: url, method, scope: sc }).status, 403, `${method} ${url}`);
 });
 
+test("boundary: only origin-form request targets are accepted (security review HIGH-1)", () => {
+  const both = scope(["vynvoriTcmBridge", PERSONALIZATION_SETTINGS_KEY]);
+  for (const url of ["http://x/store/carts/c/complete", "https://x/auth/customer/tcm/owned", "//x/store/carts", "store/carts", "/store\\carts", "*"])
+    assert.deepEqual(call({ originalUrl: url, method: "POST", scope: both }), { status: 400, passed: false }, url);
+  assert.equal(call({ originalUrl: "/store/products", method: "GET", scope: both }).passed, true);
+});
+
 test("route bodies are strict flat strings; parsers refuse non-objects", () => {
   const actor = { authIdentityId: "authid_1", customerId: "cus_1" };
   assert.ok(CreateCartSchema.safeParse({ ...actor, storefrontId: "vynvori", regionId: "reg_1" }).success);

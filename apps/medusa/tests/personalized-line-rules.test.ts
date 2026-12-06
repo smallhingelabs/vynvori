@@ -123,6 +123,9 @@ test("completion refuses anything else", () => {
     ["tampered quote at completion", () => assertCartCompletable(cart({ items: [lineFor(a)] }), [{ ...a, ownerUserId: "99999999-9999-4999-8999-999999999999" }], ctx())],
     ["cart moved to another customer", () => assertCartCompletable(cart({ customer_id: "cus_OTHER", items: [lineFor(a)] }), [a], ctx())],
     ["completed cart", () => assertCartCompletable(cart({ completed_at: new Date(), items: [lineFor(a)] }), [a], ctx())],
+    ["cart promotion", () => assertCartCompletable(cart({ items: [lineFor(a)], promotions: [{ id: "promo_1" }] }), [a], ctx())],
+    ["line adjustment", () => assertCartCompletable(cart({ items: [lineFor(a, { adjustments: [{ id: "adj_1" }] })] }), [a], ctx())],
+    ["shipping adjustment", () => assertCartCompletable(cart({ items: [lineFor(a)], shipping_methods: [{ adjustments: [{ id: "adj_2" }] }] }), [a], ctx())],
   ];
   for (const [name, fn] of cases) code(fn, "CART_NOT_COMPLETABLE", name);
 });

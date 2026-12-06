@@ -108,6 +108,9 @@ exports.default = async function ({ container }) {
   await cartModule.updateLineItems(first.lineId, { unit_price: 0.01 });
   await expectError(flows.completeCartWorkflow(container).run({ input: proof([q1, q2]) }), /^Cart cannot be completed$/, "s6.complete_with_edited_price_refused");
   await cartModule.updateLineItems(first.lineId, { unit_price: 22.22 });
+  const [adjustment] = await cartModule.addLineItemAdjustments([{ item_id: first.lineId, amount: 5, code: "SYNTHETIC_PROMO" }]);
+  await expectError(flows.completeCartWorkflow(container).run({ input: proof([q1, q2]) }), /^Cart cannot be completed$/, "s6.complete_with_line_adjustment_refused");
+  await cartModule.softDeleteLineItemAdjustments([adjustment.id]);
   const order = (await flows.completeCartWorkflow(container).run({ input: proof([q2, q1]) })).result.id;
   const placed = (await query.graph({ entity: "order", filters: { id: order }, fields: ["sales_channel_id", "customer_id", "items.id", "items.unit_price", "items.metadata"] })).data[0];
   assert.equal(placed.customer_id, customer.id); assert.equal(placed.sales_channel_id, a.channel.id);

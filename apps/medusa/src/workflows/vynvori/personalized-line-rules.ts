@@ -18,11 +18,12 @@ export type SignedQuote = QuoteSignedFields & QuoteSignature;
 
 export type CartLine = Readonly<{
   id: string; variant_id: string | null; quantity: number | string; unit_price: number | string; is_custom_price?: boolean | null;
-  metadata?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown> | null; adjustments?: readonly unknown[] | null;
 }>;
 export type CartSnapshot = Readonly<{
   id: string; customer_id: string | null; sales_channel_id: string | null; region_id: string | null; currency_code: string;
   completed_at?: string | Date | null; items: readonly CartLine[];
+  promotions?: readonly unknown[] | null; shipping_methods?: readonly Readonly<{ adjustments?: readonly unknown[] | null }>[] | null;
 }>;
 
 /** Who is asking, as the private bridge proved it, plus this deployment's own configuration. */
@@ -112,11 +113,15 @@ export function planPersonalizedAdd(quote: SignedQuote, cart: CartSnapshot, cont
  * Cart-completion re-check (the `validate` hook). The cart may complete only if EVERY line is a personalized line backed by
  * exactly one of the supplied quotes, each quote still verifies and binds (signature, expiry, owner, brand, channel, region,
  * currency, sandbox), and the line matches its quote exactly: variant, quantity 1, custom server price equal to the quote,
- * metadata. A stock line, forged metadata, a repeated or extra quote, or an empty cart refuses the completion.
+ * metadata. A stock line, forged metadata, a repeated or extra quote, any promotion or adjustment, or an empty cart refuses it.
  */
 export function assertCartCompletable(cart: CartSnapshot, quotes: readonly SignedQuote[], context: PersonalizationContext): void {
   const fail = (): never => { throw new PersonalizationError("CART_NOT_COMPLETABLE"); };
   if (cart.completed_at || cart.items.length === 0 || !Array.isArray(quotes) || quotes.length !== cart.items.length) fail();
+  // The quote is the whole price: no promotion and no line or shipping adjustment may change what the customer pays for a
+  // personalized line (S6 security review, MEDIUM-1). Promotions for personalized goods would need their own founder decision.
+  if ((cart.promotions ?? []).length > 0 || cart.items.some(line => (line.adjustments ?? []).length > 0)
+    || (cart.shipping_methods ?? []).some(method => (method.adjustments ?? []).length > 0)) fail();
   const byId = new Map<string, SignedQuote>();
   for (const quote of quotes) { if (!quote || typeof quote.quoteId !== "string" || byId.has(quote.quoteId)) fail(); byId.set(quote.quoteId, quote); }
   const used = new Set<string>();

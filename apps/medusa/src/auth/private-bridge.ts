@@ -47,8 +47,9 @@ export function privateMedusaBridge(settings: Extract<BridgeSettings, { enabled:
   return Object.freeze({
     /**
      * M4 S6 (ADR-0030): authenticates one personalized-checkout step exactly as `owned` does. The bridge proof signs the step's
-     * path and its whole flat body; the customer bearer, the central identity and the customer binding are all re-checked.
-     * `recheck` re-verifies the central identity after the step's work, like `owned`.
+     * path and its whole flat body; the customer bearer, the central identity (live, with the central authority) and the
+     * customer binding are all re-checked before the step's work. There is no post-write re-check: it would only turn a
+     * committed write into an ambiguous failure.
      */
     async commerceActor(headers: Headers, path: string, body: Readonly<Record<string, string>>) {
       if (!path.startsWith("/store/vynvori/") || typeof body.authIdentityId !== "string" || typeof body.customerId !== "string") throw new PrivateBridgeError(403, "BRIDGE_FORBIDDEN");
@@ -56,7 +57,7 @@ export function privateMedusaBridge(settings: Extract<BridgeSettings, { enabled:
       const actorBody = { authIdentityId: body.authIdentityId, customerId: body.customerId };
       customerActor(headers, actorBody);
       const current = await binding(token, actorBody);
-      return { customerId: current.customer.id, recheck: () => stillCurrent(token, current.identity.subject) };
+      return { customerId: current.customer.id };
     },
     async exchange(headers: Headers, body: ExchangeBody) {
       const token = credential(headers, body, "/auth/customer/tcm/exchange"), current = await binding(token, body);

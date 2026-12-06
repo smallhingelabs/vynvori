@@ -8,6 +8,11 @@ export const CROSS_CHANNEL_LEAK_ROUTES = ["/store/collections", "/store/product-
 export function foundationBoundary(req: MedusaRequest, res: MedusaResponse, next: MedusaNextFunction) {
   // CORS is not authorization. Explicitly block provisioning and ALL Store writes.
   // Express global mounts can trim req.path; retain the original path and match case-insensitively.
+  // Only origin-form request targets ("/path"). An absolute-form target ("http://host/store/...") or a "//host" target would
+  // otherwise skip every prefix check below while Express still routes it (S6 security review, HIGH-1).
+  if (typeof req.originalUrl !== "string" || !req.originalUrl.startsWith("/") || req.originalUrl.startsWith("//") || req.originalUrl.includes("\\")) {
+    res.status(400).json({ code: "INVALID_PATH" }); return;
+  }
   let path: string;
   try { path = decodeURIComponent(req.originalUrl.split("?")[0] ?? "").toLowerCase(); }
   catch { res.status(400).json({ code: "INVALID_PATH" }); return; }

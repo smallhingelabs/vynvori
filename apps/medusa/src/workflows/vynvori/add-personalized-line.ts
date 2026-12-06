@@ -27,6 +27,7 @@ export type AddPersonalizedLineInput = Readonly<{
 export const CART_FIELDS = [
   "id", "customer_id", "sales_channel_id", "region_id", "currency_code", "completed_at",
   "items.id", "items.variant_id", "items.quantity", "items.unit_price", "items.is_custom_price", "items.metadata",
+  "items.adjustments.id", "promotions.id", "shipping_methods.id", "shipping_methods.adjustments.id",
 ] as const;
 
 /** One mapping from rule errors to HTTP-facing errors. Messages are fixed strings: no field reveals which check failed. */

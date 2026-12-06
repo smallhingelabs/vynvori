@@ -197,7 +197,7 @@ S4 adds `packages/commerce/src/commerce-quote-core.ts` (exported as `@vynvori/co
 - **Security review** (read-only reviewer pass) found no critical or high issues. Two medium findings, replay freshness and structural re-checks in the verifier, are fixed and tested. So are four low findings: canonical timestamps, element-wise zone matching, a domain-separated HMAC, and distinct, non-constant ring keys. Clock skew between the BFF and Medusa is not allowed for: `NOT_YET_VALID` is strict. If a skew allowance is ever needed, it is a typed configuration value with no default.
 - **Open for S7 (founder):** where the deployed BFF reads its runtime values. Those are the price policy (today only in the out-of-repo sandbox catalogue file), the quotable-profile list, the HMAC key ring, the lifetime and the tax-policy version. Each needs a named configuration source, and the key ring needs a secret store. No value is chosen here.
 
-## S6 addendum (Medusa personalization and boundary, 2026-12-06, in progress)
+## S6 addendum (Medusa personalization and boundary, 2026-12-06)
 
 S6 adds, under `apps/medusa/src/workflows/`:
 - `vynvori/personalized-line-rules.ts`: pure rules. These are the hard parts:
@@ -219,13 +219,35 @@ S6 adds, under `apps/medusa/src/workflows/`:
 - **A workflow hook takes exactly one handler** ("Cannot define multiple hook handlers"), so the production guards and the S1 probes' observer handlers on the same two hooks cannot coexist. The founder decides the probe change.
 - The order-fulfilment link exists before `fulfillmentCreated`.
 
-**Still to do in S6 (each waits on a founder grant):**
-- the settings loader and its `.env.example` names;
-- the custom bridge-proofed `/store/vynvori/*` routes (create cart, add line, address and shipping, payment session with server-built data only, complete) and their proof allowlist entries;
-- the s6 harness facts;
-- the S1 probe and assertion updates (one handler per hook; the #18112 routes now answer 403, so recheck upstream's fix at every Medusa upgrade).
+**Grants (founder, 2026-12-06, "yes to all five").**
+1. The `.env.example` names `M4_MEDUSA_COMMERCE_SANDBOX`, `M4_QUOTE_VERIFY_KEYS_JSON`, `M4_MEDUSA_SALES_CHANNEL_IDS_JSON`, `M4_CART_LOCK_TIMEOUT_SECONDS` and `M4_CART_LOCK_TTL_SECONDS`. No value has a default. The marker accepts only `"true"`. Once it is set, every other value is required, and an invalid one stops startup.
+2. The proof allowlist: `/store/vynvori/carts` and `/store/vynvori/carts/:id/{personalized-lines,shipping,payment-session,complete}`, in both identical proof copies.
+3. An append-only s6 harness section (`p7-s6-personalization.cjs`, 26 asserted facts).
+4. The S1 probes p1 and p2 no longer register handlers on `completeCart.validate` and `fulfillmentCreated`. The same facts are now proven through the production guards, plus the new fact `hook.single_handler_per_hook`.
+5. The six #18112 routes now answer 403 under the boundary (`store.issue_18112_routes_denied_by_boundary`). **Re-check upstream's leak at every Medusa upgrade.**
 
-The design default stays: no stock Store write route is allowlisted.
+**Routes (D5, D6).** S6 adds five POST routes, each built on `commerce-route.ts`:
+- **Request checks:** JSON only, and the URL must be exactly the canonical path.
+- **Settings:** must be registered, otherwise 503.
+- **Body:** a strict schema of flat strings, every one signed by the bridge proof.
+- **Identity:** `privateMedusaBridge.commerceActor` runs the same checks as `owned`: proof, customer bearer, a live central identity check and the customer binding. It is an additive method in `private-bridge.ts`, a file outside the plan's S6 list that the proof grant requires.
+- **Cart access:** the publishable-key channels must include the cart's channel, and the cart must belong to the proven customer; anything else is 404.
+- **Inputs:** the server builds every Medusa input. Payment-session `data` is always `{}`. Errors are fixed codes.
+- **Boundary:** `foundationBoundary` passes exactly these paths, for POST only, and only when the private bridge is enrolled and the settings are registered. Every stock Store write stays 403.
+
+**Security review (read-only, independent pass)** found no critical issues.
+- **Fixed and tested:**
+  - **HIGH:** an absolute-form request target such as `http://host/store/...` skipped the boundary's prefix checks while Express still routed it. This predates S6. The boundary now accepts only origin-form targets and answers 400 otherwise.
+  - **MEDIUM:** completion now refuses any cart promotion, line adjustment or shipping adjustment, so the quote is the whole price.
+  - **LOW:** stale re-check comments.
+- **Recorded for M5:**
+  - **Gate:** the fulfilment guard runs after the provider's `createFulfillment` call. Medusa's state rolls back, but a real supplier provider would already have the job. **No supplier fulfilment provider may be registered unless it also enforces the release marker inside `createFulfillment`.**
+  - **Webhook completion:** completion triggered by a payment webhook (`completeCartAfterPaymentStep`) carries no quotes, so it can never complete a guarded cart. M5 or S9 must design for that.
+  - **Quote reuse:** one quote may back orders in more than one cart until it expires. If quotes must be single-use, M5 adds a consumed-quote record.
+  - **Replay:** bridge proofs have no nonce. Replays within 30 seconds are bounded by idempotent steps.
+  - **Unset settings:** with settings unset, brand channels are not recognized, so the boundary and the closed routes are the only controls.
+
+**M1b reviewed-source fingerprints.** `middlewares.ts`, both proof files and `private-bridge.ts` are listed in `security/m1b-source-ci-policy.json`. Their recorded digests are now stale. That policy is the audit's fallback path, and `security:audit` passes without it. Re-pinning is a Root security-lane change after the founder's review; no step PR may edit it.
 
 ## Resources
 
