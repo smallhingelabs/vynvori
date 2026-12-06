@@ -171,6 +171,9 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
         page.settleRsc = settle;
         const hardNavigate = page.goto.bind(page);
         page.goto = async (url, options) => { await settle(); return hardNavigate(url, options); };
+        // A reload destroys the document exactly as a goto does, and WebKit logs a prefetch it cancels as an "access control checks" console error. Settle first.
+        const hardReload = page.reload.bind(page);
+        page.reload = async options => { await settle(); return hardReload(options); };
         return page;
       }
       const page = wire(await context.newPage());

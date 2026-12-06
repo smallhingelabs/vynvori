@@ -204,10 +204,6 @@ try {
   await runVisualScenarios({ page, base, check, result, axe });
   // M6a SM8: the mock Studio runs against a SECOND server of the same build with M6A_STUDIO_MOCK=true on that process only (Q3). The server above
   // stays closed and keeps proving that /studio is the closed preview.
-  // The Studio scenarios take minutes. Leave the main page on about:blank for that time: a page that idles on a route with visible
-  // <Link>s lets Next re-prefetch them when its router cache goes stale, and WebKit logs those fetches as "access control checks"
-  // console errors when it throttles the idle page. Nothing is filtered: the page keeps collecting, and the fatal-error check below still reads it all.
-  await page.goto("about:blank");
   await runStudioScenarios({ browser, engine, root, check, result, axe });
   await check("Missing route, unknown product and unknown skin return real 404 states", async () => {
     // A raw fetch, with no JavaScript: the branded page must be in the server HTML, not swapped in after hydration. The heading
