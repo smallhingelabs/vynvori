@@ -6,7 +6,9 @@
  * Only what the customer needs to choose leaves Medusa: the option id, its name, its flat amount in minor units of the cart's
  * currency, and whether the cart's stock can ship from that option's location. Provider ids, provider data, rules, zones and
  * locations are dropped. Amounts come only from Medusa (the founder's seed file sets them); nothing here prices anything.
- * An option that is not flat-priced, or whose fields do not read cleanly, is left out rather than guessed (D15: no carrier rate).
+ * An option that is not flat-priced, is tax-inclusive, or whose fields do not read cleanly, is left out rather than guessed
+ * (D15: no carrier rate). Medusa's workflow still resolves every option of the cart's zones, calculated ones included, before
+ * this filter (review LOW-4); the website's READ rate limit bounds how often that runs.
  */
 import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http";
 import { z } from "@medusajs/framework/zod";
@@ -15,17 +17,24 @@ import { majorToMinor } from "../../../../../../commerce/commerce-quote-core";
 import { actorFields, CommerceStepError, commerceStep } from "../../../commerce-route";
 
 export const ShippingOptionsSchema = z.object({ ...actorFields }).strict();
-/** Technical bound only: more options than this is a misconfigured store, answered as unavailable rather than truncated. */
+/**
+ * Technical bounds only. Medusa's raw list is refused above RAW_MAX (a misconfigured store); after filtering, more than
+ * MAX_SHIPPING_OPTIONS usable options is also refused rather than silently truncated, so a customer never sees a partial choice
+ * (security review LOW-3: options that are dropped no longer count toward the bound).
+ */
 export const MAX_SHIPPING_OPTIONS = 20;
+const RAW_MAX = 200;
 const OPTION_ID = /^so_[A-Za-z0-9]{1,64}$/;
 const NAME_MAX = 200;
+/** C0, DEL and C1 controls, zero-width and bidi-override characters, and the BOM: never in a name a customer reads (review LOW-2). */
+export const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
 
 export type ShippingOptionView = Readonly<{ id: string; name: string; amountMinor: number; insufficientInventory: boolean }>;
 
 function cleanName(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const name = value.trim();
-  return name.length > 0 && name.length <= NAME_MAX && !/[\x00-\x1f\x7f]/.test(name) ? name : null;
+  return name.length > 0 && name.length <= NAME_MAX && !UNSAFE_TEXT.test(name) ? name : null;
 }
 
 /**
@@ -34,12 +43,15 @@ function cleanName(value: unknown): string | null {
  * then id, so the order never depends on the database.
  */
 export function shippingOptionViews(options: unknown, currency: string): ShippingOptionView[] {
-  if (!Array.isArray(options) || options.length > MAX_SHIPPING_OPTIONS) throw new CommerceStepError(503, "COMMERCE_UNAVAILABLE");
+  if (!Array.isArray(options) || options.length > RAW_MAX) throw new CommerceStepError(503, "COMMERCE_UNAVAILABLE");
   const seen = new Set<string>(), out: ShippingOptionView[] = [];
   for (const option of options as unknown[]) {
     if (!option || typeof option !== "object") continue;
     const row = option as Record<string, unknown>;
     if (typeof row.id !== "string" || !OPTION_ID.test(row.id) || seen.has(row.id) || row.price_type !== "flat") continue;
+    // A tax-inclusive amount would be shown as if it were the plain flat price; the sandbox has no tax setup, so such an option is
+    // left out rather than displayed under the wrong meaning (security review INFO-5).
+    if (row.is_tax_inclusive === true) continue;
     const name = cleanName(row.name);
     if (name === null || (typeof row.amount !== "number" && typeof row.amount !== "string")) continue;
     if (typeof row.amount === "number" && !Number.isFinite(row.amount)) continue;
@@ -49,6 +61,7 @@ export function shippingOptionViews(options: unknown, currency: string): Shippin
     seen.add(row.id);
     out.push(Object.freeze({ id: row.id, name, amountMinor, insufficientInventory: row.insufficient_inventory === true }));
   }
+  if (out.length > MAX_SHIPPING_OPTIONS) throw new CommerceStepError(503, "COMMERCE_UNAVAILABLE");
   return out.sort((a, b) => a.amountMinor - b.amountMinor || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 

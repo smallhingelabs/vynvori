@@ -128,6 +128,8 @@ test("M4 S11b: the delivery-options answer is checked field by field; one bad op
     [ok([{ ...option, name: "" }]), "UNAVAILABLE"],
     [ok([{ ...option, name: "x\u0000y" }]), "UNAVAILABLE"],
     [ok([{ ...option, name: "y".repeat(201) }]), "UNAVAILABLE"],
+    [ok([{ ...option, name: "bidi \u202espoof" }]), "UNAVAILABLE"],
+    [ok([{ ...option, name: "zero\u200bwidth" }]), "UNAVAILABLE"],
     [ok([{ ...option, insufficientInventory: "no" }]), "UNAVAILABLE"],
     [ok(Array.from({ length: 21 }, (_, i) => ({ ...option, id: `so_SYN${i}` }))), "UNAVAILABLE"],
   ];

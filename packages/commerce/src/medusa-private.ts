@@ -51,6 +51,8 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
     CART_NOT_OPEN: "CART_NOT_OPEN", CART_NOT_COMPLETABLE: "CART_NOT_COMPLETABLE", COMMERCE_STEP_REFUSED: "STEP_REFUSED", TENDER_UNAVAILABLE: "TENDER_UNAVAILABLE", BRIDGE_REAUTH_REQUIRED: "REAUTH_REQUIRED" });
   const STEP_ID = /^[A-Za-z0-9_]{1,128}$/;
   const SHIPPING_OPTION_ID = /^so_[A-Za-z0-9]{1,64}$/;
+  // Same set as the Medusa route's UNSAFE_TEXT: controls, zero-width and bidi-override characters never reach a page (S11b review LOW-2).
+  const SHIPPING_NAME_UNSAFE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
   const CARD_CLIENT_SECRET = /^pi_[A-Za-z0-9]{1,128}_secret_[A-Za-z0-9]{1,128}$/;
   async function boundedJson(response: Response, limit: number): Promise<unknown> {
     if (!response.body) return null;
@@ -152,7 +154,7 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
         const options = list.map(item => {
           const row = item && typeof item === "object" && !Array.isArray(item) ? item as Record<string, unknown> : null;
           if (!row || Object.keys(row).sort().join() !== "amountMinor,id,insufficientInventory,name" || typeof row.id !== "string" || !SHIPPING_OPTION_ID.test(row.id) || seen.has(row.id)
-              || typeof row.name !== "string" || row.name.length < 1 || row.name.length > 200 || row.name.trim() !== row.name || /[\x00-\x1f\x7f]/.test(row.name)
+              || typeof row.name !== "string" || row.name.length < 1 || row.name.length > 200 || row.name.trim() !== row.name || SHIPPING_NAME_UNSAFE.test(row.name)
               || typeof row.amountMinor !== "number" || !Number.isSafeInteger(row.amountMinor) || row.amountMinor < 0 || typeof row.insufficientInventory !== "boolean") throw new CommerceStepError("UNAVAILABLE");
           seen.add(row.id);
           return Object.freeze({ id: row.id, name: row.name, amountMinor: row.amountMinor, insufficientInventory: row.insufficientInventory });

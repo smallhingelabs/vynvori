@@ -439,6 +439,41 @@ The user-bridge proof (`v1.`) and the service proof never cross: tests sign with
   - Accessibility review HIGH: the natively `disabled` Place order button left the tab order. It is now `aria-disabled` with a reason. MEDIUM: `role="status"` on first-render text and `role="note"` were removed; proof links are disambiguated by version; the fieldset no longer reuses the button's description. LOW: slot text is read as "label: not set yet" without brackets.
 - **CI.** One additive step in the `browser` job (coordinator grant c) runs `scripts/browser-commerce.mjs` on each engine.
 
+## S11b addendum (delivery options for the owner's cart, 2026-12-06)
+
+**Why.** After S11, nothing listed a cart's delivery options. S5 seeds them, and the S6 shipping step and the P5a payment route both *accept* a `shippingOptionId`, but no route, bridge call or BFF route *returned* one. So the cart's `shippingReady` had no source. No M4 step owned the gap. Root (delegated) approved S11b on 2026-12-06 at 18:35Z, as two PRs from main. This addendum covers S11b-1, the server read. S11b-2 wires the bag in the browser.
+
+**Grants (Root, 2026-12-06 18:35Z):**
+- proof allowlist entries in `apps/medusa/src/auth/medusa-proof.ts` and `packages/commerce/src/medusa-proof-core.ts`. The two files stay byte-identical. Root re-pins them after merge, together with `medusa-private.ts` and `customer-access.ts`;
+- an append-only harness section, numbered **10** because payments P6 took 9;
+- a security review for S11b-1, and React and accessibility reviews for S11b-2.
+
+**Design.**
+- `POST /store/vynvori/carts/:id/shipping-options` is a bridge-proofed step through the shared `commerceStep`. Its body is the actor only. Proof, identity, cart owner and channel are all checked before Medusa is asked. A completed cart answers `CART_NOT_OPEN`.
+- It runs Medusa 2.23.1's `listShippingOptionsForCartWorkflow` and registers no hook, keeping to one handler per hook (fact).
+- Only `{ id, name, amountMinor, insufficientInventory }` leaves Medusa. The provider id and data, zones, locations, rules and price lists are dropped.
+- The amount is Medusa's flat price, converted with the one `majorToMinor`. It is never computed or defaulted.
+- These options are left out: non-flat options, tax-inclusive options, options with unsafe names (controls, zero-width or bidi characters), and malformed or duplicate options. A raw list over 200, or more than 20 usable options, answers `COMMERCE_UNAVAILABLE` rather than a partial list.
+- `medusa-private.ts` re-validates every field. Exact keys, id shape, bounds and name characters are checked, and the answered `cartId` must equal the one requested. One bad option fails the whole answer.
+- The BFF route `GET /api/v1/commerce/carts/:id/shipping-options` is a `READ` operation: rate-limited, owner from the session and `no-store`.
+- No ETA is returned or shown. Delivery times stay an unset slot (D15).
+
+**Executed facts** (local probe `p10`, feedback only until CI runs section 10):
+- `s11b.options_are_medusa_flat_amounts_minimal_fields`: the fixture's flat 7 USD lists as 700 minor units, with 4 keys and the provider id dropped.
+- `s11b.options_scoped_to_cart_channel`: the other channel's option is never listed.
+- `s11b.listed_option_sets_same_amount`: setting the listed option creates a method of exactly that amount.
+- `s11b.no_address_listing_recorded`: with no shipping address, Medusa 2.23.1 still lists the zone's option. The website must not read "listed" as "address accepted".
+
+**Security review (fresh context).** No critical or high findings.
+- **MEDIUM-1, the route's own checks were untested:** a route-level test now drives the real route through `commerceStep` with a foreign owner, another channel's cart, another channel's key, a completed cart, an extra body field and a query string. None of them reaches the workflow.
+- **LOW-2, spoofable names:** zero-width, bidi and C1 characters are now refused on both sides.
+- **LOW-3, the bound counted dropped options:** the bound now applies after filtering.
+- **LOW-4, calculated options still resolve:** Medusa still resolves calculated options before the filter. This is recorded, not fixed. The READ rate limit bounds it.
+- **INFO-5, tax-inclusive amounts:** these options are now left out.
+- **INFO-6, stock flag:** the stock flag is shown for the owner's own cart only. This is accepted.
+
+**NOT_RUN in this step:** harness section 10 and every database suite count only in CI `db-integration`.
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.
