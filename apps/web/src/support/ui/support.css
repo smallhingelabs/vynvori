@@ -1,0 +1,43 @@
+/* M8a SA11: the customer support screens. Every selector starts with .sp, so nothing here reaches another screen or the rest of the site. Role variables only
+   (--surface, --panel, --foreground, --muted, --rule, --control, --focus, --selected, --on-selected): each brand look points them at its own palette, so there
+   is no brand-specific rule in this file. Imported by the three /account/support routes, never by a screen component (a component must render in Node for tests).
+   No animation. The global :focus-visible ring and prefers-reduced-motion rule of globals.css apply. */
+.sp { display:grid; gap:clamp(20px,3vw,36px); max-width:880px; width:100%; min-width:0; margin:0 auto; padding:clamp(20px,4vw,48px) var(--gutter,20px); color:var(--foreground); }
+.sp * { min-width:0; overflow-wrap:anywhere; }
+.sp h1,.sp h2,.sp p,.sp ul,.sp ol,.sp dl,.sp dd { margin:0; }
+.sp ul,.sp ol { padding:0; list-style:none; }
+.sp .meta,.sp-meta,.sp-hint,.sp-when,.sp-lead { color:var(--muted); }
+.sp-nav ul { display:flex; flex-wrap:wrap; gap:0 24px; border-bottom:1px solid var(--rule); }
+.sp-nav a { display:inline-flex; align-items:center; min-height:48px; }
+.sp-nav a[aria-current="page"] { text-decoration:underline; text-underline-offset:7px; }
+.sp-head { display:grid; gap:10px; justify-items:start; }
+.sp-title { font-size:clamp(30px,4.4vw,56px); }
+.sp-title:focus { outline:none; }
+.sp-title:focus-visible { outline:3px solid var(--focus); outline-offset:3px; }
+.sp-lead { max-width:56ch; }
+.sp-h2 { font-size:clamp(18px,2vw,24px); letter-spacing:-.02em; }
+.sp-list { display:grid; gap:14px; }
+.sp-card,.sp-panel,.sp-empty,.sp-note,.sp-problem,.sp-loading { display:grid; gap:10px; padding:clamp(16px,2.4vw,24px); border:1px solid var(--rule); background:var(--panel); }
+.sp-problem { border-color:var(--foreground); border-left-width:6px; justify-items:start; }
+.sp-card-link { display:inline-block; min-height:24px; text-decoration:underline; text-underline-offset:5px; }
+.sp-pill { display:inline-block; padding:2px 10px; border:1px solid var(--control); }
+.sp-message { max-width:64ch; white-space:pre-wrap; }
+.sp-more { display:flex; }
+.sp-back { min-height:48px; display:flex; align-items:center; flex-wrap:wrap; gap:0 6px; }
+.sp-steps { display:grid; gap:6px; grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr)); counter-reset:sp-step; }
+.sp-steps li { counter-increment:sp-step; padding:8px 12px; border:1px solid var(--rule); color:var(--muted); }
+.sp-steps li::before { content:counter(sp-step) ". "; }
+.sp-steps li[data-sp-step="done"] { color:var(--foreground); }
+.sp-steps li[data-sp-step="current"] { background:var(--selected); color:var(--on-selected); border-color:var(--selected); }
+.sp-facts { display:grid; gap:8px; }
+.sp-facts>div { display:grid; grid-template-columns:minmax(0,12ch) minmax(0,1fr); gap:4px 16px; padding-top:8px; border-top:1px solid var(--rule); }
+.sp-facts dt { color:var(--muted); }
+.sp-field { display:grid; gap:8px; }
+.sp-field textarea { width:100%; box-sizing:border-box; min-height:9em; padding:12px; border:1px solid var(--control); border-radius:0; background:var(--surface); color:var(--foreground); font:inherit; line-height:1.5; resize:vertical; }
+.sp-field textarea[aria-invalid="true"] { border-color:var(--foreground); border-width:2px; }
+.sp-error { padding:10px 12px; border-left:6px solid var(--foreground); background:var(--surface); }
+.sp-sent:empty { display:none; }
+.sp button[aria-disabled="true"] { color:var(--muted); background:var(--panel); border-style:dashed; cursor:not-allowed; }
+@media (max-width:480px) {
+  .sp-facts>div { grid-template-columns:minmax(0,1fr); }
+}
