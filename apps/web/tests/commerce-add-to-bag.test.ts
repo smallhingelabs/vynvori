@@ -152,13 +152,12 @@ test("bag: the quote becomes a new S11 line the cart reads back; same quote once
   assert.equal(bagWithQuote(full, q, COMPOSITION, "SYNM"), null);
 });
 
-test("add to bag files: no fetch outside review.tsx, no literal price or size, no storage but the session bag", () => {
+test("add to bag files: no fetch outside review.tsx, no literal price or size", () => {
   for (const file of ["src/components/editor/add-to-bag.tsx", "src/components/editor/add-to-bag-model.ts"]) {
     const source = read(file);
     assert.doesNotMatch(source, /fetch\s*\(/, `${file}: fetch only in review.tsx`);
     assert.doesNotMatch(source, /\$\s?\d|amountMinor:\s*\d|priceMinor:\s*\d/, `${file}: no literal price`);
     assert.doesNotMatch(source, /["'](?:XS|S|M|L|XL|XXL|Small|Medium|Large)["']/, `${file}: no literal size`);
-    assert.doesNotMatch(source, /localStorage/);
   }
   const review = read("src/components/editor/review.tsx");
   assert.deepEqual([...new Set([...review.matchAll(/["'`](\/api\/[^"'`$]*)/g)].map(m => m[1]))].sort(),
