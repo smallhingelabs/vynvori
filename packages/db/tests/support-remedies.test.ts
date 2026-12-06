@@ -4,7 +4,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { Pool, type Client } from "pg";
+import { Client, Pool } from "pg";
 import { SUPPORT_DEFERRED_CAPABILITIES } from "@vynvori/contracts/support-internal";
 import { classifyLinkedRemedy, createDryRunRemedyExecutor, FakeLinkedRemedySide, linkedRemedyKeys, RemedyDryRunError } from "../src/remedy-dry-run";
 import { openCustomerCase,openSystemCase, transitionCase } from "../src/support-cases";
@@ -141,7 +141,7 @@ test("pure (0009): additive, no grant, no new table or function, one constraint 
   assert.equal([...code.matchAll(/\bALTER TABLE\b/g)].length, 1, "one table change");
   assert.match(code, /ALTER TABLE vynvori_support\.remedy_decisions DROP CONSTRAINT remedy_decisions_refund_units, ADD CONSTRAINT remedy_decisions_refund_units CHECK \(refund_minor_units IS NULL OR \(refund_minor_units >= 1 AND refund_minor_units <= 9007199254740991\)\);/);
   assert.equal([...code.matchAll(/SET search_path = pg_catalog, pg_temp/g)].length, 3, "every replaced function keeps its pinned search_path");
-  assert.ok(!/REVOKE|GRANT/i.test(code), "privileges are those of 0007: CREATE OR REPLACE keeps owner and ACL");
+  assert.ok(!/\b(?:REVOKE|GRANT)\b/i.test(code), "privileges are those of 0007: CREATE OR REPLACE keeps owner and ACL");
 });
 
 test("pure (0009): the plan lists 0009 last, after 0008, with the pinned digest", () => {
@@ -160,7 +160,7 @@ test("pure (0009): the rollback restores the 0007 text of the three functions by
   }
   assert.ok(down.includes("ADD CONSTRAINT remedy_decisions_refund_units CHECK (refund_minor_units IS NULL OR refund_minor_units >= 1);"), "the 0007 constraint");
   assert.equal([...code.matchAll(/^\s*DO \$/gm)].length, 1, "one DO block");
-  assert.ok(!/\bDROP\s+(TABLE|FUNCTION|SCHEMA)\b|CASCADE|TRUNCATE|GRANT/i.test(code), "no object, record or privilege is removed");
+  assert.ok(!/\bDROP\s+(TABLE|FUNCTION|SCHEMA)\b|CASCADE|TRUNCATE|\bGRANT\b|\bREVOKE\b/i.test(code), "no object, record or privilege is removed");
   assert.match(code, /pg_advisory_xact_lock\(742110, 8\)/, "the runner's lock");
   assert.match(code, /a later support migration is applied/);
   assert.match(code, /0009_remedies_hardening is not applied/);
@@ -621,7 +621,9 @@ test("SA8 remedy authority and dry runs under support 0007 with dedicated non-su
       const c2 = await remedyCase();
       const holder = await wide.connect();
       let withdrawal: Promise<unknown> | undefined;
-      const spare = await wide.connect();
+      // The withdrawal is a founder-side command the runtime role may not execute: it runs on its own superuser connection.
+      const spareUrl = new URL(supportTarget.url as string); spareUrl.pathname = "/" + (await admin.query("SELECT current_database() AS d")).rows[0].d;
+      const spare = new Client({ connectionString: spareUrl.toString() }); await spare.connect();
       try {
         await holder.query("BEGIN");
         const done = await authorize(holder as unknown as Pool, c2);
@@ -630,7 +632,7 @@ test("SA8 remedy authority and dry runs under support 0007 with dedicated non-su
         assert.equal(await stillPending(withdrawal), "blocked", "the withdrawal waits for the authorization to finish");
         await holder.query("COMMIT");
         await withdrawal;
-      } finally { await holder.query("ROLLBACK").catch(() => undefined); holder.release(); spare.release(); }
+      } finally { await holder.query("ROLLBACK").catch(() => undefined); holder.release(); await spare.end().catch(() => undefined); }
       const rows = (await admin.query("SELECT a.action, a.decided_at >= d.created_at AS after FROM vynvori_support.remedy_terms_approvals a, vynvori_support.remedy_decisions d WHERE d.case_id = $1 AND a.terms_version = $2 ORDER BY a.approval_seq DESC LIMIT 1", [c2.caseId, v2])).rows[0];
       assert.deepEqual(rows, { action: "withdraw", after: true }, "the withdrawal is stamped after the decision it waited for");
     });
@@ -691,6 +693,39 @@ test("SA8 rollback of an empty 0007 restores the 0003 transition, removes every 
     await applySupportMigrations(admin, { database, role: "synthetic", planSha256: plan.digest });
     assert.match(await definition(), /USE_RECONCILIATION/, "re-applied");
     assert.equal((await admin.query("SELECT count(*)::int n FROM vynvori_support_migrations.applied WHERE file = '0007_remedies.sql'")).rows[0].n, 1);
+  } finally {
+    await admin.end().catch(() => undefined);
+    await dropSupport("remedies").catch(() => undefined);
+  }
+});
+
+test("SA8 hardening rollback of 0009 restores the 0007 constraint and function bodies, keeps 0007 and its rows, removes only its own journal row, and re-applying brings the hardening back (Postgres)", { skip: supportTarget.skip }, async () => {
+  assert.ok(supportTarget.url, "CI_REQUIRE_PG_TESTS=1 requires M8A_TEST_POSTGRES_URL or M2_CREATIVE_DATABASE_URL");
+  const admin: Client = await freshSupport("remedies");
+  try {
+    const def = async (signature: string) => (await admin.query("SELECT pg_get_functiondef($1::regprocedure) AS d", [signature])).rows[0].d as string;
+    const constraint = async () => (await admin.query("SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conname = 'remedy_decisions_refund_units' AND conrelid = 'vynvori_support.remedy_decisions'::regclass")).rows[0].d as string;
+    const staffGet = "vynvori_support.support_remedy_staff_get(uuid,uuid,text,text)";
+    const termsDecide = "vynvori_support.support_remedy_terms_decide(uuid,text,text,text,text)";
+    assert.match(await constraint(), /9007199254740991/);
+    assert.match(await def(staffGet), /LIMIT 1000/);
+    assert.match(await def(termsDecide), /pg_advisory_xact_lock\(742110, 8\)/);
+    const journal = async (file: string) => (await admin.query("SELECT count(*)::int n FROM vynvori_support_migrations.applied WHERE file = $1", [file])).rows[0].n as number;
+    assert.equal(await journal("0009_remedies_hardening.sql"), 1);
+    await admin.query(DOWN9());
+    assert.doesNotMatch(await constraint(), /9007199254740991/, "the 0007 bound is back");
+    assert.doesNotMatch(await def(staffGet), /LIMIT 1000/);
+    assert.doesNotMatch(await def(termsDecide), /pg_advisory_xact_lock/);
+    assert.equal(await journal("0009_remedies_hardening.sql"), 0);
+    assert.equal(await journal("0007_remedies.sql"), 1, "0007 stays applied");
+    assert.match(await def("vynvori_support.support_case_transition(uuid,uuid,text,text,integer,text,text,text)"), /USE_RECONCILIATION/, "the kind rule stays");
+    await assert.rejects(admin.query(DOWN9()), /0009_remedies_hardening is not applied/, "a second rollback refuses");
+    const { applySupportMigrations, supportMigrationPlan } = await import("../src/support-migrations");
+    const database = (await admin.query("SELECT current_database() AS d")).rows[0].d as string;
+    await applySupportMigrations(admin, { database, role: "synthetic", planSha256: supportMigrationPlan().digest });
+    assert.match(await constraint(), /9007199254740991/, "re-applied");
+    assert.match(await def(staffGet), /LIMIT 1000/);
+    assert.equal(await journal("0009_remedies_hardening.sql"), 1);
   } finally {
     await admin.end().catch(() => undefined);
     await dropSupport("remedies").catch(() => undefined);
