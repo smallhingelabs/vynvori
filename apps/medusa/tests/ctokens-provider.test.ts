@@ -5,6 +5,8 @@ import test from "node:test";
 import { inspect } from "node:util";
 import { CtokensPaymentDataV1Schema, PAYMENT_DATA_KEY as CONTRACT_DATA_KEY, PAYMENT_FINDING_CODES } from "../../../packages/contracts/src/commerce-payments";
 import CtokensProvider, { CTOKENS_FINDING_CODES, PAYMENT_DATA_KEY, parseCtokensSessionInput, toCtokens } from "../src/modules/ctokens/service";
+import type { BridgeSettings } from "../src/auth/bridge-settings";
+import { CARD_PROVIDER_ID, CTOKENS_PROVIDER_ID, CTOKENS_PROVIDER_REGISTRATION_ID, paymentProviderRegistrations, regionPaymentProviderIds } from "../src/payments/providers";
 import { FakeRelics, SYNTHETIC_ACCOUNT, SYNTHETIC_CLIENT_ID, SYNTHETIC_CLIENT_SECRET, SYNTHETIC_OTHER_ACCOUNT } from "./ctokens/fake-relics";
 
 const ISSUER = "https://portal.example.invalid";
@@ -233,4 +235,33 @@ test("no secret or balance in data, findings or an inspected provider; contract 
     assert.equal(toCtokens(0.105), undefined);
     assert.throws(() => parseCtokensSessionInput({ session_id: "payses_x", vynvori: input(), extra: 1 }));
   } finally { await relics.stop(); }
+});
+
+test("registration: ctokens registers only on the sandbox with full config and the Portal bridge, and only USD regions get it", () => {
+  const env = {
+    M4_MEDUSA_COMMERCE_SANDBOX: "true",
+    PAYMENTS_RELICS_BASE_URL: "https://relics.example.invalid",
+    PAYMENTS_RELICS_CLIENT_ID: "synthetic_client",
+    PAYMENTS_RELICS_CLIENT_SECRET: "SYNTHETIC-relics-secret-not-real",
+    PAYMENTS_CTOKENS_MAX_PER_ORDER: "100",
+    PAYMENTS_CTOKENS_MAX_PER_CUSTOMER_PER_DAY: "200",
+  };
+  const bridge = { enabled: true, issuer: "https://issuer.example.invalid" } as unknown as BridgeSettings;
+  const closedBridge = { enabled: false } as const;
+  const ids = (e: Record<string, string>, b: BridgeSettings) => paymentProviderRegistrations(e, undefined, b).map(r => r.id);
+  assert.deepEqual(ids({ ...env, M4_MEDUSA_COMMERCE_SANDBOX: "1" }, bridge), [], "not the sandbox");
+  assert.deepEqual(ids(env, closedBridge), [], "no Portal bridge, no ctokens");
+  assert.deepEqual(ids({ ...env, PAYMENTS_CTOKENS_MAX_PER_ORDER: "" }, bridge), [], "a missing cap keeps ctokens closed");
+  const [ctokens] = paymentProviderRegistrations(env, undefined, bridge);
+  assert.equal(ctokens?.resolve, "./src/modules/ctokens");
+  assert.equal(ctokens?.id, CTOKENS_PROVIDER_REGISTRATION_ID);
+  assert.equal(`pp_${CtokensProvider.identifier}_${ctokens?.id}`, CTOKENS_PROVIDER_ID);
+  assert.equal(ctokens?.options.portalIssuer, "https://issuer.example.invalid");
+  assert.equal(ctokens?.options.maxPerOrder, 100);
+  assert.ok(!JSON.stringify(ctokens).includes("SYNTHETIC-relics-secret-not-real"), "the registration never serialises the relics secret");
+  const registered = ["pp_system_default", CARD_PROVIDER_ID, CTOKENS_PROVIDER_ID];
+  assert.deepEqual(regionPaymentProviderIds("usd", registered), [CARD_PROVIDER_ID, CTOKENS_PROVIDER_ID]);
+  assert.deepEqual(regionPaymentProviderIds("USD", [CTOKENS_PROVIDER_ID]), [CTOKENS_PROVIDER_ID]);
+  assert.deepEqual(regionPaymentProviderIds("eur", registered), [CARD_PROVIDER_ID], "ctokens are USD only");
+  assert.deepEqual(regionPaymentProviderIds("usd", ["pp_system_default"]), []);
 });

@@ -421,3 +421,35 @@ The probe provider is never in `src/` or `medusa-config.ts`, and a test checks t
 - The `security/m1b-source-ci-policy.json` re-pin of `medusa-config.ts` is a Root step after merge. The sealed M2 policies keep their historical digests.
 
 **Rollback.** Revert the step. With no sandbox marker or no card configuration, nothing registers.
+
+## P4: `ctokens` payment provider (implemented)
+
+**Files.**
+- `apps/medusa/src/modules/ctokens/{service,index}.ts`: a custom `AbstractPaymentProvider` over the P3 relics client.
+- `apps/medusa/src/payments/providers.ts`: ctokens registration and the USD-only region rule. `medusa-config.ts` is unchanged, as P2 planned.
+- `apps/medusa/tests/ctokens-provider.test.ts`, against the P3 fake relics.
+
+**Registration (D11).**
+- The provider registers only on the commerce sandbox (`M4_MEDUSA_COMMERCE_SANDBOX` exactly `true`), with the full ctokens configuration (three relics values and both caps), and only when the Portal bridge is enabled. The bridge supplies the Portal issuer that the provider checks (D5).
+- Medusa id: `pp_ctokens_ctokens`. No webhook route (relics emits no events).
+- The seed links it to USD regions only (D6). No flag is read or opened.
+
+**Behaviour.**
+- **Initiate** makes no money call. The request `data` may hold only Medusa's `session_id` and the server-built `vynvori` input (`payments-ctokens-input.v1`: `brand`, `issuer`, `subject`, `spentTodayCtokens`). It refuses a non-USD session, a non-Portal issuer, a subject that is not 24 hex, an amount that is not whole cents, either cap, and a rate other than 100 ctokens per USD. Stored data is the contract's `CtokensPaymentDataV1` under `data.vynvori`, with the rate snapshot and merchant reference `vyn:<session_id>:<amount_ctokens>`.
+- **Authorize** re-reads the rate (it must equal the snapshot), authorizes, and captures only an `active` hold whose amount and account match (`vyn:settle:<session_id>`). It returns `captured`.
+  - Insufficient funds at authorize refuses. A refused capture reverses the hold (`vyn:reverse:<session_id>`) and returns `error`.
+  - A replayed hold for another account or amount returns `error` with finding `relics_replay_mismatch`. A replayed hold in any state but `active` is never captured again.
+  - An unknown outcome at authorize or capture returns `pending` with one call only and a finding. P6 resolves it.
+- **Cancel** (Medusa's compensation) refunds the captured amount with `vyn:cancel:<session_id>`, or reverses an uncaptured hold. A failure raises a finding and throws.
+- **Refund** uses `vyn:refund:<Medusa idempotency key>`. A refusal after payout, any other refusal and an unknown outcome each raise a finding and throw, with no retry. Medusa's same-key retry resumes safely (P1 fact 12).
+- **Secrets.** The provider serialises and inspects as its identifier only. No secret or balance reaches session data, findings or errors (tested).
+
+**Divergence from the plan, recorded here.**
+- The plan computes the daily cap inside the provider from Medusa's captured ctokens payments. A provider cannot query Medusa, so the payment-session route supplies `spentTodayCtokens` from Medusa's own payments (UTC day, `ctokensCapWindowStart`), and the provider enforces the cap. P5 builds that value and re-checks it at completion.
+- "50 concurrent completions of one cart" is tested here as 50 concurrent authorizations of one session, giving one debit. Cart-level serialisation is the S6 cart lock (stock lock key = cart id); the P8 harness proves the end-to-end case on CI.
+
+**Not in P4.**
+- The S6 payment-session route still passes `data: {}`, so ctokens refuses until P5 builds the server input. That is the closed default.
+- Live ctokens stays closed: flag `payments.ctokens_live` is false and waits on TCM TP-1.
+
+**Rollback.** Revert the step. Without the sandbox marker, the full ctokens configuration or the Portal bridge, nothing registers.
