@@ -6,7 +6,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Pool, type Client } from "pg";
 import type { ProviderOutcomeEvidencePort } from "@vynvori/contracts/ledger-internal";
-import { findOrphanedReservations } from "../src/ledger-invariants";
+import { readVendorCostByOperation } from "../src/ledger-evidence";
+import { orphanFinderPort, ownerReservationAmounts } from "../src/ledger-invariants";
 import { ledgerMigrationPlan } from "../src/ledger-migrations";
 import { claimPromo, getPromoClaim, markPromoOutcome } from "../src/ledger-promo";
 import { authorizeQuote, recordWorkflowRef, type ReservationRecord } from "../src/ledger-reservations";
@@ -31,7 +32,7 @@ import { assertDisposableTarget, databaseFor, dropSupport, freshSupport, support
  * the founder-run rollout performs: support functions to one NOLOGIN support definer, EXECUTE on exactly the two ledger commands to that
  * definer, EXECUTE on exactly the five SA7 commands to the runtime. The ledger commands stay owned by the fixture superuser here (their
  * own re-own is ledger 0012's test). Pool budget: runtime 3, ledger fixture pool 2, writer 1, vendor-cost reader 1, plus the admin
- * client = 8 connections. Every unit value is SYNTHETIC. Database tests count only when CI's db-integration job runs them.
+ * client, plus the two SA10 read roles (orphan finder, owner amounts) 1 each = 10 connections. Every unit value is SYNTHETIC. Database tests count only when CI's db-integration job runs them.
  */
 
 const here = (relative: string) => fileURLToPath(new URL(relative, import.meta.url));
@@ -256,8 +257,8 @@ async function applyLedgerPlanRaw(admin: Client) {
   return plan.migrations.length;
 }
 
-interface Roles { readonly caseRoles: ReturnType<typeof newCaseRoles>; readonly costReader: string }
-const newRoles = (): Roles => { const caseRoles = newCaseRoles(); return { caseRoles, costReader: caseRoles.definer.replace("m8a_cdef_", "m8a_rvc_") }; };
+interface Roles { readonly caseRoles: ReturnType<typeof newCaseRoles>; readonly costReader: string; readonly finderReader: string; readonly amountsReader: string }
+const newRoles = (): Roles => { const caseRoles = newCaseRoles(); return { caseRoles, costReader: caseRoles.definer.replace("m8a_cdef_", "m8a_rvc_"), finderReader: caseRoles.definer.replace("m8a_cdef_", "m8a_rvf_"), amountsReader: caseRoles.definer.replace("m8a_cdef_", "m8a_rva_") }; };
 /** Rollout re-own and grants (ADR-0027 SA7 rollout), exactly as documented and nothing broader. */
 async function prepareRoles(admin: Client, roles: Roles) {
   await prepareCaseRuntime(admin, roles.caseRoles);
@@ -270,12 +271,25 @@ async function prepareRoles(admin: Client, roles: Roles) {
   await admin.query(`CREATE ROLE ${q(roles.costReader)} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB`);
   await admin.query(`GRANT USAGE ON SCHEMA vynvori_ledger TO ${q(roles.costReader)}`);
   await admin.query(`GRANT SELECT ON vynvori_ledger.vendor_cost_evidence TO ${q(roles.costReader)}`);
+  // SA10 read roles. The orphan finder reads reservations and the hold entry times (no cost, no wallet). The customer hold view's amounts reader holds
+  // column-level SELECT on exactly the five reservation columns its query touches: it must never be the S8 checker role (eleven ledger tables).
+  for (const role of [roles.finderReader, roles.amountsReader]) {
+    await admin.query(`CREATE ROLE ${q(role)} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB`);
+    await admin.query(`GRANT USAGE ON SCHEMA vynvori_ledger TO ${q(role)}`);
+  }
+  await admin.query(`GRANT SELECT ON vynvori_ledger.credit_reservations, vynvori_ledger.ledger_entries TO ${q(roles.finderReader)}`);
+  await admin.query(`GRANT SELECT (user_id, operation_id, state, hold_units, charge_units) ON vynvori_ledger.credit_reservations TO ${q(roles.amountsReader)}`);
 }
 async function dropRoles(admin: Client, roles: Roles) {
   await dropCaseRoles(admin, roles.caseRoles);
   await admin.query(`REASSIGN OWNED BY ${q(roles.costReader)} TO CURRENT_USER`).catch(() => undefined);
   await admin.query(`DROP OWNED BY ${q(roles.costReader)}`).catch(() => undefined);
   await admin.query(`DROP ROLE IF EXISTS ${q(roles.costReader)}`).catch(() => undefined);
+  for (const role of [roles.finderReader, roles.amountsReader]) {
+    await admin.query(`REASSIGN OWNED BY ${q(role)} TO CURRENT_USER`).catch(() => undefined);
+    await admin.query(`DROP OWNED BY ${q(role)}`).catch(() => undefined);
+    await admin.query(`DROP ROLE IF EXISTS ${q(role)}`).catch(() => undefined);
+  }
 }
 
 test("SA7 hold reconciliation across support 0006 and ledger 0012 under dedicated non-superuser roles (Postgres)", { skip: supportTarget.skip }, async t => {
@@ -283,31 +297,22 @@ test("SA7 hold reconciliation across support 0006 and ledger 0012 under dedicate
   const admin: Client = await freshSupport("reconciliation");
   const roles = newRoles();
   const pools: Pool[] = [];
-  let runtime!: Pool, ledger!: Pool, writer!: Pool, costPool!: Pool;
+  let runtime!: Pool, ledger!: Pool, writer!: Pool, costPool!: Pool, finderPool!: Pool, amountsPool!: Pool;
   try {
     await applyLedgerPlanRaw(admin);
     await prepareRoles(admin, roles);
     runtime = await poolAsRole("reconciliation", roles.caseRoles.runtime, 3); pools.push(runtime);
     writer = await poolAsRole("reconciliation", roles.caseRoles.writer, 1); pools.push(writer);
     costPool = await poolAsRole("reconciliation", roles.costReader, 1); pools.push(costPool);
+    finderPool = await poolAsRole("reconciliation", roles.finderReader, 1); pools.push(finderPool);
+    amountsPool = await poolAsRole("reconciliation", roles.amountsReader, 1); pools.push(amountsPool);
     const url = assertDisposableTarget(supportTarget.url!, databaseFor("reconciliation")); url.pathname = "/" + databaseFor("reconciliation");
     ledger = new Pool({ connectionString: url.toString(), max: 2 }); ledger.on("error", () => undefined); pools.push(ledger);
 
-    /** The three ledger-side ports, wired over real ledger reads (the production adapters are an SA10 / ledger-lane item; they must use these roles). */
-    const finder: OrphanFinderPort = { findOrphans: async olderThan => { const report = await findOrphanedReservations(ledger, { olderThan }); return { orphans: report.orphans, truncated: report.truncated }; } };
-    const costPortFor = (reader: Pool): VendorCostPort => ({ costFor: async operationId => (await reader.query(
-      "SELECT evidence_kind, evidence_ref, amount_usd_micros::text AS amount, recorded_at FROM vynvori_ledger.vendor_cost_evidence WHERE operation_id = $1 ORDER BY recorded_at, evidence_id LIMIT 200", [operationId])).rows
-      .map(row => ({ evidenceKind: row.evidence_kind, evidenceRef: row.evidence_ref, amountUsdMicros: row.amount === null ? null : Number(row.amount), recordedAt: (row.recorded_at as Date).toISOString() })) });
-    const amountsPort: OwnerHoldAmountsPort = { amountsFor: async (owner, operationId) => {
-      const rows = (await ledger.query("SELECT state, hold_units::int AS hold, charge_units::int AS charge FROM vynvori_ledger.credit_reservations WHERE user_id = $1 AND operation_id = $2", [owner, operationId])).rows as { state: string; hold: number; charge: number }[];
-      let heldUnits = 0, settledUnits = 0, releasedUnits = 0;
-      for (const row of rows) {
-        if (row.state === "reconciliation_hold") heldUnits += row.hold;
-        else if (row.state === "settled") { settledUnits += row.charge; releasedUnits += row.hold - row.charge; }
-        else if (row.state === "released") releasedUnits += row.hold;
-      }
-      return { heldUnits, settledUnits, releasedUnits };
-    } };
+    /** The three ledger-side ports, built from the SA10 production adapters, each over its own dedicated non-superuser read role (never the checker, never the runtime). */
+    const finder: OrphanFinderPort = orphanFinderPort(finderPool);
+    const costPortFor = (reader: Pool): VendorCostPort => ({ costFor: operationId => readVendorCostByOperation(reader, operationId) });
+    const amountsPort: OwnerHoldAmountsPort = { amountsFor: (owner, operationId) => ownerReservationAmounts(amountsPool, owner, operationId) };
 
     const staff = {
       support: await insertProfile(admin), a: await insertProfile(admin), b: await insertProfile(admin), finance: await insertProfile(admin), stranger: await insertProfile(admin),
