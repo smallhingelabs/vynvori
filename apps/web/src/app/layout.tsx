@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { Analytics } from "@vercel/analytics/next";
 import { fontClassName } from "brand-fonts";
 import { getServerConfig } from "@vynvori/shared/server";
 import { activeBrand } from "@/brands";
@@ -17,5 +18,5 @@ export const metadata: Metadata = rootMetadata();
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   getServerConfig();
   const brand = activeBrand();
-  return <html lang="en" data-brand={brand.id} className={fontClassName}><body><a className="skip-link" href="#main">Skip to content</a><SiteHeader brandName={brand.name} look={brand.look} links={brand.navigation.main} tabs={brand.navigation.tabs} /><main id="main" tabIndex={-1}>{children}</main><SiteFooter /></body></html>;
+  return <html lang="en" data-brand={brand.id} className={fontClassName}><body><a className="skip-link" href="#main">Skip to content</a><SiteHeader brandName={brand.name} look={brand.look} links={brand.navigation.main} tabs={brand.navigation.tabs} /><main id="main" tabIndex={-1}>{children}</main><SiteFooter /><Analytics /></body></html>;
 }
