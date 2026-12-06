@@ -1,6 +1,7 @@
 import { defineMiddlewares, validateAndTransformBody, type MedusaRequest, type MedusaResponse, type MedusaNextFunction } from "@medusajs/framework/http";
 import { ProvisionSchema, ExchangeSchema, OwnedSchema } from "../auth/provision-schema";
-import { carriesReleaseMarker } from "../workflows/vynvori/commerce-guards";
+import { carriesKey, carriesReleaseMarker } from "../workflows/vynvori/commerce-guards";
+import { DISPUTE_MARKER_KEY } from "../payments/reconcile";
 import { PERSONALIZATION_SETTINGS_KEY } from "../workflows/vynvori/personalization-settings";
 import { isBridgePath } from "../auth/medusa-proof";
 /** Store read routes that leak other channels' products on 2.23.1 (ADR-0030 fact 15, issue #18112). No VYNVORI page uses them (D6). */
@@ -45,6 +46,11 @@ export function foundationBoundary(req: MedusaRequest, res: MedusaResponse, next
 export function releaseMarkerWriteGuard(req: MedusaRequest, res: MedusaResponse, next: MedusaNextFunction) {
   if (!["GET", "HEAD", "OPTIONS"].includes(req.method) && carriesReleaseMarker(req.body)) {
     res.status(403).json({ code: "RELEASE_MARKER_READ_ONLY" }); return;
+  }
+  // ADR-0029 D10 (P6 review LOW 7, defence in depth): the card-payment dispute marker is written only by the P6 reconciliation
+  // pass through the payment module. An Admin write that names it is refused before a route runs.
+  if (!["GET", "HEAD", "OPTIONS"].includes(req.method) && carriesKey(req.body, DISPUTE_MARKER_KEY)) {
+    res.status(403).json({ code: "DISPUTE_MARKER_READ_ONLY" }); return;
   }
   next();
 }

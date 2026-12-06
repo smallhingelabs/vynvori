@@ -5,7 +5,7 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http";
 import { lineMetadataFor, type SignedQuote } from "../src/workflows/vynvori/personalized-line-rules";
 import { signQuote, type QuoteSignedFields } from "../src/commerce/commerce-quote-core";
 import {
-  brandChannelsOf, carriesReleaseMarker, completionProofOf, fulfilmentReleased, isGuarded, optionalPersonalizationSettings, parseReleaseMarker, RELEASE_MARKER_KEY,
+  brandChannelsOf, carriesKey, carriesReleaseMarker, completionProofOf, fulfilmentReleased, isGuarded, optionalPersonalizationSettings, parseReleaseMarker, RELEASE_MARKER_KEY,
 } from "../src/workflows/vynvori/commerce-guards";
 import { PERSONALIZATION_SETTINGS_KEY, resolvePersonalizationSettings, type PersonalizationSettings } from "../src/workflows/vynvori/personalization-settings";
 import { guardCartCompletion, guardFulfilment } from "../src/workflows/hooks/vynvori-commerce-guards";
@@ -138,4 +138,14 @@ test("Admin writes that carry the release marker are refused; other Admin traffi
   assert.equal(call(releaseMarkerWriteGuard, { method: "DELETE", body: [{ metadata: marker() }] }).status, 403);
   assert.equal(call(releaseMarkerWriteGuard, { method: "POST", body: { metadata: { note: "x" } } }).passed, true);
   assert.equal(call(releaseMarkerWriteGuard, { method: "GET", body: { metadata: marker() } }).passed, true);
+});
+
+test("Admin writes that carry the dispute marker are refused at any depth and in any case; reads and other traffic pass", () => {
+  assert.deepEqual(call(releaseMarkerWriteGuard, { method: "POST", body: { metadata: { vynvori_dispute: "none" } } }), { status: 403, body: { code: "DISPUTE_MARKER_READ_ONLY" }, passed: false });
+  assert.equal(call(releaseMarkerWriteGuard, { method: "POST", body: { payment: { metadata: { VYNVORI_DISPUTE: "open" } } } }).status, 403, "case-insensitive");
+  assert.equal(call(releaseMarkerWriteGuard, { method: "DELETE", body: [{ metadata: { vynvori_dispute: "x" } }] }).status, 403, "inside an array");
+  assert.equal(call(releaseMarkerWriteGuard, { method: "POST", body: { metadata: { note: "vynvori_dispute" } } }).passed, true, "a value is not a key");
+  assert.equal(call(releaseMarkerWriteGuard, { method: "GET", body: { metadata: { vynvori_dispute: "none" } } }).passed, true);
+  assert.equal(carriesKey({ a: { b: [{ c: { vynvori_dispute: 1 } }] } }, "vynvori_dispute"), true);
+  assert.equal(carriesKey({ a: 1 }, "vynvori_dispute"), false);
 });
