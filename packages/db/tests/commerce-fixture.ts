@@ -5,7 +5,7 @@ import { applyCommerceMigrations, commerceMigrationPlan, COMMERCE_TEST_DATABASE 
 import { applyProductionMigrations, productionMigrationPlan } from "../src/production-migrations";
 
 /** Fixture allow-list (ADR-0030 S3 addendum). Later M4 steps append their file's name here. */
-export const COMMERCE_TEST_NAMES = ["migrations", "store", "bff", "production", "intake", "reversal"] as const;
+export const COMMERCE_TEST_NAMES = ["migrations", "store", "bff", "production", "intake", "reversal", "acceptance"] as const;
 export type CommerceTestName = (typeof COMMERCE_TEST_NAMES)[number];
 export const databaseFor = (name: CommerceTestName) => `vynvori_m4_${name}_test`;
 
