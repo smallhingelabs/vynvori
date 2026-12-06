@@ -446,7 +446,7 @@ Each block is executed verbatim (with generated names) in `support-reconciliatio
 real logins that hold one role each.
 
 **Decisions.**
-- Six `NOLOGIN` roles: the definer (owner of every non-pure function, no members), the runtime (EXECUTE on 21 commands, no table privilege), the worker (notice dispatch), the pruner (`support_rate_prune`),
+- Six `NOLOGIN` roles: the definer (owner of every non-pure function, no members), the runtime (EXECUTE on 22 commands, no table privilege), the worker (notice dispatch), the pruner (`support_rate_prune`),
   the monitor (SELECT and four read functions) and the operator (the six founder-run commands: staff grants, policy versions, remedy terms). The operator role is attached to a login only for a bootstrap.
   Operator commands are not granted to the executor: a function re-owned to the definer is not executable by its former owner, so a dedicated role is the only way to keep them founder-run without a superuser.
 - The ledger and composition links (resolve-hold, promo decision, quarantine record) and the roles the plan names for them (attested caller, finance reader, reconciliation reader) are **held** with decision D13;
