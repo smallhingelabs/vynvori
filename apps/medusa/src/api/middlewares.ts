@@ -1,6 +1,8 @@
 import { defineMiddlewares, validateAndTransformBody, type MedusaRequest, type MedusaResponse, type MedusaNextFunction } from "@medusajs/framework/http";
 import { ProvisionSchema, ExchangeSchema, OwnedSchema } from "../auth/provision-schema";
 import { carriesReleaseMarker } from "../workflows/vynvori/commerce-guards";
+import { PERSONALIZATION_SETTINGS_KEY } from "../workflows/vynvori/personalization-settings";
+import { isBridgePath } from "../auth/medusa-proof";
 /** Store read routes that leak other channels' products on 2.23.1 (ADR-0030 fact 15, issue #18112). No VYNVORI page uses them (D6). */
 export const CROSS_CHANNEL_LEAK_ROUTES = ["/store/collections", "/store/product-categories", "/store/product-tags", "/store/product-types"] as const;
 export function foundationBoundary(req: MedusaRequest, res: MedusaResponse, next: MedusaNextFunction) {
@@ -11,6 +13,10 @@ export function foundationBoundary(req: MedusaRequest, res: MedusaResponse, next
   catch { res.status(400).json({ code: "INVALID_PATH" }); return; }
   const enrolled = req.scope?.hasRegistration("vynvoriTcmBridge") === true;
   const privateProvision = req.method === "POST" && ["/auth/customer/tcm/provision", "/auth/customer/tcm/exchange", "/auth/customer/tcm/owned"].includes(req.originalUrl) && enrolled;
+  // M4 S6 (ADR-0030; founder grant 2026-12-06): the ONLY Store writes that pass are the bridge-proofed personalized-checkout
+  // steps, and only while the private bridge is enrolled and the sandbox settings are registered. Every stock Store write stays 403.
+  const personalization = req.scope?.hasRegistration(PERSONALIZATION_SETTINGS_KEY) === true;
+  const commerceStep = req.method === "POST" && enrolled && personalization && path.startsWith("/store/vynvori/") && isBridgePath(path);
   const stockCustomer = ["/store/customers", "/store/orders", "/store/carts"].some(prefix => path.startsWith(prefix));
   if (CROSS_CHANNEL_LEAK_ROUTES.some(prefix => path === prefix || path.startsWith(`${prefix}/`))) {
     res.status(403).json({ code: "M2_OPERATION_DISABLED" }); return;
@@ -21,7 +27,7 @@ export function foundationBoundary(req: MedusaRequest, res: MedusaResponse, next
   }
   if ((path.startsWith("/auth/customer") && !privateProvision) ||
       stockCustomer ||
-      (path.startsWith("/store") && !["GET", "HEAD", "OPTIONS"].includes(req.method))) {
+      (path.startsWith("/store") && !["GET", "HEAD", "OPTIONS"].includes(req.method) && !commerceStep)) {
     res.status(403).json({ code: "M2_OPERATION_DISABLED" });
     return;
   }
@@ -39,6 +45,7 @@ export function releaseMarkerWriteGuard(req: MedusaRequest, res: MedusaResponse,
 }
 export default defineMiddlewares({ routes: [{ matcher: "/*", middlewares: [foundationBoundary] },
   { matcher: "/admin/*", middlewares: [releaseMarkerWriteGuard] },
+  { matcher: "/store/vynvori/*", method: "POST", bodyParser: { sizeLimit: "160kb" }, middlewares: [] },
   { matcher: "/auth/customer/tcm/provision", method: "POST", bodyParser: { sizeLimit: "2kb" }, middlewares: [validateAndTransformBody(ProvisionSchema)] },
   { matcher: "/auth/customer/tcm/exchange", method: "POST", bodyParser: { sizeLimit: "2kb" }, middlewares: [validateAndTransformBody(ExchangeSchema)] },
   { matcher: "/auth/customer/tcm/owned", method: "POST", bodyParser: { sizeLimit: "2kb" }, middlewares: [validateAndTransformBody(OwnedSchema)] }] });
