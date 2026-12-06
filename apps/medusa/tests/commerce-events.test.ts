@@ -51,13 +51,18 @@ test("service proof and user-bridge proof never cross: different domain, prefix,
   assert.equal(service.verify(stale, SERVICE_ROUTES[0]!, body), false, "a 31 second old proof is refused");
 });
 
-test("service-read settings: off when unset; exact when set; a service key equal to a bridge key is refused", () => {
+test("service-read settings: off when unset; exact when set; a service key equal to a bridge or event key is refused", () => {
   assert.equal(serviceReadSettings({}), null);
   assert.ok(serviceReadSettings(serviceEnv()));
+  assert.ok(serviceReadSettings(serviceEnv({ M4_EVENT_SIGNING_KEYS_JSON: JSON.stringify({ signingKeyId: "e1", keys: { e1: randomBytes(32).toString("base64url") } }) })), "a distinct event ring is fine");
   for (const over of [
     { M2_ENV: "production" }, { M1B_MEDUSA_ORIGIN: "http://10.0.0.1:9000" }, { M4_MEDUSA_SERVICE_PROOF_KEY_ID: undefined }, { M4_MEDUSA_SERVICE_PROOF_KEY_ID: "other" },
     { M4_MEDUSA_SERVICE_PROOF_KEYS_JSON: "{" }, { M4_MEDUSA_SERVICE_PROOF_KEYS_JSON: JSON.stringify({ svc: randomBytes(16).toString("base64") }) },
     { M1B_BRIDGE_PROOF_KEYS_JSON: JSON.stringify({ br: serviceKey.toString("base64") }) },
+    // Security review MEDIUM-3: the same bytes under another spelling, or as an event-signing key, are refused too.
+    { M1B_BRIDGE_PROOF_KEYS_JSON: JSON.stringify({ br: serviceKey.toString("base64url") }) },
+    { M4_EVENT_SIGNING_KEYS_JSON: JSON.stringify({ signingKeyId: "e1", keys: { e1: serviceKey.toString("base64url") } }) },
+    { M4_EVENT_SIGNING_KEYS_JSON: JSON.stringify({ signingKeyId: "e1" }) }, { M4_EVENT_SIGNING_KEYS_JSON: "{" },
   ]) assert.throws(() => serviceReadSettings(serviceEnv(over)), /Invalid service read configuration/, JSON.stringify(Object.keys(over)));
 });
 
@@ -164,11 +169,13 @@ test("changed route: proof-bound cursor and page size, ids and times only, exact
       { id: "order_1", updated_ms: new Date("2026-12-06T10:00:00.001Z"), email: "synthetic@example.invalid" },
       { id: "order_2", updated_ms: new Date("2026-12-06T10:00:00.002Z") }, { id: "order_3", updated_ms: new Date("2026-12-06T10:00:00.003Z") }] }; } };
     const scope = { __pg_connection__: knex };
-    const body = { afterUpdatedAt: "2026-12-06T09:00:00.000Z", afterId: "order_0", limit: "2" };
+    const body = { afterUpdatedAt: "2026-12-06T09:00:00.000Z", afterId: "order_0", limit: "2", salesChannelId: "sc_01SYNTHETIC" };
     const ok = await call(changedOrders, { url, body, headers: { "x-vynvori-service": service.sign(url, body) }, scope });
     assert.equal(ok.status, 200);
     assert.deepEqual(ok.body, { orders: [{ orderId: "order_1", updatedAt: "2026-12-06T10:00:00.001Z" }, { orderId: "order_2", updatedAt: "2026-12-06T10:00:00.002Z" }], hasMore: true });
-    assert.deepEqual(calls[0]!.bindings, ["2026-12-06T09:00:00.000Z", "order_0", 3], "take + 1 to learn hasMore");
+    assert.deepEqual(calls[0]!.bindings, ["sc_01SYNTHETIC", "2026-12-06T09:00:00.000Z", "order_0", 3], "channel first, take + 1 to learn hasMore");
+    assert.match(calls[0]!.sql, /o\.sales_channel_id = \?/, "only the deploy's own sales channel is listed");
+    assert.match(calls[0]!.sql, /updated_ms < date_trunc\('milliseconds', \(SELECT COALESCE\(min\(xact_start\), statement_timestamp\(\)\) FROM pg_stat_activity/, "safe horizon: nothing at or after the oldest open transaction");
     assert.match(calls[0]!.sql, /\(updated_ms, id\) > \(\?::timestamptz, \?::text\)/);
     assert.match(calls[0]!.sql, /date_trunc\('milliseconds', GREATEST\(o\.updated_at/, "activity includes payments, captures and refunds");
     for (const table of ["order_payment_collection", "payment", "capture", "refund"]) assert.match(calls[0]!.sql, new RegExp(`\\b${table}\\b`));
@@ -176,17 +183,18 @@ test("changed route: proof-bound cursor and page size, ids and times only, exact
     assert.match(calls[0]!.sql, /ORDER BY updated_ms ASC, id ASC LIMIT \?$/);
     assert.match(calls[0]!.sql, /o\.deleted_at IS NULL/);
     assert.doesNotMatch(calls[0]!.sql, /\b(INSERT|UPDATE|DELETE|TRUNCATE)\b/i, "read-only");
-    const first = { afterUpdatedAt: "", afterId: "", limit: "2" };
+    const first = { afterUpdatedAt: "", afterId: "", limit: "2", salesChannelId: "sc_01SYNTHETIC" };
     assert.equal((await call(changedOrders, { url, body: first, headers: { "x-vynvori-service": service.sign(url, first) }, scope })).status, 200);
-    assert.deepEqual(calls[1]!.bindings, [3], "the first page has no cursor");
+    assert.deepEqual(calls[1]!.bindings, ["sc_01SYNTHETIC", 3], "the first page has no cursor");
     assert.doesNotMatch(calls[1]!.sql, /\?::timestamptz/);
     const before = calls.length;
-    for (const bad of [{ ...body, limit: "0" }, { ...body, limit: "501" }, { ...body, afterId: "" }, { afterUpdatedAt: "", afterId: "order_1", limit: "2" }, { ...body, afterUpdatedAt: "2026-12-06" }, { ...body, extra: "x" }]) {
+    for (const bad of [{ ...body, limit: "0" }, { ...body, limit: "501" }, { ...body, afterId: "" }, { afterUpdatedAt: "", afterId: "order_1", limit: "2", salesChannelId: "sc_01SYNTHETIC" }, { ...body, afterUpdatedAt: "2026-12-06" }, { ...body, extra: "x" }, { ...body, salesChannelId: "" }, { ...body, salesChannelId: "sc_x' OR 1=1" }, { afterUpdatedAt: "", afterId: "", limit: "2" }]) {
       let status = 404;
       try { status = (await call(changedOrders, { url, body: bad, headers: { "x-vynvori-service": service.sign(url, bad as Record<string, string>) }, scope })).status; } catch { /* unsignable is refused too */ }
       assert.equal(status, 404, JSON.stringify(bad));
     }
     assert.equal((await call(changedOrders, { url, body, headers: { "x-vynvori-service": service.sign(url, { ...body, limit: "3" }) }, scope })).status, 404, "the page size is proof-bound");
+    assert.equal((await call(changedOrders, { url, body, headers: { "x-vynvori-service": service.sign(url, { ...body, salesChannelId: "sc_01OTHERBRAND" }) }, scope })).status, 404, "the sales channel is proof-bound");
     assert.equal(calls.length, before, "no refusal queried");
     const broken = await call(changedOrders, { url, body, headers: { "x-vynvori-service": service.sign(url, body) }, scope: { __pg_connection__: { raw: async () => ({ rows: [{ id: "cus_1", updated_ms: new Date() }] }) } } });
     assert.equal(broken.status, 503, "a row that is not an order id is unavailable, never forwarded");

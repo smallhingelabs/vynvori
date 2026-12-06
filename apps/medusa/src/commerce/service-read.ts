@@ -31,12 +31,28 @@ export function serviceReadSettings(env: Env): ServiceReadSettings | null {
       if (key.length !== 32 || key.toString("base64") !== value) throw new Error();
       keys[keyName] = key;
     }
-    // A service key must never equal a user-bridge key: a leaked user-bridge key must not read orders.
-    const bridge: unknown = env.M1B_BRIDGE_PROOF_KEYS_JSON ? JSON.parse(env.M1B_BRIDGE_PROOF_KEYS_JSON) : {};
-    const serviceValues = Object.values(supplied as Record<string, string>);
-    if (bridge && typeof bridge === "object" && Object.values(bridge as Record<string, unknown>).some(value => serviceValues.includes(value as string))) throw new Error();
+    // A service key must never equal a user-bridge key or an event-signing key (security review MEDIUM-3): a leaked key of
+    // either kind must not read orders. Compared as decoded bytes, so another encoding of the same key is refused too.
+    const otherKeys = otherKeyBytes(env);
+    if (Object.values(keys).some(key => otherKeys.has(Buffer.from(key).toString("hex")))) throw new Error();
     return Object.freeze({ origin: origin.origin, projectId, proof: serviceReadProof({ origin: origin.origin, projectId, keyId, keys }) });
   } catch { throw new Error("Invalid service read configuration"); }
+}
+
+/**
+ * Hex of every user-bridge key (`M1B_BRIDGE_PROOF_KEYS_JSON`, `{"<id>": "<base64>"}`) and every event-signing key
+ * (`M4_EVENT_SIGNING_KEYS_JSON`, `{"signingKeyId", "keys": {"<id>": "<base64url>"}}`). Node's base64 decoder reads both
+ * alphabets. A value that is set but does not parse throws: the overlap check never passes on a ring it could not read.
+ */
+function otherKeyBytes(env: Env): Set<string> {
+  const out = new Set<string>();
+  const add = (values: unknown) => {
+    if (!values || typeof values !== "object" || Array.isArray(values)) throw new Error();
+    for (const value of Object.values(values as Record<string, unknown>)) if (typeof value === "string") out.add(Buffer.from(value, "base64").toString("hex"));
+  };
+  if (env.M1B_BRIDGE_PROOF_KEYS_JSON) add(JSON.parse(env.M1B_BRIDGE_PROOF_KEYS_JSON));
+  if (env.M4_EVENT_SIGNING_KEYS_JSON) add((JSON.parse(env.M4_EVENT_SIGNING_KEYS_JSON) as { keys?: unknown } | null)?.keys);
+  return out;
 }
 
 const ID = /^[A-Za-z0-9_]{1,128}$/;

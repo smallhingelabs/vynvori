@@ -265,5 +265,5 @@ if (failure) throw failure;
   await fs.writeFile(path.join(evidence, "facts.json"), JSON.stringify(facts, null, 1));
   console.log(`S9 facts recorded: ${facts.filter(f => f.name.startsWith("s9.")).length}`);
   if (s9Failure) throw s9Failure;
-  assert.ok(facts.filter(f => f.name.startsWith("s9.")).length >= 9, "every S9 fact ran");
+  assert.ok(facts.filter(f => f.name.startsWith("s9.")).length >= 11, "every S9 fact ran");
 }

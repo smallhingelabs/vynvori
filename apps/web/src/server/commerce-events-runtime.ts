@@ -64,18 +64,26 @@ export function parseReceiverConfig(env: Env): ReceiverConfig | undefined {
 
 /**
  * `M4_MEDUSA_SERVICE_PROOF_KEYS_JSON` (`{"<id>": "<base64, 32 bytes>"}`, one or two keys, the bridge's encoding) and
- * `M4_MEDUSA_SERVICE_PROOF_KEY_ID`. A service key equal to any user-bridge key is refused: a leaked bridge key must not read orders.
+ * `M4_MEDUSA_SERVICE_PROOF_KEY_ID`. A service key equal to any user-bridge or event-signing key is refused: a leaked key must not read orders.
  */
 export function parseServiceProofKeys(env: Env): { proofKeyId: string; proofKeys: Record<string, Uint8Array> } | undefined {
   const supplied = record(env.M4_MEDUSA_SERVICE_PROOF_KEYS_JSON), proofKeyId = env.M4_MEDUSA_SERVICE_PROOF_KEY_ID;
   if (!supplied || !proofKeyId || !KEY_ID.test(proofKeyId) || Object.keys(supplied).length < 1 || Object.keys(supplied).length > 2) return undefined;
-  const bridge = record(env.M1B_BRIDGE_PROOF_KEYS_JSON) ?? {};
-  const bridgeValues = new Set(Object.values(bridge).filter((value): value is string => typeof value === "string"));
+  // Security review MEDIUM-3: compared as decoded bytes (both base64 alphabets), against the bridge ring AND the event ring.
+  // A ring that is set but does not parse refuses the service keys: the overlap check never passes on a ring it could not read.
+  const otherKeys = new Set<string>();
+  const addKeys = (values: unknown): boolean => {
+    if (!values || typeof values !== "object" || Array.isArray(values)) return false;
+    for (const value of Object.values(values as Record<string, unknown>)) if (typeof value === "string") otherKeys.add(Buffer.from(value, "base64").toString("hex"));
+    return true;
+  };
+  if (env.M1B_BRIDGE_PROOF_KEYS_JSON && !addKeys(record(env.M1B_BRIDGE_PROOF_KEYS_JSON))) return undefined;
+  if (env.M4_EVENT_SIGNING_KEYS_JSON && !addKeys(record(env.M4_EVENT_SIGNING_KEYS_JSON)?.keys)) return undefined;
   const proofKeys: Record<string, Uint8Array> = Object.create(null);
   for (const [id, value] of Object.entries(supplied)) {
-    if (!KEY_ID.test(id) || typeof value !== "string" || bridgeValues.has(value)) return undefined;
+    if (!KEY_ID.test(id) || typeof value !== "string") return undefined;
     const key = Buffer.from(value, "base64");
-    if (key.length !== 32 || key.toString("base64") !== value) return undefined;
+    if (key.length !== 32 || key.toString("base64") !== value || otherKeys.has(key.toString("hex"))) return undefined;
     proofKeys[id] = key;
   }
   return Object.hasOwn(proofKeys, proofKeyId) ? { proofKeyId, proofKeys } : undefined;
@@ -133,7 +141,7 @@ export function commerceEventsSetup(env: Env, inject?: { pool: CommercePool; ser
     pool = identity.pool as unknown as CommercePool; serviceIdentity = transport.serviceIdentity; deployment = "staging";
   }
   const pageSize = wholeNumber(env, "M4_RECONCILE_PAGE_SIZE", PAGE_CEILING);
-  const medusa = serviceMedusaClient({ deployment, origin, projectId, ...keys, pageSize: pageSize ?? null }, serviceIdentity);
+  const medusa = serviceMedusaClient({ deployment, origin, projectId, ...keys, pageSize: pageSize ?? null, salesChannelId: ingestConfig.medusaSalesChannelId }, serviceIdentity);
   const ingest: IngestDeps = Object.freeze({ medusa, store: intakeStore(pool, projectId), config: ingestConfig, now: () => new Date() });
   return Object.freeze({ ingest, medusa, pool, receiver: parseReceiverConfig(env), pageSize });
 }

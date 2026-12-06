@@ -58,7 +58,7 @@ exports.default = async function ({ container }) {
   await drain();
   const orderId = (await flows.completeCartWorkflow(container).run({ input: { id: cart.id } })).result.id;
   const placed = await drain();
-  const updatedMs = async () => (await knex.raw(changedRoute.CHANGED_FIRST_SQL, [100000])).rows.find(r => r.id === orderId)?.updated_ms;
+  const updatedMs = async () => (await knex.raw(changedRoute.CHANGED_FIRST_SQL, [s.channel.id, 100000])).rows.find(r => r.id === orderId)?.updated_ms;
   const rowUpdated = async () => String((await knex.raw('SELECT updated_at FROM "order" WHERE id = ?', [orderId])).rows[0].updated_at.toISOString());
   const beforeCapture = await updatedMs(), rowBefore = await rowUpdated();
   const payment = (await query.graph({ entity: "order", filters: { id: orderId }, fields: ["payment_collections.payments.id"] })).data[0].payment_collections[0].payments[0];
@@ -114,23 +114,37 @@ exports.default = async function ({ container }) {
   // 5. Changed orders: the real SQL pages by (millisecond, id) with no repeat and no skip, and includes the new order.
   const changedUrl = "/vynvori/internal/orders/changed";
   const page = async (after, limit) => {
-    const b = { afterUpdatedAt: after?.updatedAt ?? "", afterId: after?.orderId ?? "", limit: String(limit) };
+    const b = { afterUpdatedAt: after?.updatedAt ?? "", afterId: after?.orderId ?? "", limit: String(limit), salesChannelId: s.channel.id };
     const r = await call(changedRoute.POST, { url: changedUrl, body: b, headers: { "x-vynvori-service": service.sign(changedUrl, b) }, scope: container });
     assert.equal(r.status, 200); return r.body;
   };
   const seen = []; let after = null, pages = 0;
   for (;;) { const p = await page(after, 2); pages++; seen.push(...p.orders); if (!p.hasMore) break; after = p.orders.at(-1); assert.ok(pages < 10000); }
   assert.equal(new Set(seen.map(o => o.orderId)).size, seen.length, "no order is returned twice");
-  const all = (await knex.raw(changedRoute.CHANGED_FIRST_SQL, [100000])).rows.length;
+  const all = (await knex.raw(changedRoute.CHANGED_FIRST_SQL, [s.channel.id, 100000])).rows.length;
   // The cancel below adds a refund: the order must come back after the cursor that has already passed it.
   assert.equal(seen.length, all, "no order is skipped");
   assert.ok(seen.some(o => o.orderId === orderId));
   const tail = await page(seen.at(-1), 2);
   assert.deepEqual(tail, { orders: [], hasMore: false }, "past the last order the page is empty: the reconciler cannot stall on its own row");
   fact("s9.changed_orders_cursor_exact", { pages, orders: seen.length, duplicates: 0, skipped: 0 });
+  const otherChannel = { afterUpdatedAt: "", afterId: "", limit: "500", salesChannelId: "sc_01SYNTHETICOTHERBRAND" };
+  const foreign = await call(changedRoute.POST, { url: changedUrl, body: otherChannel, headers: { "x-vynvori-service": service.sign(changedUrl, otherChannel) }, scope: container });
+  assert.equal(foreign.status, 200);
+  assert.ok(!foreign.body.orders.some(o => o.orderId === orderId), "another sales channel never lists this deploy's order");
+  fact("s9.changed_orders_channel_scoped", { foreignChannelSeesOrder: false });
 
   // 6. Cancel with the captured payment: refund and cancel hints name the order; the read shows the refund and the cancel.
+  // A transaction left open from before the cancel holds the horizon: the refund's activity is not listed until it ends.
+  let releaseHeld; const heldDone = new Promise(resolve => { releaseHeld = resolve; });
+  let heldReady; const ready = new Promise(resolve => { heldReady = resolve; });
+  const held = knex.transaction(async trx => { await trx.raw("select 1"); heldReady(); await heldDone; });
+  await ready;
   await flows.cancelOrderWorkflow(container).run({ input: { order_id: orderId } });
+  const whileHeld = await page(seen.at(-1), 2);
+  releaseHeld(); await held;
+  assert.deepEqual(whileHeld, { orders: [], hasMore: false }, "activity newer than an open transaction waits for a later page");
+  fact("s9.changed_orders_horizon_holds", { listedWhileOlderTransactionOpen: false });
   const canceled = await drain();
   assert.deepEqual(names(canceled), ["order.canceled", "payment.refund.created"]);
   posts.length = 0;
