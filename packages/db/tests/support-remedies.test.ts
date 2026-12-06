@@ -448,7 +448,9 @@ test("SA8 remedy authority and dry runs under support 0007 with dedicated non-su
       const after = await customerRemedyStatus(runtime, owner, c.caseId);
       assert.ok(after.ok && after.status.state === "approved" && after.status.remedyKind === "credit_adjustment" && after.status.originalPackageRemainsClosed === true && after.status.customerNoticeStatus === "not_sent", JSON.stringify(after));
       const text = JSON.stringify(after);
-      for (const secret of [decisionId, staff.fin, "consent-1", "notice-1", "final-1", "pkg-1", "11", "pol-1", "terms-ok", "scope-", "key-"]) assert.ok(!text.includes(secret), "leak: " + secret);
+      for (const secret of [decisionId, staff.fin, "consent-1", "notice-1", "final-1", "pkg-1", "pol-1", "terms-ok", "scope-", "key-"]) assert.ok(!text.includes(secret), "leak: " + secret);
+      // The credit units (11) must not appear as a value. A bare substring check also matches inside the random case-reference UUID (about one run in eight), so it must not touch hex digits.
+      assert.ok(!/(?<![0-9a-fA-F])11(?![0-9a-fA-F])/.test(text), "leak: credit units");
       assert.deepEqual(await customerRemedyStatus(runtime, staff.fin2, c.caseId), { ok: false, code: "NOT_FOUND" }, "a foreign case");
       assert.deepEqual(await customerRemedyStatus(runtime, owner, randomUUID()), { ok: false, code: "NOT_FOUND" });
       const view = await readRemedyForStaff(runtime, { actorProfileId: staff.fin, caseId: c.caseId, storefrontId: STORE });
