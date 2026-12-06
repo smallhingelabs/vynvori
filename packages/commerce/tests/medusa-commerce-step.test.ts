@@ -173,3 +173,38 @@ test("M4 S11b: the delivery-options answer is checked field by field; one bad op
   const missing = await fixture((_req, res) => send(res, 404, { error: { code: "NOT_FOUND" } }));
   try { await assert.rejects(missing.run(request), refuses("NOT_FOUND")); } finally { await missing.close(); }
 });
+
+test("M4 S11b-2: the summary answer is checked field by field; one bad figure or line fails it, never a reshaped total", async () => {
+  const request: CommerceStepRequest = { step: "summary", publishableKey: PK, cartId: "cart_SYN1", input: {} };
+  const line = { lineId: "cali_SYN1", quoteId: "00000000-0000-4000-8000-0000000000a1" };
+  const ok = { cartId: "cart_SYN1", currencyCode: "usd", itemTotalMinor: 2644, shippingTotalMinor: 2500, taxTotalMinor: 0, totalMinor: 5144, lines: [line] };
+  const summary = { currencyCode: "usd", itemTotalMinor: 2644, shippingTotalMinor: 2500, taxTotalMinor: 0, totalMinor: 5144, lines: [line] };
+  const cases: [unknown, unknown][] = [
+    [ok, { cartId: "cart_SYN1", summary }],
+    [{ ...ok, lines: [{ lineId: "cali_SYN2", quoteId: null }] }, { cartId: "cart_SYN1", summary: { ...summary, lines: [{ lineId: "cali_SYN2", quoteId: null }] } }],
+    [{ ...ok, email: "x@synthetic.invalid" }, "UNAVAILABLE"],
+    [{ ...ok, cartId: "cart_OTHER" }, "UNAVAILABLE"],
+    [{ ...ok, currencyCode: "USD" }, "UNAVAILABLE"],
+    [{ ...ok, totalMinor: 51.44 }, "UNAVAILABLE"],
+    [{ ...ok, totalMinor: -1 }, "UNAVAILABLE"],
+    [{ ...ok, taxTotalMinor: "0" }, "UNAVAILABLE"],
+    [{ ...ok, lines: "x" }, "UNAVAILABLE"],
+    [{ ...ok, lines: [{ ...line, unitPrice: 1 }] }, "UNAVAILABLE"],
+    [{ ...ok, lines: [{ ...line, lineId: "line_1" }] }, "UNAVAILABLE"],
+    [{ ...ok, lines: [{ ...line, quoteId: "not-a-uuid" }] }, "UNAVAILABLE"],
+    [{ ...ok, lines: [line, line] }, "UNAVAILABLE"],
+    [{ ...ok, lines: [line, { lineId: "cali_SYN9", quoteId: line.quoteId }] }, "UNAVAILABLE"],
+    [{ ...ok, lines: Array.from({ length: 51 }, (_, i) => ({ lineId: `cali_SYN${i}`, quoteId: null })) }, "UNAVAILABLE"],
+  ];
+  for (const [reply, expected] of cases) {
+    const f = await fixture((_req, res) => send(res, 200, reply));
+    try {
+      if (typeof expected === "string") await assert.rejects(f.run(request), refuses(expected), JSON.stringify(reply).slice(0, 200));
+      else assert.deepEqual(JSON.parse(JSON.stringify(await f.run(request))), expected, JSON.stringify(reply));
+      assert.equal(f.seen[0]!.url, "/store/vynvori/carts/cart_SYN1/summary");
+      assert.deepEqual(Object.keys(f.seen[0]!.body).sort(), ["authIdentityId", "customerId"], "only the actor travels");
+    } finally { await f.close(); }
+  }
+  const closed = await fixture((_req, res) => send(res, 409, { error: { code: "CART_NOT_OPEN" } }));
+  try { await assert.rejects(closed.run(request), refuses("CART_NOT_OPEN")); } finally { await closed.close(); }
+});

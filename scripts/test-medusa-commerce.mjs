@@ -318,3 +318,11 @@ if (failure) throw failure;
   console.log(`S11c facts recorded: ${facts.filter(f => f.name.startsWith("s11c.")).length}`);
   assert.ok(facts.filter(f => f.name.startsWith("s11c.")).length >= 3, "every S11c fact ran");
 }
+
+// 12. M4 S11b-2 (ADR-0030 D15). Append-only section under Root's S11b grant (2026-12-06 18:35Z) and the summary-step approval
+//     (19:09Z). The cart summary is read in the section 6 probe (p7) through the summary route's own mapping over Medusa's cart, and
+//     its total is the one that completion then accepts; this section asserts that fact was printed there. No new process or state.
+{
+  console.log(`S11b-2 facts recorded: ${facts.filter(f => f.name.startsWith("s11b2.")).length}`);
+  assert.ok(facts.filter(f => f.name.startsWith("s11b2.")).length >= 1, "every S11b-2 fact ran");
+}

@@ -1,13 +1,15 @@
 "use client";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Tee } from "@/components/home/tee";
 import { Button } from "@/components/ui/button";
 import {
-  BAG_STORAGE_KEY, deriveCartState, formatMoney, parseBag, shortVersion,
+  BAG_STORAGE_KEY, EMPTY_BAG, deriveCartState, formatMoney, parseBag, shortVersion,
   type Bag, type BagLine, type CartCapabilities, type CartState, type Tender,
 } from "./cart-model";
 import { PaymentPanel, usePayment, type PaymentControl } from "./payment-panel";
+import type { CartSummary } from "./cart-flow";
+import { DeliveryPanel, summaryMoney, useCheckoutFlow, type CheckoutFlow } from "./delivery-panel";
 
 /**
  * M4 S11 open-gate cart (plan S11). Rendered only when the D14 gate is open (the page decides on the server); with the gate closed
@@ -44,24 +46,29 @@ function Line({ line, expired, priced }: { line: BagLine; expired: boolean; pric
   </li>;
 }
 
-function Summary({ state, onTender, tender, payment }: { state: CartState; tender: Tender | null; onTender: (tender: Tender) => void; payment: PaymentControl | null }) {
+function Summary({ state, onTender, tender, payment, flow = null }: { state: CartState; tender: Tender | null; onTender: (tender: Tender) => void; payment: PaymentControl | null; flow?: CheckoutFlow | null }) {
   const ready = state.kind === "ready" ? state : null;
   // A choice counts only while the server still offers it.
   const chosen = ready && tender !== null && ready.tenders.includes(tender) ? tender : null;
   const reason = !ready ? "Checkout is not available for this bag yet."
     : ready.checkout === "no_delivery" ? "Delivery options for your region are not set up yet."
     : ready.checkout === "no_tender" ? "Payment methods are not set up yet."
-    : chosen === null ? "Choose how to pay." : null;
+    : chosen === null ? "Choose how to pay."
+    : flow && flow.phase.kind !== "confirm" ? "Set your delivery to see the total." : null;
   // Payments P5b-1: the button acts only on a confirmed ctokens figure set the server gave, and only once per attempt.
   const live = reason === null && payment !== null && payment.payable;
   const pending = payment?.phase.kind === "paying" || payment?.phase.kind === "checking";
+  // M4 S11b-2: figures shown here come only from the server's cart summary. Delivery, taxes and the total show once delivery is set.
+  const summary: CartSummary | null = ready && flow && (flow.phase.kind === "delivery" || flow.phase.kind === "saving_delivery" || flow.phase.kind === "confirm") ? flow.phase.summary : null;
+  const money = summary ? summaryMoney(summary) : null;
+  const confirmed = ready !== null && flow?.phase.kind === "confirm";
   return <aside className="bag-sum" aria-labelledby="bag-sum">
     <h2 className="meta" id="bag-sum">Summary</h2>
     <dl className="bag-rows">
-      <div><dt>Subtotal</dt><dd>{ready?.subtotal ? formatMoney(ready.subtotal) : <Slot>price</Slot>}</dd></div>
-      <div><dt>Delivery</dt><dd><Slot>rate and estimate</Slot></dd></div>
-      <div><dt>Duties and taxes</dt><dd><Slot>wording to come</Slot></dd></div>
-      <div className="bag-total"><dt>Total</dt><dd><Slot>total</Slot></dd></div>
+      <div><dt>Subtotal</dt><dd>{money ? formatMoney(money.items) : ready?.subtotal ? formatMoney(ready.subtotal) : <Slot>price</Slot>}</dd></div>
+      <div><dt>Delivery</dt><dd>{confirmed ? formatMoney(money!.delivery) : <Slot>rate and estimate</Slot>}</dd></div>
+      <div><dt>Duties and taxes</dt><dd>{confirmed ? formatMoney(money!.taxes) : <Slot>wording to come</Slot>}</dd></div>
+      <div className="bag-total"><dt>Total</dt><dd>{confirmed ? formatMoney(money!.total) : <Slot>total</Slot>}</dd></div>
     </dl>
     {ready && ready.sandbox && <p className="meta bag-note">Sandbox checkout: a test payment only. No real money moves.</p>}
     {ready && ready.tenders.length > 0
@@ -70,6 +77,7 @@ function Summary({ state, onTender, tender, payment }: { state: CartState; tende
         {ready.tenders.map(option => <label key={option}><input type="radio" name="tender" value={option} checked={chosen === option} onChange={() => onTender(option)} /> {TENDER_LABEL[option]}</label>)}
       </fieldset>
       : <p className="meta bag-note">Pay with: <Slot>payment methods</Slot></p>}
+    {ready && ready.checkout === "allowed" && flow && <DeliveryPanel flow={flow} tenderChosen={chosen !== null} />}
     {payment && <PaymentPanel phase={payment.phase} onCheckAgain={payment.checkAgain} />}
     {/* aria-disabled, not disabled: the button stays in the tab order and announces why it does nothing. */}
     {live && payment.phase.kind === "ctokens_ready"
@@ -81,7 +89,7 @@ function Summary({ state, onTender, tender, payment }: { state: CartState; tende
 }
 
 /** Presentational: one derived state, no network. Exported for the component-state tests. */
-export function CartStateView({ state, tender = null, onTender = () => {}, onRetry, payment = null }: { state: CartState; tender?: Tender | null; onTender?: (tender: Tender) => void; onRetry?: () => void; payment?: PaymentControl | null }) {
+export function CartStateView({ state, tender = null, onTender = () => {}, onRetry, payment = null, flow = null }: { state: CartState; tender?: Tender | null; onTender?: (tender: Tender) => void; flow?: CheckoutFlow | null; onRetry?: () => void; payment?: PaymentControl | null }) {
   if (state.kind === "order_placed") return <section className="bag-page" aria-labelledby="bag-h">
     <div className="bag-head">
       <p className="meta">Bag · order placed</p>
@@ -119,7 +127,7 @@ export function CartStateView({ state, tender = null, onTender = () => {}, onRet
           </div></div>
           : <ul className="bag-line-list">{lines.map(line => <Line key={line.quote.quoteId} line={line} expired={expired.has(line.quote.quoteId)} priced={state.kind === "ready"} />)}</ul>}
       </div>
-      <Summary state={state} tender={tender} onTender={onTender} payment={payment} />
+      <Summary state={state} tender={tender} onTender={onTender} payment={payment} flow={flow} />
     </div>
   </section>;
 }
@@ -158,14 +166,18 @@ export function CartView({ capabilities, storefrontId }: { capabilities: CartCap
     return () => window.clearTimeout(timer);
   }, [bag]);
   const state = bag ? deriveCartState({ bag, capabilities, failure: null, now }) : null;
-  // Payments P5b-1: only a ready bag that may check out, with a server cart and a tender the server offers, reaches payment. The cart
-  // id has no source until M4 wires the bag to the server cart, so today this stays idle.
   const ready = state?.kind === "ready" && state.checkout === "allowed" ? state : null;
+  const chosenTender = ready && tender !== null && ready.tenders.includes(tender) ? tender : null;
+  // M4 S11b-2: the server cart, its lines and its delivery come from the flow; a placed order only from the server's own answer.
+  const [placed, setPlaced] = useState<string | null>(null);
+  const onBag = useCallback((next: Bag) => setBag(next), []);
+  const flow = useCheckoutFlow({ bag: bag ?? EMPTY_BAG, tender: chosenTender, onBag, onPlaced: setPlaced });
+  // Payments P5b-1: payment starts only once delivery is set and the server's totals are read back (flow phase "confirm").
   const payment = usePayment({
-    cartId: ready ? bag!.cartId : null,
+    cartId: ready && flow.phase.kind === "confirm" ? bag!.cartId : null,
     quoteIds: ready ? ready.lines.map(line => line.quote.quoteId) : [],
-    // M4 S11c: the confirmed total (with delivery) comes from the cart summary M4 adds in S11b-2; until then nothing can be paid.
-    total: null,
+    // M4 S11c: the confirmed total is the server cart summary's own total, read after delivery was set (S11b-2).
+    total: ready && flow.phase.kind === "confirm" ? { amountMinor: flow.phase.summary.totalMinor, currency: flow.phase.summary.currencyCode } : null,
     tender: ready && tender !== null && ready.tenders.includes(tender) ? tender : null,
   });
   if (!bag) return <section className="bag-page" aria-labelledby="bag-h" aria-busy="true">
@@ -173,5 +185,6 @@ export function CartView({ capabilities, storefrontId }: { capabilities: CartCap
   </section>;
   // A placed order shows only from the server's own answer to placing it.
   if (payment?.phase.kind === "paid") return <CartStateView state={{ kind: "order_placed", orderId: payment.phase.orderId }} />;
-  return <CartStateView state={state!} tender={tender} onTender={setTender} payment={payment} />;
+  if (placed) return <CartStateView state={{ kind: "order_placed", orderId: placed }} />;
+  return <CartStateView state={state!} tender={tender} onTender={setTender} payment={payment} flow={ready ? flow : null} />;
 }

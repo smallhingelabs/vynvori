@@ -15,6 +15,7 @@ import { ShippingSchema } from "../src/api/store/vynvori/carts/[id]/shipping/rou
 import { assertTenderAllowed, PaymentSessionSchema } from "../src/api/store/vynvori/carts/[id]/payment-session/route";
 import { CompleteSchema, parseQuotes } from "../src/api/store/vynvori/carts/[id]/complete/route";
 import { MAX_SHIPPING_OPTIONS, POST as shippingOptionsPost, ShippingOptionsSchema, shippingOptionViews } from "../src/api/store/vynvori/carts/[id]/shipping-options/route";
+import { CartSummarySchema, cartSummaryView, MAX_SUMMARY_LINES, SUMMARY_FIELDS } from "../src/api/store/vynvori/carts/[id]/summary/route";
 import { CartOrderSchema, orderForCart } from "../src/api/store/vynvori/carts/[id]/order/route";
 
 // SYNTHETIC values only (M4 S6).
@@ -51,11 +52,12 @@ test("config: closed without the marker; exact and complete with it; never defau
 
 test("proof: the S6 steps are signable; anything else is not; both proof copies stay identical", () => {
   for (const path of ["/store/vynvori/carts", "/store/vynvori/carts/cart_01ABC/personalized-lines", "/store/vynvori/carts/cart_1/shipping",
-    "/store/vynvori/carts/cart_1/payment-session", "/store/vynvori/carts/cart_1/ctokens-balance", "/store/vynvori/carts/cart_1/shipping-options", "/store/vynvori/carts/cart_1/complete", "/store/vynvori/carts/cart_1/order", "/auth/customer/tcm/owned"]) assert.equal(isBridgePath(path), true, path);
+    "/store/vynvori/carts/cart_1/payment-session", "/store/vynvori/carts/cart_1/ctokens-balance", "/store/vynvori/carts/cart_1/shipping-options", "/store/vynvori/carts/cart_1/complete", "/store/vynvori/carts/cart_1/order", "/store/vynvori/carts/cart_1/summary", "/auth/customer/tcm/owned"]) assert.equal(isBridgePath(path), true, path);
   for (const path of ["/store/carts", "/store/vynvori/carts/cart_1", "/store/vynvori/carts/cart_1/complete/x", "/store/vynvori/carts/a.b/complete",
     "/store/vynvori/carts//complete", "/store/vynvori/carts/cart_1/line-items", "/store/vynvori/carts?x=1",
     "/store/vynvori/carts/cart_1/orders", "/store/vynvori/carts/cart_1/order/x", "/store/orders",
-    "/store/vynvori/carts/cart_1/shipping-options/x", "/store/vynvori/carts/cart_1/shipping-option", "/store/shipping-options"]) assert.equal(isBridgePath(path), false, path);
+    "/store/vynvori/carts/cart_1/shipping-options/x", "/store/vynvori/carts/cart_1/shipping-option", "/store/shipping-options",
+    "/store/vynvori/carts/cart_1/summary/x", "/store/vynvori/carts/cart_1/summaries"]) assert.equal(isBridgePath(path), false, path);
   const proof = bridgeRequestProof({ origin: "https://synthetic.invalid", projectId: "p", keyId: "k", keys: { k: randomBytes(32) } });
   const body = { authIdentityId: "a", customerId: "c", quote: "{}" }, path = "/store/vynvori/carts/cart_1/personalized-lines";
   const signed = proof.sign(path, body, "tok");
@@ -225,4 +227,30 @@ test("M4 S11b: the real route refuses through commerceStep before Medusa is aske
   assert.deepEqual(await run({ body: { authIdentityId: "authid_SYN", customerId: "cus_SYNA", cartId: "cart_OTHER" } }), { status: 400, code: "INVALID_REQUEST" }, "no field beyond the actor");
   assert.deepEqual(await run({ url: "/store/vynvori/carts/cart_SYN1/shipping-options?x=1" }), { status: 404, code: "NOT_FOUND" }, "no query string");
   assert.equal(workflowReached, 0, "no refusal reached Medusa's list workflow");
+});
+
+test("M4 S11b-2: the cart summary leaves Medusa as currency, four minor totals from raw decimals, and line and quote ids only", () => {
+  assert.equal(CartSummarySchema.safeParse({ authIdentityId: "authid_SYN", customerId: "cus_SYN" }).success, true);
+  assert.equal(CartSummarySchema.safeParse({ authIdentityId: "authid_SYN", customerId: "cus_SYN", cartId: "cart_1" }).success, false);
+  const quoteId = "00000000-0000-4000-8000-0000000000a1";
+  const cart = (over: Record<string, unknown> = {}) => ({
+    id: "cart_SYN1", currency_code: "usd", email: "x@synthetic.invalid", shipping_address: { address_1: "1 Synthetic St" },
+    total: 51.44, raw_total: { value: "51.44000000000000000", precision: 20 }, item_total: 26.44, raw_item_total: { value: "26.44" },
+    shipping_total: 25, raw_shipping_total: { value: "25" }, tax_total: 0, raw_tax_total: { value: "0" },
+    items: [{ id: "cali_SYNB", metadata: { vynvori: "personalized-line.v1", quoteId } }, { id: "cali_SYNA", metadata: { other: 1 } }],
+    ...over,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(cartSummaryView(cart()))), {
+    cartId: "cart_SYN1", currencyCode: "usd", itemTotalMinor: 2644, shippingTotalMinor: 2500, taxTotalMinor: 0, totalMinor: 5144,
+    lines: [{ lineId: "cali_SYNA", quoteId: null }, { lineId: "cali_SYNB", quoteId }],
+  }, "no address, email or metadata leaves; a stock line names no quote; sorted by line id");
+  assert.equal(cartSummaryView(cart({ total: 0.1 + 0.2, raw_total: { value: "0.3" } })).totalMinor, 30, "the raw decimal wins over float noise");
+  assert.equal(cartSummaryView(cart({ raw_total: undefined, total: 51.44 })).totalMinor, 5144, "a plain number is read when no raw value exists");
+  for (const over of [{ currency_code: "USD" }, { total: undefined, raw_total: undefined }, { raw_total: { value: "-1" }, total: -1 }, { tax_total: "x", raw_tax_total: undefined },
+    { items: "x" }, { items: [{ id: "bad id" }] }, { items: Array.from({ length: MAX_SUMMARY_LINES + 1 }, (_, i) => ({ id: `cali_${i}` })) }, { raw_total: { value: "1.001" }, total: 1.001 }])
+    assert.throws(() => cartSummaryView(cart(over)), (error: unknown) => error instanceof CommerceStepError && error.status === 503, JSON.stringify(over));
+  assert.deepEqual(cartSummaryView(cart({ items: [{ id: "cali_SYNC", metadata: { vynvori: "personalized-line.v1", quoteId: "nope" } }] })).lines, [{ lineId: "cali_SYNC", quoteId: null }]);
+  assert.equal(SUMMARY_FIELDS.some(field => /address|email|customer|payment|metadata\.|provider/.test(field)), false, "Query is never asked for PII or provider data");
+  const route = readFileSync(join(import.meta.dirname, "../src/api/store/vynvori/carts/[id]/summary/route.ts"), "utf8");
+  assert.match(route, /commerceStep\(req, res, \{ schema: CartSummarySchema, step: "summary" \}/, "the owner, channel and proof checks of every S6 step run first");
 });

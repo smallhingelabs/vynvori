@@ -535,6 +535,30 @@ Asked by the payments P5b-1 work (#174) through the coordinator on 2026-12-06 18
 - **Security review (fresh context).** No critical or high. MEDIUM-1 payment amount not compared: fixed. LOW-1 float noise: fixed with raw decimals. LOW-2 refused total held under its key: documented and tested. LOW-3 guard scope: recorded. INFO: the probe uses a float total and a fixed currency; acceptable for a sandbox probe.
 - **NOT_RUN locally.** DB-backed suites and the harness (sections 6 and 11) count only from CI.
 
+## S11b-2 addendum (bag to server cart, delivery step, confirmed total, 2026-12-06)
+
+Second half of S11b (Root, 2026-12-06 18:35Z), plus the cart summary step Root approved at 19:09Z under omor's delegated overnight go.
+
+- **Cart summary (server).** New Medusa step `POST /store/vynvori/carts/:id/summary` goes through `commerceStep`, so the owner, channel and proof checks run first. A completed cart is `CART_NOT_OPEN`. It answers `{cartId, currencyCode, itemTotalMinor, shippingTotalMinor, taxTotalMinor, totalMinor, lines: [{lineId, quoteId|null}]}`.
+  - Amounts are minor units read from Medusa's raw decimals, with the same `amountMinor` reader as the S11c completion check. An unreadable figure is UNAVAILABLE.
+  - Query is asked only for totals, line ids and line metadata. No address, email, customer, payment or provider field is requested or returned.
+  - The private bridge re-checks exact keys, whole non-negative amounts, the cart id echo, line and quote id shapes, and no duplicates. One bad field fails the whole answer.
+  - The BFF `GET /api/v1/commerce/carts/:id` grows additively to `{cart: {cartId, summary}}`. `summary` is null once the cart is completed.
+  - The harness's p7 probe proves on real Medusa 2.23.1 that the summary total is Medusa's cart total and is the total completion then accepts. Fact `s11b2.summary_total_is_the_total_completion_accepts`, asserted by append-only harness section 12.
+- **Cart client.** `apps/web/src/lib/commerce/cart-client.ts` is the one commerce cart file allowed to call `fetch` (security-smoke allowlist, Root grant). It is same-origin, with no cache and no redirects. A path guard refuses anything but `/api/auth/csrf` and the `/api/v1/commerce/carts*` routes, and writes carry the double-submit CSRF header and the caller's Idempotency-Key. `apps/web/tests/commerce-delivery.test.ts` pins it.
+- **Flow.** Nothing runs on page load.
+  - "Continue to delivery" makes the owner's cart (one key per action, reused after no answer, so a retry replays instead of making a second cart or line). It then adds each bag line, reads the summary and lists the delivery options. Cart and line ids are written back to the bag.
+  - A cart holding a line the bag does not hold is left alone and a new cart is made, because no step removes a line. A completed cart answers the order it became (S11c read).
+  - "Continue to payment" sends the address, the option and the tender in the existing `/payment` step, then reads the summary again. Only a summary that is still exactly the bag reaches the confirm phase.
+  - The Summary shows that summary's own subtotal, delivery, taxes and total. P5b-1's `usePayment` receives that total as the confirmed total, and S11c re-checks it under the completion lock.
+- **Capabilities.** `shippingReady` is now true wherever the region is configured, because S11b gives delivery options a server source. Tenders stay empty until payments supplies them, so with today's configuration the pay button stays unavailable.
+- **Gaps carried forward.**
+  - Nothing writes the bag yet. Root allocated that to S11d: add to bag on the proof review page.
+  - The country is a two-letter code input, because no client-side country list is approved. Medusa refuses a country outside the region (STEP_REFUSED).
+  - An orphan empty cart can remain if the create answer is lost and the page is reloaded, because the create key lives only in memory.
+  - Delivery estimates stay unset (D15).
+- **Root re-pins after merge:** `medusa-proof.ts`, `medusa-proof-core.ts`, `medusa-private.ts`, `customer-access.ts` (entry `summary`), and `scripts/security-smoke.mjs` if it is pinned.
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.

@@ -58,6 +58,12 @@ function world() {
       calls.push("listShippingOptions"); owned(secret, cartId);
       return { currencyCode: "usd", options: [{ id: "so_SYNFLAT", name: "SYNTHETIC flat", amountMinor: 2500, insufficientInventory: false }] };
     },
+    async readCartSummary(secret, cartId) {
+      calls.push("readCartSummary"); const cart = owned(secret, cartId);
+      if (cart.completed) throw new CommerceBridgeError("CART_NOT_OPEN");
+      return { currencyCode: "usd", itemTotalMinor: 2644, shippingTotalMinor: 2500, taxTotalMinor: 0, totalMinor: 5144,
+        lines: cart.lines.map((quoteId, index) => ({ lineId: "cali_" + (index + 1), quoteId })) };
+    },
     async readCtokensBalance(secret, cartId) { calls.push("readCtokensBalance"); owned(secret, cartId); return { totalCtokens: 3699, balanceCtokens: 5000, afterCtokens: 1301, sufficient: true, withinCaps: true }; },
     async complete(secret, cartId, input) {
       calls.push("complete"); const cart = owned(secret, cartId);
@@ -443,4 +449,24 @@ test("M4 S11b: delivery options are the owner's only, come from Medusa unchanged
   const down = setup({}, { bridge: { ...world().deps.bridge!, async listShippingOptions() { throw new CommerceBridgeError("UNAVAILABLE"); } } });
   const downCart = await cartFor(down.http);
   assert.equal((await down.http.readShippingOptions(call("/x", { session: ALICE_SESSION }), { id: downCart })).status, 503, "Medusa down is unavailable, never an empty list");
+});
+
+test("M4 S11b-2: the cart read carries Medusa's own totals for an open cart, null once completed; never another owner's", async () => {
+  const { http, calls } = setup();
+  const quote = await quoteFor(http), quoteId = quote.body.quote.quoteId as string;
+  const cartId = await cartFor(http);
+  await http.addItem(call("/x", { session: ALICE_SESSION, body: { quoteId } }), { id: cartId });
+  const open = await read(await http.readCart(call("/x", { session: ALICE_SESSION }), { id: cartId }));
+  assert.equal(open.status, 200);
+  assert.deepEqual(open.body, { cart: { cartId, summary: { currencyCode: "usd", itemTotalMinor: 2644, shippingTotalMinor: 2500, taxTotalMinor: 0, totalMinor: 5144, lines: [{ lineId: "cali_1", quoteId }] } } });
+  const bob = await read(await http.readCart(call("/x", { session: BOB_SESSION }), { id: cartId }));
+  assert.deepEqual([bob.status, bob.body.error.code], [404, "COMMERCE_NOT_FOUND"]);
+  assert.equal(calls.filter(c => c === "readCartSummary").length, 1, "another owner's read never reaches the summary step");
+  await paid(http, cartId);
+  assert.equal((await http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([quoteId], open.body.cart.summary.totalMinor) }), { id: cartId })).status, 201, "the summary total is the total checkout accepts");
+  const done = await read(await http.readCart(call("/x", { session: ALICE_SESSION }), { id: cartId }));
+  assert.deepEqual([done.status, done.body], [200, { cart: { cartId, summary: null } }], "a completed cart has no totals to confirm");
+  const down = setup({}, { bridge: { ...world().deps.bridge!, async readCartSummary() { throw new CommerceBridgeError("UNAVAILABLE"); } } });
+  const downCart = await cartFor(down.http);
+  assert.equal((await down.http.readCart(call("/x", { session: ALICE_SESSION }), { id: downCart })).status, 503, "an unreadable total is unavailable, never a cart without one");
 });
