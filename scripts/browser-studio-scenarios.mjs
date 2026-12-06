@@ -106,6 +106,10 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
         page.on("request", request => { if (isPrefetch(request)) prefetches.set(request.url(), request); });
         page.on("requestfinished", request => { prefetches.delete(request.url()); });
         page.on("requestfailed", request => { prefetches.delete(request.url()); });
+        // A document load (a reload or a hard navigation) destroys the old document, and the browser reports nothing for a fetch that document still had
+        // in flight (response 200, no finish event). Those belong to a page that is gone, so they stop counting at the next load. An error such a
+        // cancellation logs is still collected by the console listener above and still fails the run.
+        page.on("domcontentloaded", () => { prefetches.clear(); });
         const settle = async (quietMs = 250, timeoutMs = 10000) => {
           const startedAt = Date.now(), deadline = startedAt + timeoutMs;
           let quietSince = null;
@@ -256,6 +260,8 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
     }
     async function axeScan(page, where) {
       await page.emulateMedia({ reducedMotion: "reduce" });
+      // After a client-side screen change the router swaps the <title> a moment after the body; axe must look at the settled document.
+      await page.waitForFunction(() => document.title.trim().length > 0);
       if ((await page.evaluate(() => typeof window.axe)) === "undefined") await page.addScriptTag({ content: axe });
       const audit = await page.evaluate(async tags => window.axe.run(document, { runOnly: { type: "tag", values: tags } }), AXE_TAGS);
       assert.deepEqual(audit.violations.map(v => ({ state: where, id: v.id, nodes: v.nodes.map(n => n.target) })), [], `axe violations at ${where}`);
