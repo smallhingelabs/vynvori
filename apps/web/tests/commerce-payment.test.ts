@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { canPay, checkoutPhase, ctokensPhase, startPhase } from "../src/components/commerce/payment-model";
-import { ATTEMPT_STORAGE_KEY, checkoutAttempt, dropAttempt, keepAttempt, keptAttempt, readCtokensFigures } from "../src/lib/commerce/checkout-client";
+import { ATTEMPT_STORAGE_KEY, validTotal, checkoutAttempt, dropAttempt, keepAttempt, keptAttempt, readCtokensFigures } from "../src/lib/commerce/checkout-client";
 
 // Payments P5b-1 (ADR-0029 D1, D4, D5; Payments-Plan P5). The payment states come only from the server's answers; "Pay N ctokens"
 // shows only figures that add up; once a checkout was sent, anything but a confirmed order or a before-payment refusal is "checking",
@@ -12,6 +12,7 @@ import { ATTEMPT_STORAGE_KEY, checkoutAttempt, dropAttempt, keepAttempt, keptAtt
 const web = path.resolve(__dirname, "..");
 const FIGURES = { totalCtokens: 3900, balanceCtokens: 10000, afterCtokens: 6100, sufficient: true, withinCaps: true };
 const QUOTE_ID = "0f8e7d6c-5b4a-4321-8fed-cba987654321";
+const TOTAL = { amountMinor: 5400, currency: "usd" };
 
 // ---- model --------------------------------------------------------------------------------------------------------------------
 
@@ -64,6 +65,7 @@ test("payment model: a refusal the server gives before any payment step is defin
   assert.deepEqual(checkoutPhase({ status: 422, body: { error: { code: "COMMERCE_TENDER_UNAVAILABLE" } } }), { kind: "tender_unavailable" });
   for (const code of ["COMMERCE_QUOTE_EXPIRED", "COMMERCE_QUOTE_STALE", "COMMERCE_QUOTE_REJECTED"])
     assert.deepEqual(checkoutPhase({ status: 409, body: { error: { code } } }), { kind: "refused", reason: "quote" });
+  assert.deepEqual(checkoutPhase({ status: 409, body: { error: { code: "COMMERCE_TOTAL_CHANGED" } } }), { kind: "refused", reason: "total" }, "M4 S11c: checked before authorization");
   for (const code of ["COMMERCE_AUTH_REQUIRED", "COMMERCE_REAUTH_REQUIRED", "COMMERCE_COMMERCE_SETUP_REQUIRED"])
     assert.deepEqual(checkoutPhase({ status: 401, body: { error: { code } } }), { kind: "refused", reason: "sign_in" });
   for (const code of ["COMMERCE_FORBIDDEN", "COMMERCE_RATE_LIMITED", "COMMERCE_IDEMPOTENCY_CONFLICT", "COMMERCE_NOT_FOUND", "COMMERCE_INVALID_REQUEST"])
@@ -102,7 +104,7 @@ const csrf = json(200, { csrfToken: "csrf-token-value" });
 
 test("checkout client: the write carries CSRF and an Idempotency-Key, and checking again reuses the key and the body", async () => {
   const fake = fakeFetch([csrf, () => { throw new TypeError("network down"); }, csrf, json(201, { order: { orderId: "order_01ABC" } })]);
-  const attempt = checkoutAttempt("cart_01ABC", [QUOTE_ID], fake.impl, "key-0001-abcdef");
+  const attempt = checkoutAttempt("cart_01ABC", [QUOTE_ID], TOTAL, fake.impl, "key-0001-abcdef");
   assert.equal(attempt.key, "key-0001-abcdef");
   assert.deepEqual(checkoutPhase(await attempt.send()), { kind: "checking" }, "a lost answer is checking");
   assert.deepEqual(checkoutPhase(await attempt.checkAgain()), { kind: "paid", orderId: "order_01ABC" });
@@ -113,7 +115,7 @@ test("checkout client: the write carries CSRF and an Idempotency-Key, and checki
     const headers = write.init.headers as Record<string, string>;
     assert.equal(headers["idempotency-key"], "key-0001-abcdef");
     assert.equal(headers["x-vynvori-csrf"], "csrf-token-value");
-    assert.equal(write.init.body, JSON.stringify({ quoteIds: [QUOTE_ID] }));
+    assert.equal(write.init.body, JSON.stringify({ quoteIds: [QUOTE_ID], expectedTotalMinor: 5400, currencyCode: "usd" }), "the confirmed total rides with every send (M4 S11c)");
     assert.equal(write.init.credentials, "same-origin");
     assert.equal(write.init.redirect, "error");
     assert.equal(write.init.cache, "no-store");
@@ -122,7 +124,7 @@ test("checkout client: the write carries CSRF and an Idempotency-Key, and checki
 });
 
 test("checkout client: a default key is a fresh UUID the server's key pattern accepts", () => {
-  const a = checkoutAttempt("cart_01ABC", [QUOTE_ID], fakeFetch([]).impl), b = checkoutAttempt("cart_01ABC", [QUOTE_ID], fakeFetch([]).impl);
+  const a = checkoutAttempt("cart_01ABC", [QUOTE_ID], TOTAL, fakeFetch([]).impl), b = checkoutAttempt("cart_01ABC", [QUOTE_ID], TOTAL, fakeFetch([]).impl);
   assert.notEqual(a.key, b.key);
   // packages/commerce/src/commerce-http.ts IDEMPOTENCY_KEY
   for (const key of [a.key, b.key]) assert.match(key, /^[A-Za-z0-9._:-]{8,128}$/);
@@ -130,14 +132,14 @@ test("checkout client: a default key is a fresh UUID the server's key pattern ac
 
 test("checkout client: no CSRF token sends nothing and reads as sign-in (nothing charged)", async () => {
   const fake = fakeFetch([json(401, {})]);
-  const answer = await checkoutAttempt("cart_01ABC", [QUOTE_ID], fake.impl).send();
+  const answer = await checkoutAttempt("cart_01ABC", [QUOTE_ID], TOTAL, fake.impl).send();
   assert.deepEqual(checkoutPhase(answer), { kind: "refused", reason: "sign_in" });
   assert.equal(fake.calls.filter(call => call.init.method === "POST").length, 0);
 });
 
 test("checkout client: a re-check without a CSRF token is unknown (checking), not a sign-in refusal", async () => {
   const fake = fakeFetch([() => { throw new TypeError("blip"); }]);
-  const answer = await checkoutAttempt("cart_01ABC", [QUOTE_ID], fake.impl, "key-0001-abcdef").checkAgain();
+  const answer = await checkoutAttempt("cart_01ABC", [QUOTE_ID], TOTAL, fake.impl, "key-0001-abcdef").checkAgain();
   assert.equal(answer, null);
   assert.deepEqual(checkoutPhase(answer, { recheck: true }), { kind: "checking" });
 });
@@ -149,28 +151,49 @@ test("checkout client: a sent attempt survives a reload with the same key, per c
   const before = scope.window;
   scope.window = { sessionStorage };
   try {
-    const sent = checkoutAttempt("cart_01ABC", [QUOTE_ID], fakeFetch([]).impl, "key-0001-abcdef");
+    const sent = checkoutAttempt("cart_01ABC", [QUOTE_ID], TOTAL, fakeFetch([]).impl, "key-0001-abcdef");
     assert.equal(keepAttempt(sent), true);
-    assert.deepEqual(JSON.parse(items.get(ATTEMPT_STORAGE_KEY)!), { cartId: "cart_01ABC", key: "key-0001-abcdef", quoteIds: [QUOTE_ID] });
+    assert.deepEqual(JSON.parse(items.get(ATTEMPT_STORAGE_KEY)!), { cartId: "cart_01ABC", key: "key-0001-abcdef", quoteIds: [QUOTE_ID], total: TOTAL });
     const back = keptAttempt("cart_01ABC", fakeFetch([]).impl);
     assert.equal(back?.key, "key-0001-abcdef");
     assert.deepEqual(back?.quoteIds, [QUOTE_ID]);
+    assert.deepEqual(back?.total, TOTAL, "a restored attempt re-sends the identical body");
     assert.equal(keptAttempt("cart_02OTHER", fakeFetch([]).impl), null, "another cart's attempt is not restored");
     dropAttempt("cart_02OTHER");
     assert.ok(items.has(ATTEMPT_STORAGE_KEY), "dropping another cart leaves this one");
-    for (const bad of ['{"cartId":"cart_01ABC","key":"x","quoteIds":["' + QUOTE_ID + '"]}', '{"cartId":"cart_01ABC","key":"key-0001-abcdef","quoteIds":["../x"]}', "not json"]) {
+    for (const bad of ['{"cartId":"cart_01ABC","key":"x","quoteIds":["' + QUOTE_ID + '"],"total":{"amountMinor":5400,"currency":"usd"}}', '{"cartId":"cart_01ABC","key":"key-0001-abcdef","quoteIds":["../x"],"total":{"amountMinor":5400,"currency":"usd"}}', "not json"]) {
       items.set(ATTEMPT_STORAGE_KEY, bad);
       assert.equal(keptAttempt("cart_01ABC", fakeFetch([]).impl), null, bad);
     }
     items.set(ATTEMPT_STORAGE_KEY, JSON.stringify({ cartId: "cart_01ABC", key: "key-0001-abcdef", quoteIds: [QUOTE_ID] }));
+    assert.equal(keptAttempt("cart_01ABC", fakeFetch([]).impl), null, "an attempt kept without its confirmed total is not restored");
+    items.set(ATTEMPT_STORAGE_KEY, JSON.stringify({ cartId: "cart_01ABC", key: "key-0001-abcdef", quoteIds: [QUOTE_ID], total: TOTAL }));
     dropAttempt("cart_01ABC");
     assert.equal(items.has(ATTEMPT_STORAGE_KEY), false);
   } finally { scope.window = before; }
 });
 
+test("checkout client: the confirmed total has the server's bounds; an invalid one sends nothing", async () => {
+  for (const ok of [{ amountMinor: 0, currency: "usd" }, { amountMinor: 999_999_999_999, currency: "eur" }]) assert.equal(validTotal(ok), true);
+  for (const bad of [null, {}, { amountMinor: -1, currency: "usd" }, { amountMinor: 1.5, currency: "usd" }, { amountMinor: 1e12, currency: "usd" }, { amountMinor: 100, currency: "USD" }, { amountMinor: "100", currency: "usd" }])
+    assert.equal(validTotal(bad), false, JSON.stringify(bad));
+  const fake = fakeFetch([]);
+  assert.equal(await checkoutAttempt("cart_01ABC", [QUOTE_ID], { amountMinor: -1, currency: "usd" }, fake.impl).send(), null);
+  assert.equal(fake.calls.length, 0);
+});
+
+test("checkout client: it calls only the same-origin commerce BFF and the CSRF route (security-smoke allowlist pin)", () => {
+  const source = readFileSync(path.join(web, "src/lib/commerce/checkout-client.ts"), "utf8");
+  const targets = [...source.matchAll(/call\(\s*(`[^`]*`|"[^"]*")/g)].map(match => match[1]);
+  assert.deepEqual(targets.sort(), ['"/api/auth/csrf"', "`/api/v1/commerce/carts/${cartId}/checkout`", "`/api/v1/commerce/carts/${cartId}/ctokens-balance`"]);
+  assert.equal([...source.matchAll(/fetchImpl\(/g)].length, 1, "one network call site, inside call()");
+  assert.doesNotMatch(source, /https?:\/\/|new URL\(|location\./, "no absolute or computed origin");
+  assert.match(source, /credentials: "same-origin", redirect: "error"/);
+});
+
 test("checkout client: a malformed cart id makes no call", async () => {
   const fake = fakeFetch([]);
-  assert.equal(await checkoutAttempt("../admin", [QUOTE_ID], fake.impl).send(), null);
+  assert.equal(await checkoutAttempt("../admin", [QUOTE_ID], TOTAL, fake.impl).send(), null);
   assert.equal(await readCtokensFigures("cart_1/../../x", fake.impl), null);
   assert.equal(fake.calls.length, 0);
 });
@@ -208,9 +231,10 @@ test("PaymentPanel: each phase says what happened; refusals say nothing was char
     { kind: "card_form_pending" }, { kind: "ctokens_loading" }, { kind: "ctokens_ready", figures: FIGURES },
     { kind: "ctokens_insufficient", figures: { totalCtokens: 3900, balanceCtokens: 1000, afterCtokens: -2900, sufficient: false, withinCaps: true } },
     { kind: "ctokens_over_limit" }, { kind: "tender_unavailable" }, { kind: "paying" }, { kind: "checking" }, { kind: "paid", orderId: "order_01ABC" },
-    { kind: "refused", reason: "quote" }, { kind: "refused", reason: "sign_in" }, { kind: "refused", reason: "unavailable" },
+    { kind: "refused", reason: "quote" }, { kind: "refused", reason: "sign_in" }, { kind: "refused", reason: "unavailable" }, { kind: "refused", reason: "total" },
   ], views: [] });
-  const [card, loading, ready, short, over, tender, paying, checking, paid, quote, signIn, unavailable] = panels.map(text);
+  const [card, loading, ready, short, over, tender, paying, checking, paid, quote, signIn, unavailable, total] = panels.map(text);
+  assert.match(total!, /total changed since you confirmed it/);
   assert.match(card!, /Card payment is not connected yet/);
   assert.match(loading!, /Reading your ctokens balance/);
   assert.match(ready!, /This order 3,900 ctokens/); assert.match(ready!, /Your balance 10,000 ctokens/); assert.match(ready!, /After paying 6,100 ctokens/);
@@ -220,7 +244,7 @@ test("PaymentPanel: each phase says what happened; refusals say nothing was char
   assert.match(paying!, /Keep this page open/);
   assert.match(checking!, /We are checking your payment/); assert.match(checking!, /Check again/); assert.doesNotMatch(checking!, /fail|try again|error/i);
   assert.match(paid!, /order_01ABC/);
-  for (const refused of [quote, signIn, unavailable]) assert.match(refused!, /Nothing was charged/);
+  for (const refused of [quote, signIn, unavailable, total]) assert.match(refused!, /Nothing was charged/);
   for (const html of panels) assert.match(html, /role="status"/, "every phase is announced");
 });
 

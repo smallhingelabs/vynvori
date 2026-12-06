@@ -164,6 +164,8 @@ export function CartView({ capabilities, storefrontId }: { capabilities: CartCap
   const payment = usePayment({
     cartId: ready ? bag!.cartId : null,
     quoteIds: ready ? ready.lines.map(line => line.quote.quoteId) : [],
+    // M4 S11c: the confirmed total (with delivery) comes from the cart summary M4 adds in S11b-2; until then nothing can be paid.
+    total: null,
     tender: ready && tender !== null && ready.tenders.includes(tender) ? tender : null,
   });
   if (!bag) return <section className="bag-page" aria-labelledby="bag-h" aria-busy="true">

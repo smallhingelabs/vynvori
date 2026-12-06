@@ -2,8 +2,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { Tender } from "./cart-model";
-import { checkoutAttempt, dropAttempt, keepAttempt, keptAttempt, readCtokensFigures, type CheckoutAttempt } from "@/lib/commerce/checkout-client";
-import { canPay, checkoutPhase, ctokensPhase, startPhase, type PaymentPhase } from "./payment-model";
+import { checkoutAttempt, dropAttempt, keepAttempt, keptAttempt, readCtokensFigures, validTotal, type CheckoutAttempt, type ConfirmedTotal } from "@/lib/commerce/checkout-client";
+import { canPay, checkoutPhase, ctokensPhase, startPhase, type PaymentPhase, type RefusalReason } from "./payment-model";
 
 /**
  * Payments P5b-1 (ADR-0029 D1, D4, D5): the payment step of the open cart. Presentational `PaymentPanel` plus the `usePayment` hook
@@ -15,8 +15,9 @@ import { canPay, checkoutPhase, ctokensPhase, startPhase, type PaymentPhase } fr
  */
 const fmt = (value: number) => new Intl.NumberFormat("en").format(value);
 
-const REFUSED: Record<"quote" | "sign_in" | "unavailable", string> = {
+const REFUSED: Record<RefusalReason, string> = {
   quote: "A price in your bag changed or expired. Nothing was charged. Open your proof again to get a new price.",
+  total: "The total changed since you confirmed it. Nothing was charged. Review your bag and confirm again.",
   sign_in: "Sign in again to pay. Nothing was charged.",
   unavailable: "Payment is not available right now. Nothing was charged.",
 };
@@ -68,7 +69,7 @@ export type PaymentControl = Readonly<{ phase: PaymentPhase; pay: () => void; ch
  *  - Just before the first send the ctokens figures are read again; if the total changed, the new figures are shown and nothing is
  *    sent, so the customer pays only an amount they saw. (The server still re-checks caps at completion.)
  */
-export function usePayment({ cartId, quoteIds, tender, fetchImpl }: { cartId: string | null; quoteIds: readonly string[]; tender: Tender | null; fetchImpl?: typeof fetch }): PaymentControl | null {
+export function usePayment({ cartId, quoteIds, total, tender, fetchImpl }: { cartId: string | null; quoteIds: readonly string[]; total: ConfirmedTotal | null; tender: Tender | null; fetchImpl?: typeof fetch }): PaymentControl | null {
   const [phase, setPhase] = useState<PaymentPhase | null>(null);
   const attempt = useRef<CheckoutAttempt | null>(null);
   const busy = useRef(false);
@@ -99,7 +100,8 @@ export function usePayment({ cartId, quoteIds, tender, fetchImpl }: { cartId: st
         const fresh = await readCtokensFigures(cartId, doFetch);
         const now = fresh ? ctokensPhase(fresh.status, fresh.body) : ({ kind: "refused", reason: "unavailable" } as const);
         if (now.kind !== "ctokens_ready" || now.figures.totalCtokens !== shown.totalCtokens) { setPhase(now); return; }
-        const current = checkoutAttempt(cartId, quoteIds, doFetch);
+        if (!validTotal(total)) { setPhase({ kind: "refused", reason: "unavailable" }); return; }
+        const current = checkoutAttempt(cartId, quoteIds, total, doFetch);
         attempt.current = current; keepAttempt(current);
         const next = checkoutPhase(await current.send());
         if (next.kind === "paid" || next.kind === "refused" || next.kind === "tender_unavailable") {
@@ -109,7 +111,7 @@ export function usePayment({ cartId, quoteIds, tender, fetchImpl }: { cartId: st
         setPhase(next);
       } finally { busy.current = false; }
     })();
-  }, [cartId, quoteIds, resolveFetch, phase]);
+  }, [cartId, quoteIds, total, resolveFetch, phase]);
 
   const checkAgain = useCallback(() => {
     const current = attempt.current;
@@ -125,5 +127,5 @@ export function usePayment({ cartId, quoteIds, tender, fetchImpl }: { cartId: st
   }, [phase]);
 
   if (!phase) return null;
-  return { phase, pay, checkAgain, payable: canPay(phase) && attempt.current === null };
+  return { phase, pay, checkAgain, payable: canPay(phase) && attempt.current === null && validTotal(total) };
 }

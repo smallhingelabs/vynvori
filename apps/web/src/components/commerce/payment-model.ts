@@ -25,7 +25,8 @@ export type PaymentPhase =
   | Readonly<{ kind: "checking" }>
   | Readonly<{ kind: "paid"; orderId: string }>
   /** Refused before any payment step: nothing was charged. `reason` picks the wording. */
-  | Readonly<{ kind: "refused"; reason: "quote" | "sign_in" | "unavailable" }>;
+  | Readonly<{ kind: "refused"; reason: RefusalReason }>;
+export type RefusalReason = "quote" | "total" | "sign_in" | "unavailable";
 
 /** The phase a freshly chosen tender starts in. */
 export const startPhase = (tender: Tender): PaymentPhase => (tender === "card" ? { kind: "card_form_pending" } : { kind: "ctokens_loading" });
@@ -52,8 +53,10 @@ export function ctokensPhase(status: number, body: unknown): PaymentPhase {
 }
 
 /** Codes the checkout route gives before any payment step runs: nothing was charged, so the customer may act on them. */
-const BEFORE_PAYMENT: Readonly<Record<string, "quote" | "sign_in" | "unavailable" | "tender">> = Object.freeze({
+const BEFORE_PAYMENT: Readonly<Record<string, RefusalReason | "tender">> = Object.freeze({
   COMMERCE_TENDER_UNAVAILABLE: "tender",
+  // M4 S11c: the completion `validate` hook compares the confirmed total under the completion lock, before payment authorization.
+  COMMERCE_TOTAL_CHANGED: "total",
   COMMERCE_QUOTE_EXPIRED: "quote", COMMERCE_QUOTE_STALE: "quote", COMMERCE_QUOTE_REJECTED: "quote",
   COMMERCE_AUTH_REQUIRED: "sign_in", COMMERCE_REAUTH_REQUIRED: "sign_in", COMMERCE_COMMERCE_SETUP_REQUIRED: "sign_in",
   COMMERCE_DISABLED: "unavailable", COMMERCE_NOT_CONFIGURED: "unavailable", COMMERCE_INVALID_REQUEST: "unavailable", COMMERCE_FORBIDDEN: "unavailable",
