@@ -326,3 +326,20 @@ if (failure) throw failure;
   console.log(`S11b-2 facts recorded: ${facts.filter(f => f.name.startsWith("s11b2.")).length}`);
   assert.ok(facts.filter(f => f.name.startsWith("s11b2.")).length >= 1, "every S11b-2 fact ran");
 }
+
+// 13. Payments P8 (ADR-0029). Append-only section granted by Root on 2026-12-06 (22:52Z). The payments acceptance facts: both REAL
+//     providers on a copy of the built server, on two brands (synthetic channels fj and ws): vynvori-stripe over an in-process fake
+//     Stripe transport (test mode; no key is real) and ctokens against a fresh fake relics process. Card and ctokens orders, replay,
+//     an open card confirmation, card and ctokens refunds through the operator route, webhook service filtering and one clean
+//     reconcile pass. Every fact is asserted.
+{
+  const { runTenderSurface } = await import("../apps/medusa/tests/payments-surface/tender-harness.mjs");
+  let acceptanceFailure;
+  try { facts.push(...await runTenderSurface({ env, probe: "acceptance-probes.cjs", card: true, onLog: text => { log += text; } })); }
+  catch (error) { acceptanceFailure = error; }
+  await fs.writeFile(path.join(evidence, "runtime.log"), log);
+  await fs.writeFile(path.join(evidence, "facts.json"), JSON.stringify(facts, null, 1));
+  console.log(`Payments acceptance facts recorded: ${facts.filter(f => f.name.startsWith("pay8.")).length}`);
+  if (acceptanceFailure) throw acceptanceFailure;
+  assert.ok(facts.filter(f => f.name.startsWith("pay8.")).length >= 9, "every payments acceptance fact ran");
+}
