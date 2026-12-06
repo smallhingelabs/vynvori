@@ -15,7 +15,7 @@ export async function main(argv, env, load = () => import("../apps/web/src/serve
   try { ({ values } = parseArgs({ args: argv, options: { stream: { type: "string" }, "lease-seconds": { type: "string" }, "max-pages": { type: "string" } }, strict: true })); }
   catch { console.error(usage); return 1; }
   const stream = values.stream, leaseSeconds = whole(values["lease-seconds"], 3600), maxPages = whole(values["max-pages"], 1000);
-  if (typeof stream !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(stream) || leaseSeconds === undefined || maxPages === undefined) { console.error(usage); return 1; }
+  if (typeof stream !== "string" || !/^[a-z][a-z0-9_]{1,40}$/.test(stream) || leaseSeconds === undefined || maxPages === undefined) { console.error(usage); return 1; }
   const runtime = await load(), core = await loadCore();
   let setup;
   try { setup = runtime.commerceEventsSetup(env); } catch { setup = null; }
