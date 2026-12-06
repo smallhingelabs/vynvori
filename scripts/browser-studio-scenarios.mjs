@@ -142,6 +142,9 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
         page.on("request", request => { if (isPrefetch(request)) prefetches.set(request.url(), request); });
         page.on("requestfinished", request => { prefetches.delete(request.url()); });
         page.on("requestfailed", request => { prefetches.delete(request.url()); });
+        // Diagnostic only (CI log): when each `_rsc` fetch started and how a failed one failed.
+        page.on("request", request => { if (isPrefetch(request)) console.log(`[studio-rsc] ${new Date().toISOString()} start ${new URL(request.url()).pathname}`); });
+        page.on("requestfailed", request => { if (isPrefetch(request)) console.log(`[studio-rsc] ${new Date().toISOString()} FAILED ${new URL(request.url()).pathname} ${request.failure()?.errorText ?? ""}`); });
         // A document load (a reload or a hard navigation) destroys the old document, and the browser reports nothing for a fetch that document still had
         // in flight (response 200, no finish event). Those belong to a page that is gone, so they stop counting at the next load. An error such a
         // cancellation logs is still collected by the console listener above and still fails the run.
@@ -221,17 +224,17 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
     async function afterRequest(page, startedBefore) {
       await until(async () => page.api.started > startedBefore, "the control sent its request", 5000);
       await until(async () => page.api.inflight === 0, "the request finished", 8000);
-      await page.settleRsc(200); await ready(page);
+      await page.settleRsc(500); await ready(page);
     }
     const press = async (page, name, index = 0) => {
       const button = page.locator(`button[data-st-action="${name}"]`).nth(index);
       await button.waitFor(); assert.notEqual(await button.getAttribute("aria-disabled"), "true", `${name} is not live`);
-      const before = page.api.started; await button.click(); await afterRequest(page, before);
+      await page.settleRsc(500); const before = page.api.started; await button.click(); await afterRequest(page, before);
     };
     const advance = async page => {
       const button = page.locator('[data-st-sim="advance"]');
       assert.notEqual(await button.getAttribute("aria-disabled"), "true", "nothing is running, so Advance is not live");
-      const before = page.api.started; await button.click(); await afterRequest(page, before);
+      await page.settleRsc(500); const before = page.api.started; await button.click(); await afterRequest(page, before);
     };
     const advanceWhileRunning = async (page, id) => {
       for (let step = 0; step < MAX_STEPS && (await screenId(page)) === id && (await page.locator('[data-st-sim="advance"]').getAttribute("aria-disabled")) !== "true"; step++) await advance(page);
