@@ -1,0 +1,236 @@
+// Payments P4 (ADR-0029 D3, D4, D6, D9): the ctokens payment provider against the fake relics server. No network beyond
+// 127.0.0.1. Every value is SYNTHETIC.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { inspect } from "node:util";
+import { CtokensPaymentDataV1Schema, PAYMENT_DATA_KEY as CONTRACT_DATA_KEY, PAYMENT_FINDING_CODES } from "../../../packages/contracts/src/commerce-payments";
+import CtokensProvider, { CTOKENS_FINDING_CODES, PAYMENT_DATA_KEY, parseCtokensSessionInput, toCtokens } from "../src/modules/ctokens/service";
+import { FakeRelics, SYNTHETIC_ACCOUNT, SYNTHETIC_CLIENT_ID, SYNTHETIC_CLIENT_SECRET, SYNTHETIC_OTHER_ACCOUNT } from "./ctokens/fake-relics";
+
+const ISSUER = "https://portal.example.invalid";
+type Params = Record<string, unknown>;
+
+async function setup(options: Partial<{ maxPerOrder: number; maxPerCustomerPerDay: number }> = {}) {
+  const relics = await new FakeRelics().start();
+  const logs: string[] = [];
+  const provider = new CtokensProvider({ logger: { error: (m: string) => logs.push(m) } }, {
+    relics: { baseUrl: relics.url, clientId: SYNTHETIC_CLIENT_ID, clientSecret: SYNTHETIC_CLIENT_SECRET, timeoutMs: 1_000 },
+    maxPerOrder: options.maxPerOrder ?? 4000, maxPerCustomerPerDay: options.maxPerCustomerPerDay ?? 10_000, portalIssuer: ISSUER,
+  });
+  return { relics, provider, logs };
+}
+
+let n = 0;
+const nextSession = () => { n += 1; return `payses_SYNTHETIC${n}`; };
+const input = (overrides: Params = {}) => ({ schemaVersion: "payments-ctokens-input.v1", brand: "vynvori", issuer: ISSUER, subject: SYNTHETIC_ACCOUNT, spentTodayCtokens: 0, ...overrides });
+// biome-ignore lint/suspicious/noExplicitAny: Medusa's provider return type is loose
+async function initiate(provider: CtokensProvider, overrides: Params = {}, amount: unknown = 36, currency = "usd", extra: Params = {}): Promise<any> {
+  const sessionId = nextSession();
+  return provider.initiatePayment({ amount, currency_code: currency, data: { session_id: sessionId, vynvori: input(overrides), ...extra }, context: { idempotency_key: sessionId } });
+}
+/** Places a hold directly on the fake relics, as another request with the same reference would. */
+async function placeHold(relics: FakeRelics, accountId: string, merchantReference: string, amount = 3600): Promise<string> {
+  const res = await fetch(`${relics.url}/api/relics/payment-authorizations`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ clientId: SYNTHETIC_CLIENT_ID, clientSecret: SYNTHETIC_CLIENT_SECRET, accountId, amount, relicType: "ctokens", merchantReference }) });
+  assert.equal(res.status, 200);
+  return (await res.json()).data.authorizationId;
+}
+
+test("initiate makes no money call, snapshots the rate, and stores the contract's CtokensPaymentDataV1", async () => {
+  const { relics, provider } = await setup();
+  try {
+    const session = await initiate(provider, { brand: "memeskins" }, 36);
+    const stored = session.data[PAYMENT_DATA_KEY];
+    assert.ok(CtokensPaymentDataV1Schema.safeParse(stored).success, JSON.stringify(stored));
+    assert.equal(stored.amountCtokens, 3600);
+    assert.equal(stored.merchantReference, `vyn:${stored.sessionId}:3600`);
+    assert.deepEqual(stored.rate, { relicsPerUnit: 100, unitCurrency: "USD" });
+    assert.equal(session.status, "pending");
+    assert.deepEqual(relics.requests.map(r => r.operation), ["currencies"], "only the public rate is read");
+    assert.equal(relics.debits, 0);
+  } finally { await relics.stop(); }
+});
+
+test("initiate refuses: non-USD, non-Portal issuer, malformed subject, fractional cents, per-order cap, daily cap, unknown keys", async () => {
+  const { relics, provider } = await setup({ maxPerOrder: 4000, maxPerCustomerPerDay: 5000 });
+  try {
+    await assert.rejects(initiate(provider, {}, 36, "eur"), /USD sessions only/);
+    await assert.rejects(initiate(provider, { issuer: "https://other.example.invalid" }), /verified Portal account/);
+    await assert.rejects(initiate(provider, { subject: "0123456789ABCDEF01234567" }), /verified Portal account/);
+    await assert.rejects(initiate(provider, {}, 36.001), /whole number of cents/);
+    await assert.rejects(initiate(provider, {}, 40.01), /per-order cap/);
+    await assert.rejects(initiate(provider, { spentTodayCtokens: 1500 }, 36), /daily cap/);
+    await assert.rejects(initiate(provider, {}, 36, "usd", { capture_method: "manual" }), /did not build/);
+    await assert.rejects(initiate(provider, { forged: true }), /unexpected shape/);
+    await assert.rejects(initiate(provider, { brand: "other" }), /unknown brand/);
+    assert.equal(relics.requests.length, 0, "every refusal happens before any relics call");
+    await initiate(provider, { spentTodayCtokens: 1400 }, 36);
+  } finally { await relics.stop(); }
+});
+
+test("initiate refuses a rate other than 100 per USD", async () => {
+  const { relics, provider } = await setup();
+  try {
+    relics.ctokensRatio = 99;
+    await assert.rejects(initiate(provider), /not 100 per USD/);
+    relics.ctokensRatio = 100;
+    relics.ctokensPayoutCurrency = "EUR";
+    await assert.rejects(initiate(provider), /not 100 per USD/);
+  } finally { await relics.stop(); }
+});
+
+test("authorize holds, verifies, captures and returns captured; a second authorize does not move money again", async () => {
+  const { relics, provider } = await setup();
+  try {
+    const session = await initiate(provider);
+    const result = await provider.authorizePayment({ data: session.data, context: {} });
+    assert.equal(result.status, "captured");
+    const stored = result.data[PAYMENT_DATA_KEY];
+    assert.equal(stored.capturedCtokens, 3600);
+    assert.equal(stored.settlementReference, `vyn:settle:${stored.sessionId}`);
+    assert.ok(CtokensPaymentDataV1Schema.safeParse(stored).success);
+    assert.equal(relics.debits, 1);
+    assert.equal(relics.balances.get(SYNTHETIC_ACCOUNT), 5000 - 3600);
+    assert.equal((await provider.authorizePayment({ data: result.data, context: {} })).status, "captured");
+    assert.equal(relics.debits, 1);
+  } finally { await relics.stop(); }
+});
+
+test("a rate change between initiate and authorize refuses with no hold", async () => {
+  const { relics, provider } = await setup();
+  try {
+    const session = await initiate(provider);
+    relics.ctokensRatio = 50;
+    assert.equal((await provider.authorizePayment({ data: session.data, context: {} })).status, "error");
+    assert.equal(relics.calls("authorize"), 0);
+  } finally { await relics.stop(); }
+});
+
+test("a replayed hold for another account refuses with a finding; a captured replay is never captured again", async () => {
+  const { relics, provider, logs } = await setup();
+  try {
+    relics.balances.set(SYNTHETIC_OTHER_ACCOUNT, 10_000);
+    const session = await initiate(provider);
+    const stored = session.data[PAYMENT_DATA_KEY];
+    await placeHold(relics, SYNTHETIC_OTHER_ACCOUNT, stored.merchantReference);
+    assert.equal((await provider.authorizePayment({ data: session.data, context: {} })).status, "error");
+    assert.ok(logs.some(line => line.includes('"code":"relics_replay_mismatch"') && line.includes(stored.sessionId)));
+    assert.equal(relics.debits, 0, "a mismatched replay is never captured");
+
+    const other = await initiate(provider);
+    assert.equal((await provider.authorizePayment({ data: other.data, context: {} })).status, "captured");
+    // Completing the same session again from its pre-capture data replays a confirmed hold: refused, not re-captured.
+    assert.equal((await provider.authorizePayment({ data: other.data, context: {} })).status, "error");
+    assert.equal(relics.debits, 1);
+    assert.ok(logs.some(line => line.includes(other.data[PAYMENT_DATA_KEY].sessionId) && line.includes("replayed hold is confirmed")));
+  } finally { await relics.stop(); }
+});
+
+test("insufficient funds at authorize refuses; insufficient at capture reverses the hold and refuses", async () => {
+  const { relics, provider } = await setup({ maxPerOrder: 10_000, maxPerCustomerPerDay: 20_000 });
+  try {
+    const big = await initiate(provider, {}, 60);
+    assert.equal((await provider.authorizePayment({ data: big.data, context: {} })).status, "error");
+    assert.equal(relics.calls("capture"), 0);
+
+    const session = await initiate(provider, {}, 36);
+    relics.inject("capture", { status: 400, body: JSON.stringify({ success: false, error: "Insufficient relics to confirm reservation" }) });
+    assert.equal((await provider.authorizePayment({ data: session.data, context: {} })).status, "error");
+    assert.equal(relics.calls("reversal"), 1);
+    assert.equal([...relics.reservations.values()].at(-1)?.status, "released");
+    assert.equal(relics.debits, 0);
+  } finally { await relics.stop(); }
+});
+
+test("a timeout at authorize or capture leaves the session non-authorized with no second call", async () => {
+  const { relics, provider, logs } = await setup();
+  try {
+    const a = await initiate(provider);
+    relics.inject("authorize", { delayMs: 2_500 });
+    assert.equal((await provider.authorizePayment({ data: a.data, context: {} })).status, "pending");
+    assert.equal(relics.calls("authorize"), 1);
+    assert.equal(relics.calls("capture"), 0);
+
+    const b = await initiate(provider);
+    relics.inject("capture", { delayMs: 2_500 });
+    assert.equal((await provider.authorizePayment({ data: b.data, context: {} })).status, "pending");
+    assert.equal(relics.calls("capture"), 1);
+    assert.equal(relics.calls("reversal"), 0, "an unknown capture is never reversed blindly");
+    assert.equal(logs.filter(line => line.includes('"code":"unknown_outcome"')).length, 2);
+  } finally { await relics.stop(); }
+});
+
+test("Medusa write failure after capture: cancelPayment makes exactly one refund with vyn:cancel:<session_id>; an uncaptured hold is reversed", async () => {
+  const { relics, provider } = await setup();
+  try {
+    const session = await initiate(provider);
+    const captured = await provider.authorizePayment({ data: session.data, context: {} });
+    await provider.cancelPayment({ data: captured.data, context: { idempotency_key: "pay_SYNTHETIC" } });
+    const refunds = relics.requests.filter(r => r.operation === "refund");
+    assert.equal(refunds.length, 1);
+    const body = JSON.parse(refunds[0]!.body);
+    assert.equal(body.refundReference, `vyn:cancel:${captured.data[PAYMENT_DATA_KEY].sessionId}`);
+    assert.equal(body.amount, 3600);
+    assert.equal(relics.balances.get(SYNTHETIC_ACCOUNT), 5000);
+
+    const held = await initiate(provider);
+    const stored = held.data[PAYMENT_DATA_KEY];
+    const authorizationId = await placeHold(relics, SYNTHETIC_ACCOUNT, stored.merchantReference);
+    await provider.cancelPayment({ data: { [PAYMENT_DATA_KEY]: { ...stored, authorizationId } }, context: {} });
+    assert.equal(relics.reservations.get(authorizationId)?.status, "released");
+    assert.equal(relics.calls("refund"), 1, "an uncaptured hold is reversed, not refunded");
+  } finally { await relics.stop(); }
+});
+
+test("refunds: partial refunds add up with vyn:refund:<key>; over-refund and paid-out refusals raise findings with no retry", async () => {
+  const { relics, provider, logs } = await setup();
+  try {
+    const session = await initiate(provider);
+    let data = (await provider.authorizePayment({ data: session.data, context: {} })).data;
+    data = (await provider.refundPayment({ amount: 10, data, context: { idempotency_key: "SYNTHETIC_r1" } })).data;
+    data = (await provider.refundPayment({ amount: 5.5, data, context: { idempotency_key: "SYNTHETIC_r2" } })).data;
+    assert.equal(data[PAYMENT_DATA_KEY].refundedCtokens, 1550);
+    const bodies = relics.requests.filter(r => r.operation === "refund").map(r => JSON.parse(r.body));
+    assert.deepEqual(bodies.map(b => [b.refundReference, b.amount]), [["vyn:refund:SYNTHETIC_r1", 1000], ["vyn:refund:SYNTHETIC_r2", 550]]);
+
+    await assert.rejects(provider.refundPayment({ amount: 30, data, context: { idempotency_key: "SYNTHETIC_r3" } }), /refund failed/);
+    assert.ok(logs.some(line => line.includes('"code":"refund_refused"')));
+
+    for (const reservation of relics.reservations.values()) reservation.paidOut = true;
+    const before = relics.calls("refund");
+    await assert.rejects(provider.refundPayment({ amount: 1, data, context: { idempotency_key: "SYNTHETIC_r4" } }), /refund failed/);
+    assert.equal(relics.calls("refund"), before + 1, "no retry");
+    assert.ok(logs.some(line => line.includes('"code":"refund_after_payout"')));
+    await assert.rejects(provider.refundPayment({ amount: 0.001, data, context: { idempotency_key: "SYNTHETIC_r5" } }), /whole number of cents/);
+  } finally { await relics.stop(); }
+});
+
+test("50 concurrent authorizations of one session produce one capture", async () => {
+  const { relics, provider } = await setup();
+  try {
+    const session = await initiate(provider);
+    const results = await Promise.all(Array.from({ length: 50 }, () => provider.authorizePayment({ data: session.data, context: {} })));
+    assert.ok(results.some(r => r.status === "captured"));
+    assert.equal(relics.debits, 1);
+    assert.equal(relics.balances.get(SYNTHETIC_ACCOUNT), 5000 - 3600);
+  } finally { await relics.stop(); }
+});
+
+test("no secret or balance in data, findings or an inspected provider; contract pins hold", async () => {
+  const { relics, provider, logs } = await setup();
+  try {
+    const session = await initiate(provider);
+    relics.inject("authorize", { status: 500, body: "SYNTHETIC upstream" });
+    await provider.authorizePayment({ data: session.data, context: {} });
+    for (const text of [JSON.stringify(session.data), logs.join("\n"), inspect(provider, { depth: 5 }), JSON.stringify(provider)]) {
+      assert.equal(text.includes(SYNTHETIC_CLIENT_SECRET), false);
+      assert.equal(text.includes("5000"), false, "no balance");
+    }
+    assert.equal(PAYMENT_DATA_KEY, CONTRACT_DATA_KEY);
+    for (const code of CTOKENS_FINDING_CODES) assert.ok((PAYMENT_FINDING_CODES as readonly string[]).includes(code), code);
+    assert.equal(toCtokens(36), 3600);
+    assert.equal(toCtokens({ value: "5", precision: 20 }), 500);
+    assert.equal(toCtokens(0.105), undefined);
+    assert.throws(() => parseCtokensSessionInput({ session_id: "payses_x", vynvori: input(), extra: 1 }));
+  } finally { await relics.stop(); }
+});
