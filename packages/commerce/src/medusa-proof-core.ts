@@ -3,7 +3,7 @@ export type BridgePayload = Readonly<Record<string, string>>;
 export type BridgeProofConfig = Readonly<{ origin: string; projectId: string; keyId: string; keys: Readonly<Record<string, Uint8Array>> }>;
 /** Paths a bridge proof may sign: the M1b identity paths and the M4 S6 personalized checkout steps (ADR-0030; founder grant 2026-12-06). */
 const BRIDGE_PATHS = ["/auth/customer/tcm/provision", "/auth/customer/tcm/exchange", "/auth/customer/tcm/owned", "/store/vynvori/carts"];
-const COMMERCE_CART_STEP = /^\/store\/vynvori\/carts\/[A-Za-z0-9_-]{1,128}\/(?:personalized-lines|shipping|payment-session|complete)$/;
+const COMMERCE_CART_STEP = /^\/store\/vynvori\/carts\/[A-Za-z0-9_-]{1,128}\/(?:personalized-lines|shipping|payment-session|ctokens-balance|complete)$/;
 export const isBridgePath = (path: string) => BRIDGE_PATHS.includes(path) || COMMERCE_CART_STEP.test(path);
 function material(config: BridgeProofConfig, path: string, body: BridgePayload, accessToken: string, timestamp: string) {
   if (!isBridgePath(path) || Object.values(body).some(value => typeof value !== "string")) throw new Error("Invalid bridge request");
