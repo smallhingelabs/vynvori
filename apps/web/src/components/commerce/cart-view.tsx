@@ -7,6 +7,7 @@ import {
   BAG_STORAGE_KEY, deriveCartState, formatMoney, parseBag, shortVersion,
   type Bag, type BagLine, type CartCapabilities, type CartState, type Tender,
 } from "./cart-model";
+import { PaymentPanel, usePayment, type PaymentControl } from "./payment-panel";
 
 /**
  * M4 S11 open-gate cart (plan S11). Rendered only when the D14 gate is open (the page decides on the server); with the gate closed
@@ -43,7 +44,7 @@ function Line({ line, expired, priced }: { line: BagLine; expired: boolean; pric
   </li>;
 }
 
-function Summary({ state, onTender, tender }: { state: CartState; tender: Tender | null; onTender: (tender: Tender) => void }) {
+function Summary({ state, onTender, tender, payment }: { state: CartState; tender: Tender | null; onTender: (tender: Tender) => void; payment: PaymentControl | null }) {
   const ready = state.kind === "ready" ? state : null;
   // A choice counts only while the server still offers it.
   const chosen = ready && tender !== null && ready.tenders.includes(tender) ? tender : null;
@@ -51,6 +52,9 @@ function Summary({ state, onTender, tender }: { state: CartState; tender: Tender
     : ready.checkout === "no_delivery" ? "Delivery options for your region are not set up yet."
     : ready.checkout === "no_tender" ? "Payment methods are not set up yet."
     : chosen === null ? "Choose how to pay." : null;
+  // Payments P5b-1: the button acts only on a confirmed ctokens figure set the server gave, and only once per attempt.
+  const live = reason === null && payment !== null && payment.payable;
+  const pending = payment?.phase.kind === "paying" || payment?.phase.kind === "checking";
   return <aside className="bag-sum" aria-labelledby="bag-sum">
     <h2 className="meta" id="bag-sum">Summary</h2>
     <dl className="bag-rows">
@@ -66,15 +70,18 @@ function Summary({ state, onTender, tender }: { state: CartState; tender: Tender
         {ready.tenders.map(option => <label key={option}><input type="radio" name="tender" value={option} checked={chosen === option} onChange={() => onTender(option)} /> {TENDER_LABEL[option]}</label>)}
       </fieldset>
       : <p className="meta bag-note">Pay with: <Slot>payment methods</Slot></p>}
+    {payment && <PaymentPanel phase={payment.phase} onCheckAgain={payment.checkAgain} />}
     {/* aria-disabled, not disabled: the button stays in the tab order and announces why it does nothing. */}
-    <Button aria-disabled="true" aria-describedby="bag-off" onClick={event => event.preventDefault()}>Place order</Button>
-    <p className="meta bag-note" id="bag-off">{reason ?? "Placing an order is not connected yet."}</p>
+    {live && payment.phase.kind === "ctokens_ready"
+      ? <Button onClick={payment.pay}>Pay {new Intl.NumberFormat("en").format(payment.phase.figures.totalCtokens)} ctokens</Button>
+      : <><Button aria-disabled="true" aria-describedby="bag-off" onClick={event => event.preventDefault()}>Place order</Button>
+        <p className="meta bag-note" id="bag-off">{pending ? "Your payment is in progress." : reason ?? "Placing an order is not connected yet."}</p></>}
     <p className="meta bag-note">Every order is checked by a person against your approved proof before it is printed.</p>
   </aside>;
 }
 
 /** Presentational: one derived state, no network. Exported for the component-state tests. */
-export function CartStateView({ state, tender = null, onTender = () => {}, onRetry }: { state: CartState; tender?: Tender | null; onTender?: (tender: Tender) => void; onRetry?: () => void }) {
+export function CartStateView({ state, tender = null, onTender = () => {}, onRetry, payment = null }: { state: CartState; tender?: Tender | null; onTender?: (tender: Tender) => void; onRetry?: () => void; payment?: PaymentControl | null }) {
   if (state.kind === "order_placed") return <section className="bag-page" aria-labelledby="bag-h">
     <div className="bag-head">
       <p className="meta">Bag · order placed</p>
@@ -112,7 +119,7 @@ export function CartStateView({ state, tender = null, onTender = () => {}, onRet
           </div></div>
           : <ul className="bag-line-list">{lines.map(line => <Line key={line.quote.quoteId} line={line} expired={expired.has(line.quote.quoteId)} priced={state.kind === "ready"} />)}</ul>}
       </div>
-      <Summary state={state} tender={tender} onTender={onTender} />
+      <Summary state={state} tender={tender} onTender={onTender} payment={payment} />
     </div>
   </section>;
 }
@@ -150,9 +157,19 @@ export function CartView({ capabilities, storefrontId }: { capabilities: CartCap
     arm();
     return () => window.clearTimeout(timer);
   }, [bag]);
+  const state = bag ? deriveCartState({ bag, capabilities, failure: null, now }) : null;
+  // Payments P5b-1: only a ready bag that may check out, with a server cart and a tender the server offers, reaches payment. The cart
+  // id has no source until M4 wires the bag to the server cart, so today this stays idle.
+  const ready = state?.kind === "ready" && state.checkout === "allowed" ? state : null;
+  const payment = usePayment({
+    cartId: ready ? bag!.cartId : null,
+    quoteIds: ready ? ready.lines.map(line => line.quote.quoteId) : [],
+    tender: ready && tender !== null && ready.tenders.includes(tender) ? tender : null,
+  });
   if (!bag) return <section className="bag-page" aria-labelledby="bag-h" aria-busy="true">
     <div className="bag-head"><p className="meta">Bag</p><h1 className="display d2" id="bag-h">YOUR BAG.</h1><p className="lede">Reading your bag.</p></div>
   </section>;
-  const state = deriveCartState({ bag, capabilities, failure: null, now });
-  return <CartStateView state={state} tender={tender} onTender={setTender} />;
+  // A placed order shows only from the server's own answer to placing it.
+  if (payment?.phase.kind === "paid") return <CartStateView state={{ kind: "order_placed", orderId: payment.phase.orderId }} />;
+  return <CartStateView state={state!} tender={tender} onTender={setTender} payment={payment} />;
 }
