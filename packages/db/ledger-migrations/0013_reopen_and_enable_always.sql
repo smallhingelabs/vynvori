@@ -149,12 +149,13 @@ DECLARE
   not_always integer;
   total integer;
 BEGIN
-  PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
-  FOR t IN SELECT c.oid::pg_catalog.regclass::text AS tbl, g.tgname::text AS name
-             FROM pg_catalog.pg_trigger g JOIN pg_catalog.pg_class c ON c.oid = g.tgrelid
+  -- No set_config here: the runner applies every pending migration in one transaction, and a transaction-local search_path would leak into the next file.
+  -- Every name below is schema-qualified (pg_catalog.*) and the target is built with %I.%I, so the caller's search_path cannot redirect it.
+  FOR t IN SELECT n.nspname::text AS sch, c.relname::text AS tbl, g.tgname::text AS name
+             FROM pg_catalog.pg_trigger g JOIN pg_catalog.pg_class c ON c.oid = g.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             WHERE c.relnamespace = pg_catalog.to_regnamespace('vynvori_ledger') AND NOT g.tgisinternal
             ORDER BY c.relname, g.tgname LOOP
-    EXECUTE pg_catalog.format('ALTER TABLE %s ENABLE ALWAYS TRIGGER %I', t.tbl, t.name);
+    EXECUTE pg_catalog.format('ALTER TABLE %I.%I ENABLE ALWAYS TRIGGER %I', t.sch, t.tbl, t.name);
   END LOOP;
   SELECT pg_catalog.count(*)::integer, pg_catalog.count(*) FILTER (WHERE g.tgenabled <> 'A')::integer INTO total, not_always
     FROM pg_catalog.pg_trigger g JOIN pg_catalog.pg_class c ON c.oid = g.tgrelid

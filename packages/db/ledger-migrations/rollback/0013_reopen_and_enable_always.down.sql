@@ -3,7 +3,9 @@
 -- It refuses while 0013 is not journaled, while a later migration is journaled (roll those back first, in reverse order) and on schema
 -- drift. It is NOT refused by existing ledger data: it changes no row. It restores the body of ledger_package_events_bind() VERBATIM from
 -- 0007_refinement_slots.sql (CREATE OR REPLACE keeps the owner and the ACL) and sets every non-internal trigger of vynvori_ledger back to
--- the default firing mode ('O', ENABLE TRIGGER), the mode 0002 to 0012 created them in. No GRANT; no CASCADE; no DELETE.
+-- the default firing mode ('O', ENABLE TRIGGER), the mode 0002 to 0012 created them in. No GRANT; no CASCADE; no change to any ledger row (its only
+-- DELETE removes its own journal row). It does not compare the current function body with 0013's: a hand-edited body is overwritten, and a trigger an
+-- operator deliberately left disabled ('D') is also set to 'O' (re-armed).
 -- Consequences to know BEFORE running it: (1) a held first final already resolved by `hold_release` and already reopened stays reopened
 -- (history is untouched), but the next such resolution leaves its bundle in closure_pending again (the SA6 F1 lock-out returns); the
 -- TypeScript library of the same release must be rolled back with it, or its reopen call fails with a bare database error; (2) the
@@ -136,11 +138,11 @@ BEGIN
 END
 $fn$;
   -- ---- the default firing mode, as 0002 to 0012 created every trigger ----
-  FOR t IN SELECT c.oid::pg_catalog.regclass::text AS tbl, g.tgname::text AS name
-             FROM pg_catalog.pg_trigger g JOIN pg_catalog.pg_class c ON c.oid = g.tgrelid
+  FOR t IN SELECT n.nspname::text AS sch, c.relname::text AS tbl, g.tgname::text AS name
+             FROM pg_catalog.pg_trigger g JOIN pg_catalog.pg_class c ON c.oid = g.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             WHERE c.relnamespace = pg_catalog.to_regnamespace('vynvori_ledger') AND NOT g.tgisinternal
             ORDER BY c.relname, g.tgname LOOP
-    EXECUTE pg_catalog.format('ALTER TABLE %s ENABLE TRIGGER %I', t.tbl, t.name);
+    EXECUTE pg_catalog.format('ALTER TABLE %I.%I ENABLE TRIGGER %I', t.sch, t.tbl, t.name);
   END LOOP;
   DELETE FROM vynvori_ledger_migrations.applied WHERE file = '0013_reopen_and_enable_always.sql';
 END

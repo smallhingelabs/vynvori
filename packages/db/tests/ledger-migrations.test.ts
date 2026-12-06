@@ -18,7 +18,7 @@ test("ledger plan loads, pins the reviewed SQL and lists 0001 (schema only), 000
 });
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here (the planSha256 argument alone is circular).
-const GOLDEN_PLAN_JSON_SHA256 = "d08a09b83f90af3ed810da7091b4a185de43eb0e97c7372b484f38aaf550409b";
+const GOLDEN_PLAN_JSON_SHA256 = "baf8966a7ca8585c2bc7505098d0474e893199a971c71d751d4d119c8de397e2";
 const GOLDEN_0001_SQL_SHA256 = "a8273f3fac59de2d0c2f1a661a852d22b9a360c9d9c83e672bd7f0d25d74ef4e";
 const GOLDEN_0002_SQL_SHA256 = "28a6d0e3727bf8c8cd20d98586d2f2564cb57df31412cd655c150e720ea2ea82";
 const GOLDEN_0003_SQL_SHA256 = "f32217a8a099728e5956a2166cf6ecc163cb2ea12af4511879fd0e282ba46159";
@@ -31,7 +31,7 @@ const GOLDEN_0009_SQL_SHA256 = "ea59fccf89dfe1abf4e54aa37b098ea776375ed0ff656f09
 const GOLDEN_0010_SQL_SHA256 = "1dd0658e1894db4504835ef8cbc8b24696ae7a793831a01f7bf4158532674df0";
 const GOLDEN_0011_SQL_SHA256 = "2f783f7f9ea06ef50350ead34e0933c993fdd3d945f4a9957df3737e164fe58d";
 const GOLDEN_0012_SQL_SHA256 = "9ee09a89c2cc9f3a43d37dadb1d43f763d9844583a24c680265c854a5f09621f";
-const GOLDEN_0013_SQL_SHA256 = "cef4239b0c66de9e2ea3789623abd92c40356ad0cd88d4e708b49a8a3c20be60";
+const GOLDEN_0013_SQL_SHA256 = "622099842b7db6a21c43a3eeebaa0d7b98a071dafc2336ddba79f116119934c4";
 const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 test("golden digests pin plan.json, 0001, 0002, 0003, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 0012 and 0013 independently of the loader", () => {
   assert.equal(sha(join(planDir, "plan.json")), GOLDEN_PLAN_JSON_SHA256);

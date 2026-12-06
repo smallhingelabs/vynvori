@@ -16,6 +16,6 @@
     { "file": "0010_promo_event_command_kinds.sql", "sha256": "1dd0658e1894db4504835ef8cbc8b24696ae7a793831a01f7bf4158532674df0" },
     { "file": "0011_definer_promo_commands.sql", "sha256": "2f783f7f9ea06ef50350ead34e0933c993fdd3d945f4a9957df3737e164fe58d" },
     { "file": "0012_hold_resolution.sql", "sha256": "9ee09a89c2cc9f3a43d37dadb1d43f763d9844583a24c680265c854a5f09621f" },
-    { "file": "0013_reopen_and_enable_always.sql", "sha256": "cef4239b0c66de9e2ea3789623abd92c40356ad0cd88d4e708b49a8a3c20be60" }
+    { "file": "0013_reopen_and_enable_always.sql", "sha256": "622099842b7db6a21c43a3eeebaa0d7b98a071dafc2336ddba79f116119934c4" }
   ]
 }
