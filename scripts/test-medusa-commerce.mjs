@@ -282,3 +282,18 @@ if (failure) throw failure;
   if (s9Failure) throw s9Failure;
   assert.ok(facts.filter(f => f.name.startsWith("s9.")).length >= 11, "every S9 fact ran");
 }
+
+// 9. Payments P6 (ADR-0029 D10, D5). Append-only section granted by Root on 2026-12-06 (overnight run 2). The reconcile pass,
+//    the operator refund route and the dispute status of the service read, on a copy of the built server with the real ctokens
+//    provider against a fresh fake relics process. Its own synthetic channel and region (country py); every fact is asserted.
+{
+  const { runTenderSurface } = await import("../apps/medusa/tests/payments-surface/tender-harness.mjs");
+  let reconcileFailure;
+  try { facts.push(...await runTenderSurface({ env, probe: "reconcile-probes.cjs", onLog: text => { log += text; } })); }
+  catch (error) { reconcileFailure = error; }
+  await fs.writeFile(path.join(evidence, "runtime.log"), log);
+  await fs.writeFile(path.join(evidence, "facts.json"), JSON.stringify(facts, null, 1));
+  console.log(`Payments reconcile facts recorded: ${facts.filter(f => f.name.startsWith("pay6.")).length}`);
+  if (reconcileFailure) throw reconcileFailure;
+  assert.ok(facts.filter(f => f.name.startsWith("pay6.")).length >= 7, "every reconcile fact ran");
+}
