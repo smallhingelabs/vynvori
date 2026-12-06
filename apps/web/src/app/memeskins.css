@@ -363,6 +363,9 @@ html[data-brand="memeskins"] .nf-fig .ms-tee,html[data-brand="memeskins"] .bag-e
 html[data-brand="memeskins"] .nf-copy .meta { color:var(--ms-graphite); }
 /* The house studio sets an orange label colour for its black page; on paper it is about 3:1. The brand accent is blue (over 6:1). */
 html[data-brand="memeskins"] .st-page { --accent-text:var(--ms-accent); }
+/* The simulation bar of the mock Studio (SM8) takes the catalogue look of the other controls: square, mono, ruled. */
+html[data-brand="memeskins"] .st-sim-bar select,html[data-brand="memeskins"] .st-sim-bar button.button { border-radius:0; font:500 12px/1.2 var(--ms-mono); letter-spacing:.05em; text-transform:uppercase; }
+html[data-brand="memeskins"] .st-sim-bar select { border-color:var(--ms-carbon); background:var(--ms-sheet); }
 
 /* The phone tab bar belongs to the house look; this look keeps every link in the header row instead. */
 @media(max-width:720px) { html[data-brand="memeskins"] body { padding-bottom:0; } }

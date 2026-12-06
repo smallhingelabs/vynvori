@@ -14,6 +14,7 @@ import { AddPersonalizedLineSchema, parseQuote } from "../src/api/store/vynvori/
 import { ShippingSchema } from "../src/api/store/vynvori/carts/[id]/shipping/route";
 import { assertTenderAllowed, PaymentSessionSchema } from "../src/api/store/vynvori/carts/[id]/payment-session/route";
 import { CompleteSchema, parseQuotes } from "../src/api/store/vynvori/carts/[id]/complete/route";
+import { MAX_SHIPPING_OPTIONS, POST as shippingOptionsPost, ShippingOptionsSchema, shippingOptionViews } from "../src/api/store/vynvori/carts/[id]/shipping-options/route";
 
 // SYNTHETIC values only (M4 S6).
 const key = () => randomBytes(32).toString("base64url");
@@ -49,9 +50,10 @@ test("config: closed without the marker; exact and complete with it; never defau
 
 test("proof: the S6 steps are signable; anything else is not; both proof copies stay identical", () => {
   for (const path of ["/store/vynvori/carts", "/store/vynvori/carts/cart_01ABC/personalized-lines", "/store/vynvori/carts/cart_1/shipping",
-    "/store/vynvori/carts/cart_1/payment-session", "/store/vynvori/carts/cart_1/ctokens-balance", "/store/vynvori/carts/cart_1/complete", "/auth/customer/tcm/owned"]) assert.equal(isBridgePath(path), true, path);
+    "/store/vynvori/carts/cart_1/payment-session", "/store/vynvori/carts/cart_1/ctokens-balance", "/store/vynvori/carts/cart_1/shipping-options", "/store/vynvori/carts/cart_1/complete", "/auth/customer/tcm/owned"]) assert.equal(isBridgePath(path), true, path);
   for (const path of ["/store/carts", "/store/vynvori/carts/cart_1", "/store/vynvori/carts/cart_1/complete/x", "/store/vynvori/carts/a.b/complete",
-    "/store/vynvori/carts//complete", "/store/vynvori/carts/cart_1/line-items", "/store/vynvori/carts?x=1"]) assert.equal(isBridgePath(path), false, path);
+    "/store/vynvori/carts//complete", "/store/vynvori/carts/cart_1/line-items", "/store/vynvori/carts?x=1",
+    "/store/vynvori/carts/cart_1/shipping-options/x", "/store/vynvori/carts/cart_1/shipping-option", "/store/shipping-options"]) assert.equal(isBridgePath(path), false, path);
   const proof = bridgeRequestProof({ origin: "https://synthetic.invalid", projectId: "p", keyId: "k", keys: { k: randomBytes(32) } });
   const body = { authIdentityId: "a", customerId: "c", quote: "{}" }, path = "/store/vynvori/carts/cart_1/personalized-lines";
   const signed = proof.sign(path, body, "tok");
@@ -125,4 +127,77 @@ test("errors map to fixed codes and never echo internal detail", () => {
   assert.deepEqual(stepError(new Error("Personalized checkout is not available")), { status: 503, code: "COMMERCE_UNAVAILABLE" });
   assert.deepEqual(stepError(Object.assign(new Error("Shipping option so_1 is not valid for cart_1"), { type: "invalid_data" })), { status: 422, code: "COMMERCE_STEP_REFUSED" });
   assert.deepEqual(stepError(new Error("connection refused 10.0.0.1")), { status: 503, code: "COMMERCE_UNAVAILABLE" });
+});
+
+test("M4 S11b: delivery options are read for the actor only and leave Medusa as id, name, flat minor amount and stock flag", () => {
+  const actor = { authIdentityId: "authid_SYN", customerId: "cus_SYN" };
+  assert.equal(ShippingOptionsSchema.safeParse(actor).success, true);
+  for (const body of [{ ...actor, cartId: "cart_1" }, { ...actor, shippingOptionId: "so_1" }, { authIdentityId: "authid_SYN" }, { ...actor, customerId: 1 }])
+    assert.equal(ShippingOptionsSchema.safeParse(body).success, false, JSON.stringify(body));
+  const medusa = [
+    { id: "so_SYNB", name: "SYNTHETIC flat B", price_type: "flat", amount: 25, insufficient_inventory: false, provider_id: "manual_manual", data: { secret: "x" }, service_zone: { id: "serzo_1" }, prices: [{ amount: 25 }] },
+    { id: "so_SYNA", name: " SYNTHETIC flat A ", price_type: "flat", amount: "12.5", insufficient_inventory: true },
+    { id: "so_SYNC", name: "SYNTHETIC calculated", price_type: "calculated", amount: 9 },
+    { id: "so_SYND", name: "no price", price_type: "flat" },
+    { id: "so_SYNE", name: "bad price", price_type: "flat", amount: Number.NaN },
+    { id: "so_SYNF", name: "negative", price_type: "flat", amount: -1 },
+    { id: "so_SYNG", name: "too precise", price_type: "flat", amount: 1.234 },
+    { id: "bad id", name: "bad id", price_type: "flat", amount: 1 },
+    { id: "so_SYNH", name: "ctl\u0007", price_type: "flat", amount: 1 },
+    { id: "so_SYNB", name: "duplicate", price_type: "flat", amount: 1 },
+    { id: "so_SYNJ", name: "tax inclusive", price_type: "flat", amount: 3, is_tax_inclusive: true },
+    { id: "so_SYNK", name: "bidi \u202espoof", price_type: "flat", amount: 3 },
+    { id: "so_SYNL", name: "zero\u200bwidth", price_type: "flat", amount: 3 },
+    { id: "so_SYNM", name: "c1\u0085ctl", price_type: "flat", amount: 3 },
+    null, "so_SYNI",
+  ];
+  const views = shippingOptionViews(medusa, "usd");
+  assert.deepEqual(JSON.parse(JSON.stringify(views)), [
+    { id: "so_SYNA", name: "SYNTHETIC flat A", amountMinor: 1250, insufficientInventory: true },
+    { id: "so_SYNB", name: "SYNTHETIC flat B", amountMinor: 2500, insufficientInventory: false },
+  ], "only flat, well-formed options; sorted by amount; provider data, zones and prices never leave");
+  assert.deepEqual(shippingOptionViews([], "usd"), [], "no option is an empty list, not an invented one");
+  assert.deepEqual(shippingOptionViews([{ id: "so_X", name: "x", price_type: "flat", amount: 25 }], "xyz"), [], "an unsupported currency prices nothing");
+  const calculated = Array.from({ length: 150 }, (_, i) => ({ id: `so_C${i}`, name: "calc", price_type: "calculated", amount: 1 }));
+  assert.equal(shippingOptionViews([...calculated, { id: "so_FLAT", name: "flat", price_type: "flat", amount: 1 }], "usd").length, 1, "dropped options do not count toward the bound (review LOW-3)");
+  for (const bad of [null, {}, "x", Array.from({ length: MAX_SHIPPING_OPTIONS + 1 }, (_, i) => ({ id: `so_${i}`, name: "n", price_type: "flat", amount: 1 })),
+    Array.from({ length: 201 }, (_, i) => ({ id: `so_R${i}`, name: "n", price_type: "calculated", amount: 1 }))])
+    assert.throws(() => shippingOptionViews(bad, "usd"), (error: unknown) => error instanceof CommerceStepError && error.status === 503);
+  const route = readFileSync(join(import.meta.dirname, "../src/api/store/vynvori/carts/[id]/shipping-options/route.ts"), "utf8");
+  assert.match(route, /commerceStep\(req, res, \{ schema: ShippingOptionsSchema, step: "shipping-options" \}/, "the owner, channel and proof checks of every S6 step run first");
+  assert.doesNotMatch(route, /setShippingOptionsContext|setPricingContext|\.hooks\./, "no workflow hook is registered (one handler per hook, fact)");
+});
+
+test("M4 S11b: the real route refuses through commerceStep before Medusa is asked: foreign owner, other channel, completed cart, extra body field (review MEDIUM-1)", async () => {
+  const settings = personalizationConfig(env())!;
+  const actor = { authIdentityId: "authid_SYN", customerId: "cus_SYNA", issuer: "https://issuer.synthetic.invalid", subject: "sub-SYN" };
+  const cart = (over: Record<string, unknown> = {}) => ({ id: "cart_SYN1", customer_id: "cus_SYNA", sales_channel_id: "sc_SYNA", region_id: "reg_SYN", currency_code: "usd", completed_at: null, items: [], ...over });
+  let workflowReached = 0;
+  const run = async (input: { cart?: Record<string, unknown>; body?: Record<string, unknown>; url?: string; channels?: string[] }) => {
+    const scope = {
+      resolve(name: string) {
+        if (name === PERSONALIZATION_SETTINGS_KEY) return settings;
+        if (name === "vynvoriTcmBridge") return { async commerceActor() { return actor; } };
+        if (name === "query") return { async graph() { return { data: [input.cart ?? cart()] }; } };
+        workflowReached++; throw new Error("unexpected container read: " + name);
+      },
+      hasRegistration: () => true,
+    };
+    const req = {
+      originalUrl: input.url ?? "/store/vynvori/carts/cart_SYN1/shipping-options", params: { id: "cart_SYN1" }, body: input.body ?? { authIdentityId: "authid_SYN", customerId: "cus_SYNA" },
+      is: (type: string) => type === "application/json", get: () => undefined, scope,
+      publishable_key_context: { sales_channel_ids: input.channels ?? ["sc_SYNA"] },
+    };
+    let status = 0, payload: unknown;
+    const res = { setHeader() {}, status(code: number) { status = code; return { json(value: unknown) { payload = value; } }; } };
+    await shippingOptionsPost(req as unknown as MedusaRequest, res as unknown as MedusaResponse);
+    return { status, code: (payload as { error?: { code?: string } }).error?.code };
+  };
+  assert.deepEqual(await run({ cart: cart({ customer_id: "cus_SYNB" }) }), { status: 404, code: "NOT_FOUND" }, "another customer's cart");
+  assert.deepEqual(await run({ cart: cart({ sales_channel_id: "sc_SYNB" }) }), { status: 404, code: "NOT_FOUND" }, "a cart in another brand's channel");
+  assert.deepEqual(await run({ channels: ["sc_SYNB"] }), { status: 404, code: "NOT_FOUND" }, "a publishable key for another channel");
+  assert.deepEqual(await run({ cart: cart({ completed_at: "2026-12-06T00:00:00.000Z" }) }), { status: 409, code: "CART_NOT_OPEN" }, "a completed cart");
+  assert.deepEqual(await run({ body: { authIdentityId: "authid_SYN", customerId: "cus_SYNA", cartId: "cart_OTHER" } }), { status: 400, code: "INVALID_REQUEST" }, "no field beyond the actor");
+  assert.deepEqual(await run({ url: "/store/vynvori/carts/cart_SYN1/shipping-options?x=1" }), { status: 404, code: "NOT_FOUND" }, "no query string");
+  assert.equal(workflowReached, 0, "no refusal reached Medusa's list workflow");
 });

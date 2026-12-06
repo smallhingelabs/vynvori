@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { CommerceQuoteRecordV1, MedusaCommercePort, MedusaFetchOutcome, MedusaOrderSnapshotV1, MedusaPaymentStateV1 } from "@vynvori/contracts/commerce-internal";
 import { signEvent, verifyEventSignature, EVENT_SIGNATURE_DOMAIN, type CommerceHintV1, type EventKeyRing } from "../src/commerce-event-signature";
 import { parseHint, receiveCommerceEvent, type ReceiverConfig } from "../src/commerce-events-http";
-import type { IngestDeps, IntakeEvent, IntakeStorePort, VerifiedLine, VerifiedOrder } from "../src/commerce-ingest";
+import type { IntakeEvent, IntakeStorePort, ReversalDeps, ReversalStorePort, VerifiedLine, VerifiedOrder, VerifiedReversal } from "../src/commerce-ingest";
 import { hintDispatcher, reconcileOnce, type ChangedOrdersPage, type ReconcileDeps, type ReconcileLease, type ReconcilePosition } from "../src/commerce-reconcile";
 import { personalizationKey, signQuote, type QuoteKeyRing, type QuoteSignedFields } from "../src/commerce-quote-core";
 
@@ -79,6 +79,7 @@ type Inbox = { event: IntakeEvent; status: "ingested" | "quarantined" | "parked"
 /** Models the S8 store: unique (producer, event id) and (producer, nonce), one order mirror; quarantine and park record the event. */
 class MemoryStore {
   inbox = new Map<string, Inbox>(); nonces = new Set<string>(); mirrored = new Map<string, VerifiedOrder>(); jobs: VerifiedLine[] = [];
+  reversals: VerifiedReversal[] = [];
   crashAfterCommit = false; cursor: { after: ReconcilePosition | null; token: string | null } = { after: null, token: null };
   constructor(private readonly medusa: FakeMedusa) {}
   private key = (event: IntakeEvent) => `${event.producer}|${event.eventId}`;
@@ -94,7 +95,7 @@ class MemoryStore {
   private put(event: IntakeEvent, status: Inbox["status"], code: string | null, finding: boolean) {
     this.inbox.set(this.key(event), { event, status, code, finding }); this.nonces.add(`${event.producer}|${event.nonce}`);
   }
-  port(): IntakeStorePort {
+  port(): IntakeStorePort & ReversalStorePort {
     return {
       ownerForCustomer: async id => (id === "cus_syn" ? OWNER : null),
       quoteForOwner: async (id, owner) => [...this.medusa.orders.values()].map(o => o.quote).find(q => q.quoteId === id && q.ownerUserId === owner) ?? null,
@@ -109,6 +110,12 @@ class MemoryStore {
       },
       quarantine: async (event, input) => { const repeat = this.repeat(event); if (repeat) return repeat; this.put(event, "quarantined", input.code, true); return { kind: "quarantined" }; },
       park: async (event, input) => { const repeat = this.repeat(event); if (repeat) return repeat; this.put(event, "parked", input.code, input.withFinding); return { kind: "parked" }; },
+      // S10: only what this file asserts (the full rules are packages/commerce/tests/commerce-reversal.test.ts and packages/db).
+      recordReversal: async (event, reversal) => {
+        const repeat = this.repeat(event); if (repeat) return repeat;
+        if (!this.mirrored.has(reversal.medusaOrderId)) { this.put(event, "parked", "ORDER_NOT_INGESTED", true); return { kind: "not_ingested" }; }
+        this.reversals.push(reversal); this.put(event, "ingested", null, false); return { kind: "recorded" };
+      },
     };
   }
   reconcile() {
@@ -128,7 +135,7 @@ class MemoryStore {
 
 function system() {
   const medusa = new FakeMedusa(), store = new MemoryStore(medusa);
-  const ingest: IngestDeps = { medusa: medusa.port(), store: store.port(), config: { storefrontId: "vynvori", medusaSalesChannelId: "sc_syn", sandboxDeployment: true, keyRing: quoteRing }, now: () => new Date(NOW_MS) };
+  const ingest: ReversalDeps = { medusa: medusa.port(), store: store.port(), config: { storefrontId: "vynvori", medusaSalesChannelId: "sc_syn", sandboxDeployment: true, keyRing: quoteRing }, now: () => new Date(NOW_MS) };
   const handle = hintDispatcher(ingest);
   const receive = (request: Request, now = NOW_MS) => receiveCommerceEvent({ config, now: () => now, handle }, request);
   const deps: ReconcileDeps = { ingest, changedOrders: async after => medusa.changed(after, 2), store: store.reconcile() };
@@ -311,15 +318,14 @@ test("an induced mismatch raises a finding and creates nothing, on push and on p
   assert.ok(held.every(e => e.status === "quarantined" && e.finding && e.code === "CAPTURE_MISMATCH"), JSON.stringify(held.map(e => e.code)));
 });
 
-test("refund and cancel hints are recorded and parked for S10 without a finding, a fetch or a re-check", async () => {
+test("S10: refund and cancel hints re-fetch Medusa and go to the reversal store, never to capture intake", async () => {
   const s = system();
   s.medusa.orders.set("order_a", medusaOrder("order_a", "2026-12-06T10:05:00.000Z"));
   for (const eventName of ["payment.refund.created", "order.canceled"] as const)
     assert.equal((await s.receive(signed(JSON.stringify(hint({ eventName }))))).status, 202);
-  assert.deepEqual([...s.store.inbox.values()].map(e => [e.status, e.code, e.finding]), [["parked", "NOT_HANDLED_YET", false], ["parked", "NOT_HANDLED_YET", false]]);
-  assert.equal(s.medusa.fetches, 0);
-  assert.equal(s.store.mirrored.size, 0);
-  assert.equal((await s.pass()).rechecked, 0, "only MEDUSA_UNAVAILABLE and NOT_CAPTURED are looked at again");
+  assert.equal(s.medusa.fetches, 2, "each hint fetched the payment state first");
+  assert.equal(s.store.mirrored.size, 0, "a reversal never creates a mirror or a job");
+  assert.deepEqual([...s.store.inbox.values()].map(e => [e.status, e.code]), [["parked", "ORDER_NOT_INGESTED"], ["parked", "ORDER_NOT_INGESTED"]]);
 });
 
 test("reconcile options have no defaults, and a page that never passes the cursor stops the pass", async () => {

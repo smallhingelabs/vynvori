@@ -1,12 +1,12 @@
 import "server-only";
 import { assertEventKeyRing, type EventKeyRing } from "@vynvori/commerce/commerce-event-signature";
 import { receiveCommerceEvent, type ReceiverConfig } from "@vynvori/commerce/commerce-events-http";
-import type { IngestConfig, IngestDeps, IntakeStorePort } from "@vynvori/commerce/commerce-ingest";
+import type { IngestConfig, IntakeStorePort, ReversalDeps, ReversalStorePort } from "@vynvori/commerce/commerce-ingest";
 import { hintDispatcher, type ReconcileDeps, type ReconcileStorePort } from "@vynvori/commerce/commerce-reconcile";
 import { serviceMedusaClient, type PrivateServiceIdentity, type ServiceMedusaClient } from "@vynvori/commerce/identity";
 import {
   advanceReconcileCursor, claimReconcileCursor, eventsToRecheck, getQuoteForOwner, ownerForMedusaCustomer, recordParked, recordQuarantine,
-  recordVerifiedIntake, releaseReconcileCursor, sceneOfVersion, type CommercePool,
+  recordReversal, recordVerifiedIntake, releaseReconcileCursor, sceneOfVersion, type CommercePool,
 } from "@vynvori/db/commerce-intake";
 import { defaultFlagDeps, type FlagDeps } from "@vynvori/shared/flags";
 import { activeBrand } from "../brands";
@@ -97,18 +97,19 @@ export function parseIngestConfig(env: Env, storefrontId: string): IngestConfig 
 }
 
 /** The S8 intake store over the identity pool (the M1b owner mapping lives in the same database). */
-export function intakeStore(pool: CommercePool, medusaProjectId: string): IntakeStorePort {
+export function intakeStore(pool: CommercePool, medusaProjectId: string): IntakeStorePort & ReversalStorePort {
   const db = async <T>(work: (conn: Awaited<ReturnType<CommercePool["connect"]>>) => Promise<T>): Promise<T> => {
     const conn = await pool.connect();
     try { return await work(conn); } finally { conn.release(); }
   };
-  const store: IntakeStorePort = {
+  const store: IntakeStorePort & ReversalStorePort = {
     ownerForCustomer: (customerId: string) => db(conn => ownerForMedusaCustomer(conn, medusaProjectId, customerId)),
     quoteForOwner: (quoteId: string, owner: string) => db(conn => getQuoteForOwner(conn, quoteId, owner)),
     sceneOfVersion: (compositionId: string, versionId: string) => db(conn => sceneOfVersion(conn, compositionId, versionId)),
     recordVerified: (event, order, lines) => recordVerifiedIntake(pool, event, order, lines),
     quarantine: (event, input) => recordQuarantine(pool, event, input),
     park: (event, input) => recordParked(pool, event, input),
+    recordReversal: (event, reversal) => recordReversal(pool, event, reversal),
   };
   return Object.freeze(store);
 }
@@ -122,7 +123,7 @@ export function reconcileStore(pool: CommercePool): ReconcileStorePort {
   return Object.freeze(store);
 }
 
-export type CommerceEventsSetup = Readonly<{ ingest: IngestDeps; medusa: ServiceMedusaClient; pool: CommercePool; receiver: ReceiverConfig | undefined; pageSize: number | undefined }>;
+export type CommerceEventsSetup = Readonly<{ ingest: ReversalDeps; medusa: ServiceMedusaClient; pool: CommercePool; receiver: ReceiverConfig | undefined; pageSize: number | undefined }>;
 /**
  * Everything the receiver and the reconciler share, or null while the gate is closed or any shared value is missing. Testable:
  * the pool and the service identity are injected; the defaults are the identity runtime's pool and the M1b staging token.
@@ -142,7 +143,7 @@ export function commerceEventsSetup(env: Env, inject?: { pool: CommercePool; ser
   }
   const pageSize = wholeNumber(env, "M4_RECONCILE_PAGE_SIZE", PAGE_CEILING);
   const medusa = serviceMedusaClient({ deployment, origin, projectId, ...keys, pageSize: pageSize ?? null, salesChannelId: ingestConfig.medusaSalesChannelId }, serviceIdentity);
-  const ingest: IngestDeps = Object.freeze({ medusa, store: intakeStore(pool, projectId), config: ingestConfig, now: () => new Date() });
+  const ingest: ReversalDeps = Object.freeze({ medusa, store: intakeStore(pool, projectId), config: ingestConfig, now: () => new Date() });
   return Object.freeze({ ingest, medusa, pool, receiver: parseReceiverConfig(env), pageSize });
 }
 

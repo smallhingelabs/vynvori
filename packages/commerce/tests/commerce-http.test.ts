@@ -54,6 +54,10 @@ function world() {
     },
     async setShipping(secret, cartId) { calls.push("setShipping"); owned(secret, cartId); },
     async createPaymentSession(secret, cartId, tender) { calls.push(`createPaymentSession:${tender}`); owned(secret, cartId); return tender === "card" ? { tender, cardClientSecret: CARD_CLIENT_SECRET } : { tender }; },
+    async listShippingOptions(secret, cartId) {
+      calls.push("listShippingOptions"); owned(secret, cartId);
+      return { currencyCode: "usd", options: [{ id: "so_SYNFLAT", name: "SYNTHETIC flat", amountMinor: 2500, insufficientInventory: false }] };
+    },
     async readCtokensBalance(secret, cartId) { calls.push("readCtokensBalance"); owned(secret, cartId); return { totalCtokens: 3699, balanceCtokens: 5000, afterCtokens: 1301, sufficient: true, withinCaps: true }; },
     async complete(secret, cartId, input) {
       calls.push("complete"); const cart = owned(secret, cartId);
@@ -143,6 +147,7 @@ test("closed gate: every route answers 503 COMMERCE_DISABLED before reading the 
     ["readCart", call("/x", { session: ALICE_SESSION }), { id: "cart_1" }], ["addItem", call("/x", { session: ALICE_SESSION, body: {} }), { id: "cart_1" }],
     ["checkout", call("/x", { session: ALICE_SESSION, body: {} }), { id: "cart_1" }], ["readOrder", call("/x"), { id: "order_1" }],
     ["preparePayment", call("/x", { session: ALICE_SESSION, body: {} }), { id: "cart_1" }], ["readCtokensBalance", call("/x", { session: ALICE_SESSION }), { id: "cart_1" }],
+    ["readShippingOptions", call("/x", { session: ALICE_SESSION }), { id: "cart_1" }],
   ];
   for (const [name, request, params] of routes) {
     const { status, body } = await read(await http[name](request, params));
@@ -330,6 +335,7 @@ test("no Medusa credential, customer token or signature reaches the browser in a
   responses.push(await http.addItem(call("/x", { session: ALICE_SESSION, body: { quoteId } }), { id: cartId }));
   responses.push(await http.preparePayment(call("/x", { session: ALICE_SESSION, body: paymentBody("ctokens") }), { id: cartId }));
   responses.push(await http.readCtokensBalance(call("/x", { session: ALICE_SESSION }), { id: cartId }));
+  responses.push(await http.readShippingOptions(call("/x", { session: ALICE_SESSION }), { id: cartId }));
   responses.push(await http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([quoteId]) }), { id: cartId }));
   responses.push(await http.readCart(call("/x", { session: BOB_SESSION }), { id: cartId }));
   for (const response of responses) {
@@ -381,4 +387,22 @@ test("Payments P5a: the tender comes from the closed set; card answers its clien
   const lying = setup({}, { bridge: { ...world().deps.bridge!, async setShipping() {}, async createPaymentSession() { return { tender: "card" as const }; } } });
   const lyingCart = await cartFor(lying.http);
   assert.equal((await lying.http.preparePayment(call("/x", { session: ALICE_SESSION, body: paymentBody("card") }), { id: lyingCart })).status, 503, "card without a client secret is unavailable, never a half-open payment");
+});
+
+test("M4 S11b: delivery options are the owner's only, come from Medusa unchanged, and are a rate-limited read", async () => {
+  const { http, calls } = setup();
+  const cartId = await cartFor(http), bobCart = await cartFor(http, BOB_SESSION);
+  const mine = await read(await http.readShippingOptions(call("/x", { session: ALICE_SESSION }), { id: cartId }));
+  assert.equal(mine.status, 200);
+  assert.deepEqual(mine.body, { shipping: { currencyCode: "usd", options: [{ id: "so_SYNFLAT", name: "SYNTHETIC flat", amountMinor: 2500, insufficientInventory: false }] } });
+  for (const [session, id] of [[BOB_SESSION, cartId], [ALICE_SESSION, bobCart]] as const) {
+    const { status, body } = await read(await http.readShippingOptions(call("/x", { session }), { id }));
+    assert.equal(status, 404); assert.equal(body.error.code, "COMMERCE_NOT_FOUND");
+  }
+  assert.equal((await http.readShippingOptions(call("/x", { session: ALICE_SESSION }), { id: "../cart_1" })).status, 404, "the path id is checked before Medusa");
+  assert.equal((await http.readShippingOptions(call("/x"), { id: cartId })).status, 401, "no session, no options");
+  assert.equal(calls.filter(c => c === "listShippingOptions").length, 3, "only the three well-formed, signed-in reads reached Medusa");
+  const down = setup({}, { bridge: { ...world().deps.bridge!, async listShippingOptions() { throw new CommerceBridgeError("UNAVAILABLE"); } } });
+  const downCart = await cartFor(down.http);
+  assert.equal((await down.http.readShippingOptions(call("/x", { session: ALICE_SESSION }), { id: downCart })).status, 503, "Medusa down is unavailable, never an empty list");
 });

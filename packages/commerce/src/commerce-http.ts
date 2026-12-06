@@ -4,7 +4,7 @@ import type { CommerceQuoteRecordV1 } from "@vynvori/contracts/commerce-internal
 import { compositionCookies } from "./composition-http";
 import { CommerceQuoteError, issueQuote, verifyQuoteFor, type QuoteDeps } from "./commerce-quote";
 import { signedFieldsOf } from "./commerce-quote-core";
-import { PAYMENT_TENDERS, type CtokensBalanceView, type PaymentTender } from "./customer-access";
+import { PAYMENT_TENDERS, type CtokensBalanceView, type PaymentTender, type ShippingOptionsView } from "./customer-access";
 
 /**
  * M4 S7: the framework-independent HTTP boundary for the website's commerce routes (ADR-0030 D5, D14, D16; plan S7). Next route
@@ -108,6 +108,8 @@ export interface CommerceBridgePort {
   createPaymentSession(sessionSecret: string, cartId: string, tender: PaymentTender, signal: AbortSignal): Promise<Readonly<{ tender: PaymentTender; cardClientSecret?: string }>>;
   /** Payments P5a: the ctokens confirmation figures for this owner's cart, read by Medusa from relics. */
   readCtokensBalance(sessionSecret: string, cartId: string, signal: AbortSignal): Promise<CtokensBalanceView>;
+  /** M4 S11b: the delivery options Medusa offers for this owner's open cart (flat amounts in minor units, from Medusa only). */
+  listShippingOptions(sessionSecret: string, cartId: string, signal: AbortSignal): Promise<ShippingOptionsView>;
   complete(sessionSecret: string, cartId: string, input: Readonly<{ ownerUserId: string; quotes: string }>, signal: AbortSignal): Promise<Readonly<{ orderId: string }>>;
   readOrder(sessionSecret: string, orderId: string, signal: AbortSignal): Promise<Readonly<{ orderId: string; status: string; createdAt: string }> | null>;
 }
@@ -403,6 +405,19 @@ export function commerceHttpHandlers(config: CommerceHttpConfig, deps?: Commerce
       await admit("READ", userId);
       const view = await bridge.readCtokensBalance(session, cartId, request.signal);
       return json({ ctokens: { totalCtokens: view.totalCtokens, balanceCtokens: view.balanceCtokens, afterCtokens: view.afterCtokens, sufficient: view.sufficient, withinCaps: view.withinCaps } });
+    }),
+    /**
+     * GET /api/v1/commerce/carts/:id/shipping-options (M4 S11b, ADR-0030 D15): the delivery options for the caller's own open cart,
+     * each with Medusa's flat amount in minor units of the cart's currency. Nothing is priced or defaulted here; an empty list means
+     * the cart cannot ship yet (no address, region or option), and the page keeps Place order unavailable. Another owner's cart is
+     * NOT_FOUND. No ETA: delivery times stay an unset slot until a rate table is approved.
+     */
+    readShippingOptions: wrapped(async (request, params) => {
+      const { userId, session } = await owner(request, false);
+      const cartId = pathId(params, "id", MEDUSA_ID), bridge = configured(deps!.bridge);
+      await admit("READ", userId);
+      const view = await bridge.listShippingOptions(session, cartId, request.signal);
+      return json({ shipping: { currencyCode: view.currencyCode, options: view.options.map(option => ({ id: option.id, name: option.name, amountMinor: option.amountMinor, insufficientInventory: option.insufficientInventory })) } });
     }),
     /**
      * POST /api/v1/commerce/carts/:id/checkout: completes a sandbox checkout after /payment. `quoteIds` is the expected revision:

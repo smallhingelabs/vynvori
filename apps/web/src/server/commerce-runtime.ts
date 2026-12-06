@@ -155,6 +155,11 @@ export function sessionBridge(sessions: Pick<Sessions, "commerceStep" | "custome
       if (!result.ctokens) throw new CommerceBridgeError("UNAVAILABLE");
       return result.ctokens;
     },
+    async listShippingOptions(secret: string, cartId: string) {
+      const result = await step(secret, { step: "shipping-options", publishableKey, cartId, input: {} });
+      if (!result.shipping) throw new CommerceBridgeError("UNAVAILABLE");
+      return result.shipping;
+    },
     async complete(secret: string, cartId: string, input: { ownerUserId: string; quotes: string }) { return { orderId: id((await step(secret, { step: "complete", publishableKey, cartId, input })).orderId) }; },
     /** The M1b owned order list (newest 50). An order outside it, or another customer's, is NOT_FOUND. */
     async readOrder(secret: string, orderId: string) {
