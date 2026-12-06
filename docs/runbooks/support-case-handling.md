@@ -36,30 +36,36 @@ A staff member cannot act on a case that is theirs as a customer.
 
 ## Safe diagnostic queries (read-only, run as the monitor role)
 
+Run these with `psql` as the monitor role inside `BEGIN READ ONLY;` ... `ROLLBACK;`. Pass values as psql variables (`-v case_id=... -v row_limit=...`), never by pasting them into the SQL text; `row_limit` is your own page size. They select ids, kinds, states and instants only.
+
 ```sql
 SELECT case_id, storefront_id, kind, state, created_at, updated_at
 FROM vynvori_support.support_cases
 WHERE NOT (state = ANY (vynvori_support.support_case_terminal_states()))
-ORDER BY created_at, case_id;
+ORDER BY created_at, case_id
+LIMIT :row_limit;
 ```
 
 ```sql
 SELECT e.seq, e.event_kind, e.from_state, e.to_state, e.actor_kind, e.reason_code, e.created_at
 FROM vynvori_support.case_events e
-WHERE e.case_id = 'REPLACE-WITH-CASE-ID'::uuid
-ORDER BY e.seq;
+WHERE e.case_id = :'case_id'::uuid
+ORDER BY e.seq
+LIMIT :row_limit;
 ```
 
 ```sql
 SELECT v_case_id, v_invariant
-FROM vynvori_support.support_case_invariant_violations();
+FROM vynvori_support.support_case_invariant_violations()
+LIMIT :row_limit;
 ```
 
 ```sql
 SELECT o.notice_id, o.case_id, o.template_key, o.created_at,
        (SELECT a.state FROM vynvori_support.notification_attempts a WHERE a.notice_id = o.notice_id ORDER BY a.attempt_no DESC LIMIT 1) AS latest_state
 FROM vynvori_support.support_outbox o
-ORDER BY o.created_at, o.notice_id;
+ORDER BY o.created_at, o.notice_id
+LIMIT :row_limit;
 ```
 
 ## What this runbook cannot do yet

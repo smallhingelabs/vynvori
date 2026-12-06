@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { Client, Pool } from "pg";
 import type { OrphanFinderPort } from "../src/support-reconciliation";
 import {
-  DOC13_COVERAGE, MONITOR_NAMES, REMEDY_STATES_KNOWN, findInvariantViolations, findOrphanedReservationsViaPort, findOverdueAgainstApprovedPolicy, findPromoDecisionsNotApplied,
+  DOC13_COVERAGE, MONITOR_NAMES, MONITOR_REACH, REMEDY_STATES_KNOWN, findInvariantViolations, findOrphanedReservationsViaPort, findOverdueAgainstApprovedPolicy, findPromoDecisionsNotApplied,
   findRemedyNotExecuted, findStaleNoticesAgainstPolicy, findStalledOpenCases, findUnknownHoldClosedWithoutDecision, runSupportMonitors,
   type ExternalFindingPort, type MonitorPorts, type MonitorQuery,
 } from "../src/support-monitors";
@@ -59,8 +59,8 @@ const rowsFor = (patterns: Record<string, unknown[]>): Handler => sql => {
   return [];
 };
 const POLICY_NONE = { r: { inForce: false } };
-const policyRow = (staleNoticeSeconds: number | null) => ({ r: { inForce: true, approvedAt: "2026-11-30T00:00:00.000000Z", approvalSeq: 1, policy: {
-  policyVersion: "synthetic-v1", maxHoldSeconds: null, firstResponseSeconds: null, remedyDecisionSeconds: null, remedyExecutionSeconds: null, stepUpMaxAgeSeconds: null,
+const policyRow = (staleNoticeSeconds: number | null, firstResponseSeconds: number | null = 60) => ({ r: { inForce: true, approvedAt: "2026-11-30T00:00:00.000000Z", approvalSeq: 1, policy: {
+  policyVersion: "synthetic-v1", maxHoldSeconds: null, firstResponseSeconds, remedyDecisionSeconds: null, remedyExecutionSeconds: null, stepUpMaxAgeSeconds: null,
   twoPersonThresholdUnits: null, notificationRetryCount: null, staleNoticeSeconds, caseMessageMaxChars: null, caseAttachmentMax: null } } });
 
 // ---- pure: the module's shape ---------------------------------------------------------------------------------------------------------
@@ -265,6 +265,55 @@ test("pure: the report is complete only when every monitor looked; policy values
   const partial = await runSupportMonitors(unset.pool, allPorts, QUERY);
   assert.ok(partial.ok && !partial.report.complete && partial.report.monitors.stale_notices.status === "not_configured" && partial.report.monitors.overdue_cases.status === "checked", "an unset founder value is unchecked, not clean");
   assert.ok(!unset.calls.some(call => /support_notice_find_stale/.test(call)), "no stale query runs without a cut-off");
+});
+
+test("pure: a policy with no clock number set leaves the overdue monitor unchecked, so a stale-notice-only version never reads as an all-clear", async () => {
+  const fake = fakePool(rowsFor({ support_policy_in_force: [policyRow(60, null)] }));
+  assert.deepEqual(await findOverdueAgainstApprovedPolicy(fake.pool, QUERY), { ok: true, notConfigured: true });
+  assert.ok(!fake.calls.some(call => /support_case_deadlines/.test(call)), "no deadline query runs without a clock number");
+  const bare = await runSupportMonitors(fake.pool, {}, QUERY);
+  assert.ok(bare.ok && bare.report.monitors.overdue_cases.status === "not_configured" && !bare.report.complete);
+});
+
+test("pure: the report echoes the window and each monitor's reach; truncation is visible at report level; stale notices honour the storefront", async () => {
+  const stale = (storefrontId: string) => ({ noticeId: randomUUID(), caseId: randomUUID(), templateKey: "case_created", storefrontId, latestState: "queued", ageSeconds: 100 });
+  const fake = fakePool(rowsFor({ support_policy_in_force: [policyRow(60)], support_notice_find_stale: [{ r: { ok: true, code: "OK", items: [stale(STORE), stale(OTHER_STORE)] } }] }));
+  const result = await runSupportMonitors(fake.pool, {}, { ...QUERY, storefrontId: STORE, limit: 2 });
+  assert.ok(result.ok);
+  assert.deepEqual(result.report.window, { windowStart: T0.toISOString(), olderThan: T1.toISOString(), storefrontId: STORE });
+  const outcome = result.report.monitors.stale_notices;
+  assert.ok(outcome.status === "checked" && outcome.findings.length === 1 && outcome.findings[0]!.storefrontId === STORE && outcome.storefrontScoped && !outcome.windowed);
+  assert.ok(outcome.status === "checked" && outcome.truncated, "two items returned for a limit of two: the page may be cut");
+  assert.equal(result.report.anyTruncated, true);
+  const invariants = result.report.monitors.invariant_violations;
+  assert.ok(invariants.status === "checked" && !invariants.storefrontScoped && !invariants.windowed, "the invariant checker always covers every storefront");
+  assert.deepEqual(Object.keys(MONITOR_REACH), [...MONITOR_NAMES]);
+});
+
+test("pure: a caller timeout is set for the transaction only; a failed BEGIN destroys the connection; null inputs return a code instead of throwing", async () => {
+  const fake = fakePool(rowsFor({}));
+  await findRemedyNotExecuted(fake.pool, { ...QUERY, timeoutMs: 1500 });
+  assert.deepEqual(fake.calls.map(call => call.split(" ").slice(0, 2).join(" ")), ["BEGIN READ", "SELECT set_config('statement_timeout',", "SELECT r.case_id,", "ROLLBACK"].map(x => x.split(" ").slice(0, 2).join(" ")));
+  const none = fakePool(rowsFor({}));
+  await findRemedyNotExecuted(none.pool, QUERY);
+  assert.ok(!none.calls.some(call => /set_config/.test(call)), "no timeout unless the caller gives one");
+  assert.deepEqual(await findRemedyNotExecuted(none.pool, { ...QUERY, timeoutMs: 0 }), { ok: false, code: "INVALID_REQUEST" });
+  const beginFails = { connect: async () => ({ query: async () => { throw new Error("begin failed"); }, release: (arg?: unknown) => { destroyed.push(arg); } }) } as unknown as Pool;
+  const destroyed: unknown[] = [];
+  assert.deepEqual(await findInvariantViolations(beginFails, QUERY), { ok: false, code: "UNAVAILABLE" });
+  assert.deepEqual(destroyed, [true]);
+  assert.deepEqual(await findStalledOpenCases(none.pool, null as never), { ok: false, code: "INVALID_REQUEST" });
+  assert.deepEqual(await findOrphanedReservationsViaPort(null as never, QUERY), { ok: false, code: "INVALID_REQUEST" });
+  const nullPort = await runSupportMonitors(none.pool, { doubleGrant: null as never }, QUERY);
+  assert.ok(nullPort.ok && nullPort.report.monitors.double_grant.status === "unavailable");
+});
+
+test("pure: a URL or a storage path can never pass as a correlation id", async () => {
+  for (const correlationId of ["https://host/path", "r2://bucket/key", "bucket/key"]) {
+    const port: ExternalFindingPort = { find: async () => ({ truncated: false, findings: [{ correlationId, detail: "x_code" }] }) };
+    const result = await runSupportMonitors(fakePool(rowsFor({})).pool, { doubleGrant: port }, QUERY);
+    assert.ok(result.ok && result.report.monitors.double_grant.status === "unavailable", correlationId);
+  }
 });
 
 // ---- pure: the runbooks ------------------------------------------------------------------------------------------------------------------

@@ -27,17 +27,21 @@ An uploaded asset sits in quarantine and a `quarantine_review` case is open (mon
 
 ## Safe diagnostic queries (read-only, run as the monitor role)
 
+Run these with `psql` as the monitor role inside `BEGIN READ ONLY;` ... `ROLLBACK;`. Pass values as psql variables (`-v case_id=... -v row_limit=...`), never by pasting them into the SQL text; `row_limit` is your own page size. They select ids, kinds, states and instants only.
+
 ```sql
 SELECT case_id, storefront_id, state, created_at
 FROM vynvori_support.support_cases
 WHERE kind = 'quarantine_review' AND NOT (state = ANY (vynvori_support.support_case_terminal_states()))
-ORDER BY created_at, case_id;
+ORDER BY created_at, case_id
+LIMIT :row_limit;
 ```
 
 ```sql
 SELECT q.case_id, q.storefront_id, q.outcome, q.reason_code, q.created_at
 FROM vynvori_support.quarantine_decisions q
-ORDER BY q.created_at DESC, q.decision_id;
+ORDER BY q.created_at DESC, q.decision_id
+LIMIT :row_limit;
 ```
 
 ## What this runbook cannot do yet

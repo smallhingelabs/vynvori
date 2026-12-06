@@ -26,18 +26,22 @@ Medusa and the Neon records disagree about the same thing: an order that Medusa 
 
 ## Safe diagnostic queries (read-only, run as the monitor role)
 
+Run these with `psql` as the monitor role inside `BEGIN READ ONLY;` ... `ROLLBACK;`. Pass values as psql variables (`-v case_id=... -v row_limit=...`), never by pasting them into the SQL text; `row_limit` is your own page size. They select ids, kinds, states and instants only.
+
 ```sql
 SELECT r.case_id, r.storefront_id, r.remedy_kind, r.created_at,
        (SELECT s.status FROM vynvori_support.remedy_execution_states s WHERE s.remedy_decision_id = r.remedy_decision_id ORDER BY s.seq DESC LIMIT 1) AS latest_status
 FROM vynvori_support.remedy_decisions r
-ORDER BY r.created_at, r.case_id;
+ORDER BY r.created_at, r.case_id
+LIMIT :row_limit;
 ```
 
 ```sql
 SELECT c.case_id, c.storefront_id, c.kind, c.state, c.created_at
 FROM vynvori_support.support_cases c
-WHERE c.package_id = 'REPLACE-WITH-PACKAGE-ID'
-ORDER BY c.created_at, c.case_id;
+WHERE c.package_id = :'package_id'
+ORDER BY c.created_at, c.case_id
+LIMIT :row_limit;
 ```
 
 ## What this runbook cannot do yet

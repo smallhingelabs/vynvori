@@ -34,10 +34,11 @@ import type { OrphanFinderPort } from "./support-reconciliation";
 const InstantSchema = z.date().refine(value => !Number.isNaN(value.getTime()), "invalid date");
 /** One below the integer maximum because the SQL asks for one extra row to learn whether the page was cut. No default, no ceiling invented here. */
 const PageLimitSchema = z.number().int().min(1).max(2_147_483_646);
-const IdSchema = z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/);
+/** The shape of the database's own operation and correlation ids: no slash, so a URL or a storage path can never pass as an id. */
+const IdSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
 const CodeSchema = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/);
 const IsoSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/);
-const isMalformed = (error: unknown) => /^22/.test(String((error as { code?: unknown }).code ?? ""));
+const isMalformed = (error: unknown) => /^22/.test(String((error as { code?: unknown } | null | undefined)?.code ?? ""));
 
 /** The monitors, in report order. The first block is database-backed; the second needs a port (ledger, commerce or promo adapters that do not exist yet). */
 export const MONITOR_NAMES = Object.freeze([
@@ -85,18 +86,27 @@ const done = (findings: readonly MonitorFinding[], truncated: boolean): FinderRe
 
 const QuerySchema = z.object({
   asOf: InstantSchema, windowStart: InstantSchema, olderThan: InstantSchema, limit: PageLimitSchema, storefrontId: SupportStorefrontIdV1Schema.nullable().default(null),
+  /** Optional caller deadline for each direct read (statement and lock timeout, milliseconds). No default: unset means the database role's own setting applies. */
+  timeoutMs: z.number().int().min(1).max(2_147_483_647).nullable().default(null),
 }).strict().refine(value => value.windowStart.getTime() <= value.olderThan.getTime() && value.olderThan.getTime() <= value.asOf.getTime(), "windowStart <= olderThan <= asOf");
 export type MonitorQuery = z.input<typeof QuerySchema>;
 
 // ---- the read-only transaction ----------------------------------------------------------------------------------------------------------------
 
-/** Runs `work` on one connection inside BEGIN READ ONLY and always ROLLBACKs: a monitor can neither write nor leave a transaction open. Never COMMITs. */
-async function readOnly<T>(db: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
+/**
+ * Runs `work` on one connection inside BEGIN READ ONLY and always ROLLBACKs: a monitor can neither write nor leave a transaction open. Never COMMITs.
+ * With a caller `timeoutMs` the statement and lock timeouts are set for this transaction only (set_config is a SELECT). A connection that failed to
+ * begin or to roll back is destroyed, not returned to the pool. Ports are NOT bounded here: the caller wraps a port in its own deadline.
+ */
+async function readOnly<T>(db: Pool, timeoutMs: number | null, work: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await db.connect();
   let broken = false;
   try {
-    await client.query("BEGIN READ ONLY");
-    try { return await work(client); } finally { await client.query("ROLLBACK").catch(() => { broken = true; }); }
+    try { await client.query("BEGIN READ ONLY"); } catch (error) { broken = true; throw error; }
+    try {
+      if (timeoutMs !== null) await client.query("SELECT set_config('statement_timeout', $1::text, true), set_config('lock_timeout', $1::text, true)", [String(timeoutMs)]);
+      return await work(client);
+    } finally { await client.query("ROLLBACK").catch(() => { broken = true; }); }
   } finally { client.release(broken ? true : undefined); }
 }
 const failureOf = (error: unknown) => fail(isMalformed(error) ? "INVALID_REQUEST" : "UNAVAILABLE");
@@ -111,9 +121,9 @@ const InvariantRowSchema = z.object({ case_id: z.guid(), invariant: CodeSchema }
 export async function findInvariantViolations(db: Pool, input: MonitorQuery): Promise<FinderResult> {
   const parsed = QuerySchema.safeParse(input);
   if (!parsed.success) return fail("INVALID_REQUEST");
-  const { limit } = parsed.data;
+  const { limit, timeoutMs } = parsed.data;
   try {
-    const rows = await readOnly(db, async client => (await client.query<Record<string, unknown>>(
+    const rows = await readOnly(db, timeoutMs, async client => (await client.query<Record<string, unknown>>(
       "SELECT v_case_id AS case_id, v_invariant AS invariant FROM vynvori_support.support_case_invariant_violations() ORDER BY v_case_id, v_invariant LIMIT $1::integer", [limit + 1])).rows);
     const out: MonitorFinding[] = [];
     for (const raw of rows) {
@@ -144,7 +154,7 @@ export async function findUnknownHoldClosedWithoutDecision(db: Pool, input: Moni
   if (!parsed.success) return fail("INVALID_REQUEST");
   const q = parsed.data;
   try {
-    const rows = await readOnly(db, async client => (await client.query<Record<string, unknown>>(CLOSED_UNKNOWN_SQL, [q.windowStart.toISOString(), q.olderThan.toISOString(), q.storefrontId, q.limit + 1])).rows);
+    const rows = await readOnly(db, q.timeoutMs, async client => (await client.query<Record<string, unknown>>(CLOSED_UNKNOWN_SQL, [q.windowStart.toISOString(), q.olderThan.toISOString(), q.storefrontId, q.limit + 1])).rows);
     const out: MonitorFinding[] = [];
     for (const raw of rows) {
       const row = CaseRowSchema.safeParse(raw);
@@ -171,13 +181,13 @@ const KindsSchema = z.array(SupportCaseKindV1Schema).min(1).nullable();
  * case kinds (null or absent: all). `detail` is the case kind. Owner, assignee and evidence are never read.
  */
 export async function findStalledOpenCases(db: Pool, input: MonitorQuery & { readonly kinds?: readonly SupportCaseKindV1[] | null }): Promise<FinderResult> {
-  const { kinds: rawKinds, ...rest } = input;
+  const { kinds: rawKinds, ...rest } = input ?? ({} as never);
   const query = QuerySchema.safeParse(rest);
   const kinds = KindsSchema.safeParse(rawKinds ?? null);
   if (!query.success || !kinds.success) return fail("INVALID_REQUEST");
   const q = query.data;
   try {
-    const rows = await readOnly(db, async client => (await client.query<Record<string, unknown>>(STALLED_SQL, [q.windowStart.toISOString(), q.olderThan.toISOString(), q.storefrontId, q.limit + 1, kinds.data])).rows);
+    const rows = await readOnly(db, q.timeoutMs, async client => (await client.query<Record<string, unknown>>(STALLED_SQL, [q.windowStart.toISOString(), q.olderThan.toISOString(), q.storefrontId, q.limit + 1, kinds.data])).rows);
     const out: MonitorFinding[] = [];
     for (const raw of rows) {
       const row = CaseRowSchema.safeParse(raw);
@@ -212,7 +222,7 @@ export async function findRemedyNotExecuted(db: Pool, input: MonitorQuery): Prom
   if (!parsed.success) return fail("INVALID_REQUEST");
   const q = parsed.data;
   try {
-    const rows = await readOnly(db, async client => (await client.query<Record<string, unknown>>(REMEDY_SQL, [q.windowStart.toISOString(), q.olderThan.toISOString(), q.storefrontId, q.limit + 1])).rows);
+    const rows = await readOnly(db, q.timeoutMs, async client => (await client.query<Record<string, unknown>>(REMEDY_SQL, [q.windowStart.toISOString(), q.olderThan.toISOString(), q.storefrontId, q.limit + 1])).rows);
     const out: MonitorFinding[] = [];
     for (const raw of rows) {
       const row = RemedyRowSchema.safeParse(raw);
@@ -246,7 +256,7 @@ export async function findPromoDecisionsNotApplied(db: Pool, port: PromoApplicat
   const q = parsed.data;
   const candidates: z.infer<typeof PromoRowSchema>[] = [];
   try {
-    const rows = await readOnly(db, async client => (await client.query<Record<string, unknown>>(PROMO_SQL, [q.windowStart.toISOString(), q.olderThan.toISOString(), q.storefrontId, q.limit + 1])).rows);
+    const rows = await readOnly(db, q.timeoutMs, async client => (await client.query<Record<string, unknown>>(PROMO_SQL, [q.windowStart.toISOString(), q.olderThan.toISOString(), q.storefrontId, q.limit + 1])).rows);
     for (const raw of rows) {
       const row = PromoRowSchema.safeParse(raw);
       if (!row.success) return fail("UNAVAILABLE");
@@ -278,7 +288,9 @@ export async function findOverdueAgainstApprovedPolicy(db: Pool, input: MonitorQ
   const q = parsed.data;
   const policy = await getPolicyInForce(db, { at: q.asOf });
   if (!policy.ok) return fail(policy.code);
-  if (!policy.inForce) return NOT_CONFIGURED;
+  // A version may be approved with only one of the ten numbers set (SA4 needs at least one). With neither clock number set no deadline exists for any case,
+  // so "checked, nothing overdue" would be a false all-clear: it is unchecked. With one set, only the kind that number governs is judged (see the ADR).
+  if (!policy.inForce || (policy.policy.firstResponseSeconds === null && policy.policy.maxHoldSeconds === null)) return NOT_CONFIGURED;
   const report = await findOverdueCases(db, { asOf: q.asOf, limit: q.limit, storefrontId: q.storefrontId });
   if (!report.ok) return fail(report.code);
   return done(report.overdue.map(item => finding("overdue_cases", { code: "deadline_overdue", caseId: item.caseId, storefrontId: item.storefrontId, detail: item.deadlineKind, since: item.dueAt })), report.truncated);
@@ -298,7 +310,7 @@ export async function findStaleNoticesAgainstPolicy(db: Pool, input: MonitorQuer
   const stale = await findStaleNotices(db, { asOf: q.asOf, cutoffSeconds: policy.policy.staleNoticeSeconds, limit: q.limit });
   if (!stale.ok) return fail(stale.code);
   if (!stale.configured) return NOT_CONFIGURED;
-  const out = stale.items.map(item => finding("stale_notices", { code: "notice_unsent_past_cutoff", caseId: item.caseId, storefrontId: item.storefrontId, detail: item.templateKey }));
+  const out = stale.items.filter(item => q.storefrontId === null || item.storefrontId === q.storefrontId).map(item => finding("stale_notices", { code: "notice_unsent_past_cutoff", caseId: item.caseId, storefrontId: item.storefrontId, detail: item.templateKey }));
   return done(out.slice(0, q.limit), stale.items.length >= q.limit);
 }
 
@@ -316,7 +328,7 @@ async function readExternal(monitor: MonitorName, code: string, port: ExternalFi
   const parsed = QuerySchema.safeParse(input);
   if (!parsed.success) return fail("INVALID_REQUEST");
   if (port === undefined) return NOT_CONFIGURED;
-  if (typeof port.find !== "function") return fail("INVALID_REQUEST");
+  if (port === null || typeof port.find !== "function") return fail("INVALID_REQUEST");
   const q = parsed.data;
   try {
     const answer = ExternalAnswerSchema.safeParse(await port.find({ asOf: new Date(q.asOf), olderThan: new Date(q.olderThan), limit: q.limit }));
@@ -331,7 +343,7 @@ export async function findOrphanedReservationsViaPort(port: OrphanFinderPort | u
   const parsed = QuerySchema.safeParse(input);
   if (!parsed.success) return fail("INVALID_REQUEST");
   if (port === undefined) return NOT_CONFIGURED;
-  if (typeof port.findOrphans !== "function") return fail("INVALID_REQUEST");
+  if (port === null || typeof port.findOrphans !== "function") return fail("INVALID_REQUEST");
   const q = parsed.data;
   try {
     const report = await port.findOrphans(new Date(q.olderThan));
@@ -353,14 +365,25 @@ export interface MonitorPorts {
   readonly doubleGrant?: ExternalFindingPort | undefined;
 }
 
+/**
+ * What each monitor actually covered, so a clean-looking answer is read with its reach: `windowed` monitors saw only cases created in
+ * [windowStart, olderThan]; `storefrontScoped` monitors honour `storefrontId`, the others always cover every storefront.
+ */
+export const MONITOR_REACH: Readonly<Record<MonitorName, { readonly windowed: boolean; readonly storefrontScoped: boolean }>> = Object.freeze({
+  invariant_violations: { windowed: false, storefrontScoped: false }, unknown_hold_closed_without_decision: { windowed: true, storefrontScoped: true },
+  stalled_open_cases: { windowed: true, storefrontScoped: true }, remedy_not_executed: { windowed: true, storefrontScoped: true },
+  promo_decision_not_applied: { windowed: true, storefrontScoped: true }, overdue_cases: { windowed: false, storefrontScoped: true }, stale_notices: { windowed: false, storefrontScoped: true },
+  orphaned_reservations: { windowed: false, storefrontScoped: false }, provider_submission_missing_job_id: { windowed: false, storefrontScoped: false },
+  unpersisted_delivered_artifact: { windowed: false, storefrontScoped: false }, repeated_quote_authorization: { windowed: false, storefrontScoped: false }, double_grant: { windowed: false, storefrontScoped: false },
+});
 export type MonitorOutcome =
-  | { readonly status: "checked"; readonly truncated: boolean; readonly findings: readonly MonitorFinding[] }
+  | { readonly status: "checked"; readonly truncated: boolean; readonly windowed: boolean; readonly storefrontScoped: boolean; readonly findings: readonly MonitorFinding[] }
   | { readonly status: "not_configured" }
   | { readonly status: "unavailable" };
-const outcomeOf = (result: FinderResult | NotConfigured): MonitorOutcome => {
+const outcomeOf = (name: MonitorName, result: FinderResult | NotConfigured): MonitorOutcome => {
   if ("notConfigured" in result) return Object.freeze({ status: "not_configured" as const });
   if (!result.ok) return Object.freeze({ status: "unavailable" as const });
-  return Object.freeze({ status: "checked" as const, truncated: result.truncated, findings: result.findings });
+  return Object.freeze({ status: "checked" as const, truncated: result.truncated, ...MONITOR_REACH[name], findings: result.findings });
 };
 
 export interface MonitorReport {
@@ -368,6 +391,10 @@ export interface MonitorReport {
   /** True only when EVERY monitor was `checked`. False means at least one did not look: an empty finding list is then "unchecked", not "all clear". */
   readonly complete: boolean;
   readonly findingCount: number;
+  /** True when any checked monitor's page was cut: its list is then incomplete. Independent of `complete`. */
+  readonly anyTruncated: boolean;
+  /** The window, cut-off and storefront the caller asked for, echoed so an empty list is read against what was covered (see each monitor's `windowed` and `storefrontScoped`). */
+  readonly window: { readonly windowStart: string; readonly olderThan: string; readonly storefrontId: string | null };
   readonly monitors: Readonly<Record<MonitorName, MonitorOutcome>>;
 }
 export type MonitorReportResult = { readonly ok: true; readonly report: MonitorReport } | { readonly ok: false; readonly code: "INVALID_REQUEST" };
@@ -380,25 +407,26 @@ export async function runSupportMonitors(db: Pool, ports: MonitorPorts, input: M
   const parsed = QuerySchema.safeParse(input);
   if (!parsed.success) return Object.freeze({ ok: false as const, code: "INVALID_REQUEST" as const });
   const q = parsed.data;
-  const guarded = async (run: () => Promise<FinderResult | NotConfigured>): Promise<MonitorOutcome> => {
-    try { return outcomeOf(await run()); } catch { return Object.freeze({ status: "unavailable" as const }); }
+  const guarded = async (name: MonitorName, run: () => Promise<FinderResult | NotConfigured>): Promise<MonitorOutcome> => {
+    try { return outcomeOf(name, await run()); } catch { return Object.freeze({ status: "unavailable" as const }); }
   };
   const promo = ports.promoApplication;
   const monitors: Record<MonitorName, MonitorOutcome> = {
-    invariant_violations: await guarded(() => findInvariantViolations(db, q)),
-    unknown_hold_closed_without_decision: await guarded(() => findUnknownHoldClosedWithoutDecision(db, q)),
-    stalled_open_cases: await guarded(() => findStalledOpenCases(db, q)),
-    remedy_not_executed: await guarded(() => findRemedyNotExecuted(db, q)),
-    promo_decision_not_applied: await guarded(async () => (promo === undefined ? NOT_CONFIGURED : findPromoDecisionsNotApplied(db, promo, q))),
-    overdue_cases: await guarded(() => findOverdueAgainstApprovedPolicy(db, q)),
-    stale_notices: await guarded(() => findStaleNoticesAgainstPolicy(db, q)),
-    orphaned_reservations: await guarded(() => findOrphanedReservationsViaPort(ports.orphanFinder, q)),
-    provider_submission_missing_job_id: await guarded(() => readExternal("provider_submission_missing_job_id", "provider_submission_missing_job_id", ports.providerSubmissionMissingJobId, q)),
-    unpersisted_delivered_artifact: await guarded(() => readExternal("unpersisted_delivered_artifact", "delivered_artifact_not_persisted", ports.unpersistedDeliveredArtifact, q)),
-    repeated_quote_authorization: await guarded(() => readExternal("repeated_quote_authorization", "quote_authorized_repeatedly", ports.repeatedQuoteAuthorization, q)),
-    double_grant: await guarded(() => readExternal("double_grant", "grant_applied_twice", ports.doubleGrant, q)),
+    invariant_violations: await guarded("invariant_violations", () => findInvariantViolations(db, q)),
+    unknown_hold_closed_without_decision: await guarded("unknown_hold_closed_without_decision", () => findUnknownHoldClosedWithoutDecision(db, q)),
+    stalled_open_cases: await guarded("stalled_open_cases", () => findStalledOpenCases(db, q)),
+    remedy_not_executed: await guarded("remedy_not_executed", () => findRemedyNotExecuted(db, q)),
+    promo_decision_not_applied: await guarded("promo_decision_not_applied", async () => (promo === undefined ? NOT_CONFIGURED : findPromoDecisionsNotApplied(db, promo, q))),
+    overdue_cases: await guarded("overdue_cases", () => findOverdueAgainstApprovedPolicy(db, q)),
+    stale_notices: await guarded("stale_notices", () => findStaleNoticesAgainstPolicy(db, q)),
+    orphaned_reservations: await guarded("orphaned_reservations", () => findOrphanedReservationsViaPort(ports.orphanFinder, q)),
+    provider_submission_missing_job_id: await guarded("provider_submission_missing_job_id", () => readExternal("provider_submission_missing_job_id", "provider_submission_missing_job_id", ports.providerSubmissionMissingJobId, q)),
+    unpersisted_delivered_artifact: await guarded("unpersisted_delivered_artifact", () => readExternal("unpersisted_delivered_artifact", "delivered_artifact_not_persisted", ports.unpersistedDeliveredArtifact, q)),
+    repeated_quote_authorization: await guarded("repeated_quote_authorization", () => readExternal("repeated_quote_authorization", "quote_authorized_repeatedly", ports.repeatedQuoteAuthorization, q)),
+    double_grant: await guarded("double_grant", () => readExternal("double_grant", "grant_applied_twice", ports.doubleGrant, q)),
   };
   const all = MONITOR_NAMES.map(name => monitors[name]);
   const findingCount = all.reduce((sum, outcome) => sum + (outcome.status === "checked" ? outcome.findings.length : 0), 0);
-  return Object.freeze({ ok: true as const, report: Object.freeze({ asOf: q.asOf.toISOString(), complete: all.every(outcome => outcome.status === "checked"), findingCount, monitors: Object.freeze(monitors) }) });
+  return Object.freeze({ ok: true as const, report: Object.freeze({ asOf: q.asOf.toISOString(), complete: all.every(outcome => outcome.status === "checked"), findingCount,
+    anyTruncated: all.some(outcome => outcome.status === "checked" && outcome.truncated), window: Object.freeze({ windowStart: q.windowStart.toISOString(), olderThan: q.olderThan.toISOString(), storefrontId: q.storefrontId }), monitors: Object.freeze(monitors) }) });
 }
