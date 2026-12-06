@@ -72,7 +72,11 @@ CREATE TABLE vynvori_commerce.digital_entitlements (
   created_at timestamptz NOT NULL DEFAULT now(),
   status_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT digital_entitlements_once UNIQUE (medusa_order_line_id, export_kind, source_version_id, export_profile_version),
-  CONSTRAINT digital_entitlements_artifact CHECK ((status = 'ready') = (artifact_id IS NOT NULL AND artifact_sha256 IS NOT NULL))
+  -- Artifact and its hash travel together; none before ready, both at ready, and a revoked or refunded entitlement keeps whatever
+  -- it had (the ready artifact is immutable, so revoking or refunding a ready entitlement must not need to clear it).
+  CONSTRAINT digital_entitlements_artifact CHECK ((artifact_id IS NULL) = (artifact_sha256 IS NULL)
+    AND (status <> 'ready' OR artifact_id IS NOT NULL)
+    AND (status NOT IN ('paid_pending_artifact', 'under_review') OR artifact_id IS NULL))
 );
 CREATE INDEX digital_entitlements_owner ON vynvori_commerce.digital_entitlements (owner_user_id, created_at DESC);
 

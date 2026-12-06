@@ -12,7 +12,7 @@ import { commercePool, commerceTarget, dropCommerce, freshIntake, seedFrozenVers
 
 // M4 S8 order intake (ADR-0030 D9): the one Neon transaction behind ingestCapturedPayment. All values are synthetic test data.
 const code = (c: string) => (e: unknown) => e instanceof CommerceStoreError && e.code === c;
-const source = readFileSync(new URL("../src/commerce-intake.ts", import.meta.url), "utf8");
+const source = readFileSync(new URL("../src/commerce-intake.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, ""); // code only, not comments
 const NOW = "2026-12-06T13:00:00.000Z";
 
 const eventFor = (id: string, extra: Record<string, unknown> = {}): IntakeEvent => ({
@@ -176,7 +176,9 @@ test("order intake against disposable PostgreSQL: idempotent under races, quaran
       await q("UPDATE vynvori_commerce.digital_entitlements SET status='ready', artifact_id='art_1', artifact_sha256=$1", ["e".repeat(64)]);
       await assert.rejects(q("UPDATE vynvori_commerce.digital_entitlements SET status='paid_pending_artifact', artifact_id=NULL, artifact_sha256=NULL"), /ready artifact is immutable|illegal transition/);
       await assert.rejects(q("UPDATE vynvori_commerce.digital_entitlements SET owner_user_id=gen_random_uuid()"), /only the status and the artifact may change/);
+      await assert.rejects(q("UPDATE vynvori_commerce.digital_entitlements SET status='refunded', artifact_id=NULL, artifact_sha256=NULL"), /ready artifact is immutable/);
       await q("UPDATE vynvori_commerce.digital_entitlements SET status='refunded'");
+      assert.equal((await q("SELECT artifact_id FROM vynvori_commerce.digital_entitlements")).rows[0].artifact_id, "art_1", "a refunded entitlement keeps its artifact record");
       await assert.rejects(q("UPDATE vynvori_commerce.digital_entitlements SET status='ready'"), /illegal transition/);
       await assert.rejects(q("DELETE FROM vynvori_commerce.digital_entitlements"), /append-only|restrict/);
     });
