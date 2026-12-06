@@ -171,20 +171,21 @@ try {
   assert.equal((await request(`/store/products/${b.product}`, { key: a.key })).status, 404);
   record("store.products_are_channel_scoped", { aSeesOnlyA: true, bSeesOnlyB: true, aReadingBProductStatus: 404 });
 
-  // Upstream issue #18112: on 2.23.1 the four taxonomy routes, with products expanded, return other channels' products.
-  const leaks = {};
+  // Upstream issue #18112: on 2.23.1 the four taxonomy routes, with products expanded, return other channels' products (S1
+  // executed this: every route leaked). Since M4 S6 (ADR-0030 D6; founder grant 2026-12-06) the foundation boundary denies them,
+  // so the built server can no longer show the leak itself; ADR-0030 requires re-checking upstream at every Medusa upgrade.
+  const denied = {};
   for (const [name, route] of [
     ["collection", `/store/collections/${ids.collection}?fields=*products`], ["category", `/store/product-categories/${ids.category}?fields=*products`],
     ["collections_list", "/store/collections?fields=*products"], ["categories_list", "/store/product-categories?fields=*products"],
     ["tags_list", "/store/product-tags?fields=*products"], ["types_list", "/store/product-types?fields=*products"],
   ]) {
     const response = await request(route, { key: a.key });
-    assert.equal(response.status, 200, name);
-    leaks[name] = response.text.includes(b.product);
+    assert.equal(response.status, 403, name); assert.equal(response.json?.code, "M2_OPERATION_DISABLED", name);
+    assert.equal(response.text.includes(b.product), false, name);
+    denied[name] = response.status;
   }
-  // Assert the current behaviour: the day this stops being true (an upstream fix), this fails and the ADR must be revisited.
-  assert.deepEqual(Object.values(leaks), [true, true, true, true, true, true], "issue #18112 is expected to reproduce on 2.23.1");
-  record("store.issue_18112_reproduces_on_2_23_1", { channelAKeyReturnsChannelBProduct: leaks, mitigation: "serve the public catalogue from /store/products only and deny the taxonomy routes in the foundation boundary" });
+  record("store.issue_18112_routes_denied_by_boundary", { status: denied, upstreamLeak: "reproduced in S1 on 2.23.1; re-check at every Medusa upgrade (ADR-0030)" });
   const regions = await request("/store/regions", { key: a.key });
   record("store.regions_are_not_channel_scoped", { aKeyListsRegionOfB: regions.json.regions.some(region => region.id === b.region) });
 
@@ -239,4 +240,17 @@ if (failure) throw failure;
   await fs.writeFile(path.join(evidence, "facts.json"), JSON.stringify(facts, null, 1));
   console.log(`Payments-surface facts recorded: ${facts.filter(f => f.name.startsWith("pay.")).length}`);
   if (paymentsFailure) throw paymentsFailure;
+}
+
+// 6. M4 S6 (ADR-0030). Append-only section granted by the founder on 2026-12-06. Personalized checkout in-process on the same
+//    disposable database: the locked add-line workflow, the completion guard and the fulfilment release guard. The probe uses
+//    its own synthetic channel and region and registers test-only settings in its own process; it asserts every fact it prints.
+{
+  let s6Failure;
+  try { await exec("p7-s6-personalization.cjs"); } catch (error) { s6Failure = error; }
+  await fs.writeFile(path.join(evidence, "runtime.log"), log);
+  await fs.writeFile(path.join(evidence, "facts.json"), JSON.stringify(facts, null, 1));
+  console.log(`S6 facts recorded: ${facts.filter(f => f.name.startsWith("s6.")).length}`);
+  if (s6Failure) throw s6Failure;
+  assert.ok(facts.filter(f => f.name.startsWith("s6.")).length >= 14, "every S6 fact ran");
 }

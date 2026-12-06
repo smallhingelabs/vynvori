@@ -38,7 +38,27 @@ export function privateMedusaBridge(settings: Extract<BridgeSettings, { enabled:
   function jwtSecret() { const value = container.resolve<ConfigModule>(ContainerRegistrationKeys.CONFIG_MODULE).projectConfig.http.jwtSecret; if (typeof value !== "string" || value.length < 32) throw new PrivateBridgeError(503, "BRIDGE_UNAVAILABLE"); return value; }
   async function stillCurrent(token: string, subject: string) { if ((await authority.verifyIdentity(token)).subject !== subject) throw new PrivateBridgeError(401, "BRIDGE_REAUTH_REQUIRED"); }
   const text = (value: unknown, maximum: number) => typeof value === "string" && value.length <= maximum && !/[\x00-\x1f\x7f]/.test(value) ? value : null;
+  function customerActor(headers: Headers, body: ExchangeBody) {
+    if (!headers.customerBearer || !/^Bearer [^\s]{1,8192}$/.test(headers.customerBearer)) throw new PrivateBridgeError(401, "BRIDGE_REAUTH_REQUIRED");
+    const actor = getAuthContextFromJwtToken(headers.customerBearer, jwtSecret(), ["bearer"], ["customer"], undefined,
+      { algorithms: ["HS256"], issuer: settings.origin, audience: "urn:vynvori:medusa:staging", ignoreExpiration: false, ignoreNotBefore: false });
+    if (!actor || actor.actor_id !== body.customerId || actor.auth_identity_id !== body.authIdentityId || actor.auth_provider !== "tcm" || actor.app_metadata?.customer_id !== body.customerId) throw new PrivateBridgeError(401, "BRIDGE_REAUTH_REQUIRED");
+  }
   return Object.freeze({
+    /**
+     * M4 S6 (ADR-0030): authenticates one personalized-checkout step exactly as `owned` does. The bridge proof signs the step's
+     * path and its whole flat body; the customer bearer, the central identity (live, with the central authority) and the
+     * customer binding are all re-checked before the step's work. There is no post-write re-check: it would only turn a
+     * committed write into an ambiguous failure.
+     */
+    async commerceActor(headers: Headers, path: string, body: Readonly<Record<string, string>>) {
+      if (!path.startsWith("/store/vynvori/") || typeof body.authIdentityId !== "string" || typeof body.customerId !== "string") throw new PrivateBridgeError(403, "BRIDGE_FORBIDDEN");
+      const token = credential(headers, body, path);
+      const actorBody = { authIdentityId: body.authIdentityId, customerId: body.customerId };
+      customerActor(headers, actorBody);
+      const current = await binding(token, actorBody);
+      return { customerId: current.customer.id };
+    },
     async exchange(headers: Headers, body: ExchangeBody) {
       const token = credential(headers, body, "/auth/customer/tcm/exchange"), current = await binding(token, body);
       await stillCurrent(token, current.identity.subject);

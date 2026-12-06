@@ -67,17 +67,21 @@ exports.default = async function ({ container }) {
   fact("cancel.authorized_payment", { status: authAfter.status, paymentCanceled: true, refunds: 0 });
 
   // 4. Fulfilment guard. createOrderFulfillmentWorkflow has only an after-the-fact hook (fulfillmentCreated); a throw there
-  //    must roll the fulfilment back. With the manual provider no external call exists to leak; a real provider call would
-  //    already have happened, so a pre-check on the Admin route is still needed for any non-manual provider.
+  //    must roll the fulfilment back. Since M4 S6 (founder grant 2026-12-06) the hook belongs to the production guard (one
+  //    handler per hook), so this proves the facts through it: the probe's channel is registered as a brand channel, which
+  //    makes the order guarded, and the release marker is written through the order module, standing in for M5 S12.
+  //    With the manual provider no external call exists to leak; a real provider call would already have happened.
   const fOrder = await placeOrder(v2, 29);
   const fo = await snapshot(fOrder);
   const levels = async () => (await query.graph({ entity: "inventory_level", fields: ["id", "stocked_quantity", "reserved_quantity"] })).data.sort((a, b) => a.id.localeCompare(b.id));
   const levelsBefore = await levels();
-  let blocked = true;
-  flows.createOrderFulfillmentWorkflow.hooks.fulfillmentCreated(async () => { if (blocked) throw new Error("SYNTHETIC_RELEASE_MARKER_ABSENT"); });
+  const { asValue } = require("@medusajs/framework/awilix");
+  const { randomBytes } = require("node:crypto");
+  container.register("vynvoriPersonalizationSettings", asValue({ channelForStorefront: new Map([["synthetic-p2", s.channel.id]]), sandbox: true,
+    keyRing: { signingKeyId: "SYN", keys: new Map([["SYN", randomBytes(32)]]) }, lockTimeoutSeconds: 5, lockTtlSeconds: 30 }));
   await drain();
   const run = () => flows.createOrderFulfillmentWorkflow(container).run({ input: { order_id: fOrder, items: fo.items.map(i => ({ id: i.id, quantity: Number(i.quantity) })) } });
-  await expectError(run(), /SYNTHETIC_RELEASE_MARKER_ABSENT/, "fulfilment.hook_throw_aborts_workflow");
+  await expectError(run(), /not released for fulfilment/, "fulfilment.hook_throw_aborts_workflow");
   const guardedEvents = await drain();
   const guarded = await snapshot(fOrder);
   assert.deepEqual(guarded.fulfillments, []);
@@ -85,10 +89,12 @@ exports.default = async function ({ container }) {
   assert.deepEqual(await levels(), levelsBefore);
   assert.equal(guardedEvents.filter(e => /fulfillment|reservation|inventory/.test(e)).length, 0, "no fulfilment, reservation or inventory event after a blocked attempt");
   fact("fulfilment.guard_rolls_back", { fulfillments: 0, fulfilledQuantity: 0, inventoryUnchanged: true, eventsReleased: 0 });
-  blocked = false;
+  await container.resolve(Modules.ORDER).updateOrders(fOrder, { metadata: { vynvori_release_v1: { schemaVersion: "vynvori-release.v1",
+    releasedLineIds: fo.items.map(i => i.id), qaDecisionId: "SYNTHETIC_QA", releasedAt: new Date().toISOString() } } });
   await run();
   assert.equal((await snapshot(fOrder)).fulfillments.length, 1);
   fact("fulfilment.allowed_when_marker_present", { fulfillments: 1 });
+  container.register("vynvoriPersonalizationSettings", asValue(undefined));
 
   // 5. Local event bus: a failing subscriber is not retried, and an event nobody listens to is dropped, not queued.
   let calls = 0;
