@@ -7,10 +7,11 @@ import { LedgerBusinessRejection, LedgerError, type LedgerDb } from "../src/ledg
 import { getHoldResolution, recordPromoReconciliationDecision, resolveReservationHold, type HoldResolutionOutcome } from "../src/ledger-hold-resolution";
 import { checkWalletInvariants } from "../src/ledger-invariants";
 import { claimPromo, getPromoClaim, markPromoOutcome } from "../src/ledger-promo";
+import { beginBundleClosure, closeBundleWithForfeiture, getBundleState, openRefinements, recordBundleDelivery, recordDeliveryEvent, reopenBundleAfterUnchargedFinal } from "../src/ledger-entitlements";
 import { authorizeQuote, getReservation, recordWorkflowRef, type ReservationRecord } from "../src/ledger-reservations";
 import { holdReservation, settleReservation } from "../src/ledger-settlement";
 import { disableLedgerTriggers, dropLedger, freshLedger, restoreLedgerTriggers, grantSyntheticCredits, ledgerPool, ledgerPoolAs, ledgerTarget, registerSyntheticGrantSource, syntheticProfileWithWallet } from "./ledger-fixture";
-import { SYNTHETIC_BUNDLE_HOLD, SYNTHETIC_CHARGES, SYNTHETIC_HOLDS, consent, currentPricePolicy, eligibilityPort, issueTestQuote } from "./ledger-reservation-fixture";
+import { SYNTHETIC_BUNDLE_HOLD, SYNTHETIC_CHARGES, SYNTHETIC_FINAL_HOLD, SYNTHETIC_HOLDS, consent, currentPricePolicy, eligibilityPort, issueTestQuote } from "./ledger-reservation-fixture";
 
 /**
  * M8a SA6 (ADR-0021 SA6 addendum, ADR-0027 D5/D6): attested hold resolution. Migration 0012 and src/ledger-hold-resolution.ts.
@@ -367,6 +368,70 @@ test("attested hold resolution (0012) in disposable PostgreSQL", { skip: ledgerT
       assert.equal(await stateOf(h.r0.reservationId), "reconciliation_hold");
       const report = await checkWalletInvariants(pool);
       assert.deepEqual(report.findings.map(f => f.invariant), ["SYNTHETIC_GRANT_SOURCE_REGISTERED"], JSON.stringify(report.findings));
+    });
+
+    // ---- SA6 follow-up F1 and F2 (migration 0013) ---------------------------------------------------------------------------------------
+    const NOTICE = "rcn-1";
+    const paidTerms = { customerConsentTermsVersion: "cc-1", expiryTermsVersion: "ex-1", partialRemedyTermsVersion: "pr-1", rightsNoticeVersion: "rn-1", qualityRemedyTermsVersion: "qr-1", refinementClosureNoticeVersion: NOTICE };
+    /** An open bundle (three delivered, refinements open) whose FIRST final is authorized, closure begun by it, dispatched and held for review. */
+    const heldFirstFinal = async () => {
+      const user = await syntheticProfileWithWallet(client);
+      await fund(user, SYNTHETIC_BUNDLE_HOLD + 3 * SYNTHETIC_FINAL_HOLD);
+      const a = await authorizeQuote(pool, { userId: user, quoteVersionId: await issueTestQuote(pool, user, "bundle", qid("bundle"), { paidTerms }), idempotencyKey: key("authorize"), consent: consent(), now: new Date(), pricePolicy: currentPricePolicy, eligibility: eligibilityPort() });
+      const packageId = a.packageId!, sys = () => ({ userId: user, component: "studio", packageId, idempotencyKey: key("s") });
+      for (const n of [1, 2, 3]) await recordDeliveryEvent(pool, { userId: user, component: "delivery-worker", packageId, idempotencyKey: key("dev"), sourceEventId: `evt-${packageId}-${n}`, artifactRef: `art-${packageId}-${n}` });
+      await recordBundleDelivery(pool, sys());
+      await openRefinements(pool, sys());
+      const final = (await authorizeQuote(pool, { userId: user, quoteVersionId: await issueTestQuote(pool, user, "final", qid("final"), { paidTerms }), idempotencyKey: key("final"), consent: consent(), now: new Date(), pricePolicy: currentPricePolicy, eligibility: eligibilityPort(), originalPackageId: packageId })).reservations[0]!;
+      await beginBundleClosure(pool, { ...sys(), trigger: { kind: "final_authorized", finalReservationId: final.reservationId } });
+      await recordWorkflowRef(pool, { userId: user, component: "workflow", reservationId: final.reservationId, workflowRef: "wf/" + randomUUID(), idempotencyKey: key("dispatch") });
+      await holdReservation(pool, { userId: user, component: "workflow", reservationId: final.reservationId, evidence: { transition: "hold", operationId: final.operationId, evidenceKind: "outcome_unknown", evidenceRef: "plane-b/unknown-1", reason: "outcome_unknown" }, idempotencyKey: key("hold") });
+      return { user, packageId, final, sys };
+    };
+    const resolveFinal = (h: Awaited<ReturnType<typeof heldFirstFinal>>, outcome: HoldResolutionOutcome) =>
+      resolveReservationHold(pool, { userId: h.user, component: "support", reservationId: h.final.reservationId, decisionId: randomUUID(), attestedStaffRef: STAFF, outcome, idempotencyKey: key("resolve") }, { providerEvidence: port(h.final.operationId, outcome) });
+
+    await t.test("F1 (0013): a held first final resolved as an uncharged failure (hold_release) reopens its bundle exactly as a verified release always did; while the hold is unresolved, or after hold_settle, it does not", async () => {
+      const h = await heldFirstFinal();
+      assert.equal((await getBundleState(pool, h.user, h.packageId)).state, "closure_pending");
+      await assert.rejects(reopenBundleAfterUnchargedFinal(pool, { ...h.sys(), finalReservationId: h.final.reservationId }), failure("INVALID_TRANSITION"), "an unresolved hold never reopens");
+      const done = await resolveFinal(h, "reconciled_uncharged_failure");
+      assert.equal(done.reservation.state, "released");
+      assert.deepEqual(await kinds(h.final.reservationId), ["hold", "hold_release", "reserve"]);
+      const reopened = await reopenBundleAfterUnchargedFinal(pool, { ...h.sys(), finalReservationId: h.final.reservationId });
+      assert.equal(reopened.state, "open_for_refinements", "the lock-out of SA6 F1 is gone");
+      assert.equal((await client.query("SELECT count(*)::int n FROM vynvori_ledger.refinement_slots WHERE package_id = $1 AND state = 'available'", [h.packageId])).rows[0].n, 2, "no slot was recreated or consumed");
+      assert.equal((await client.query("SELECT count(*)::int n FROM vynvori_ledger.ledger_package_events WHERE package_id = $1 AND to_state = 'open_for_refinements'", [h.packageId])).rows[0].n, 2, "one event per opening: delivery, then this reopen");
+      await assert.rejects(reopenBundleAfterUnchargedFinal(pool, { ...h.sys(), finalReservationId: h.final.reservationId }), failure("INVALID_TRANSITION"), "an open bundle is not reopened twice");
+
+      const d = await heldFirstFinal();
+      await resolveFinal(d, "reconciled_delivered");
+      await assert.rejects(reopenBundleAfterUnchargedFinal(pool, { ...d.sys(), finalReservationId: d.final.reservationId }), failure("INVALID_TRANSITION"), "a delivered final never reopens");
+      assert.equal((await closeBundleWithForfeiture(pool, { ...d.sys(), cause: { kind: "final_delivered", finalReservationId: d.final.reservationId }, refinementClosureNoticeVersion: NOTICE })).state, "closed", "and closure by delivery is unchanged");
+    });
+
+    await t.test("F1 (0013): the database guard still refuses a reopen event that cites the final of ANOTHER package (0013 widened one predicate only)", async () => {
+      const h = await heldFirstFinal();
+      await resolveFinal(h, "reconciled_uncharged_failure");
+      const other = await heldFirstFinal();
+      await resolveFinal(other, "reconciled_uncharged_failure");
+      await client.query("BEGIN");
+      try {
+        const command = randomUUID();
+        await client.query("INSERT INTO vynvori_ledger.ledger_commands(command_id,scope,idempotency_key,request_sha256,user_id,command_kind,outcome) VALUES($1,$2,$3,repeat('a',64),$4,'bundle_reopen','applied')", [command, `${h.user}:bundle_reopen`, key("raw"), h.user]);
+        await assert.rejects(client.query("INSERT INTO vynvori_ledger.ledger_package_events(package_event_id,user_id,package_id,command_id,from_state,to_state,final_reservation_id) VALUES(gen_random_uuid(),$1,$2,$3,'closure_pending','open_for_refinements',$4)", [h.user, h.packageId, command, other.final.reservationId]), (e: unknown) => (e as { code?: string }).code === "23000" && /reopening needs/.test((e as Error).message));
+      } finally { await client.query("ROLLBACK"); }
+    });
+
+    await t.test("F2 (0013): session_replication_role = replica no longer switches a ledger guard off; a superuser's direct bucket change is still refused", async () => {
+      const u = await syntheticProfileWithWallet(client);
+      await client.query("BEGIN");
+      try {
+        await client.query("SET LOCAL session_replication_role = replica");
+        await assert.rejects(client.query("UPDATE vynvori_ledger.wallets SET available_units = 7 WHERE user_id = $1", [u]), (e: unknown) => (e as { code?: string }).code === "23000", "the wallet guard fires although the session asked for replica mode");
+      } finally { await client.query("ROLLBACK"); }
+      assert.equal((await client.query("SELECT count(*)::int n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND NOT t.tgisinternal AND t.tgenabled <> 'A'")).rows[0].n, 0, "every ledger trigger is ENABLE ALWAYS");
+      assert.equal((await checkWalletInvariants(pool)).findings.some(f => f.invariant === "TRIGGER_NOT_ALWAYS" || f.invariant === "TRIGGER_DISABLED"), false);
     });
 
     // LAST subtest: it commits deliberately corrupt rows (every ledger trigger disabled for one transaction by the fixture superuser; replica mode no longer works since 0013) so the S8 check can be seen to find them.
