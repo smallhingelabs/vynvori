@@ -272,3 +272,87 @@ export async function failOutbox(db: CommerceDb, id: string, claimToken: string,
   if (!row) fail("STALE_CLAIM");
   return row!.state;
 }
+
+// ---- Website rate limits and idempotency (M4 S7, commerce 0002) -----------------------------------------------------------
+
+export type CommerceRateOperation = "QUOTE" | "CART_WRITE" | "CHECKOUT";
+const RATE_OPERATIONS: readonly CommerceRateOperation[] = ["QUOTE", "CART_WRITE", "CHECKOUT"];
+/** Structural ceilings (PostgreSQL integer range and one day of window), not policy: the caller chooses its own values below them. */
+const MAX_RATE_COUNT = 2_147_483_647, MAX_WINDOW_SECONDS = 86_400;
+
+/**
+ * One atomic admission on the database clock: the fixed window is computed once and the counter is an upsert that refuses past
+ * `max`. Every value comes from the caller's typed `M4_LIMIT_*` configuration; an unset or non-positive value is an error, never
+ * "unlimited". Returns true when admitted.
+ */
+export async function consumeCommerceRate(db: CommerceDb, input: { operation: CommerceRateOperation; ownerUserId: string; windowSeconds: number; max: number }): Promise<boolean> {
+  check(RATE_OPERATIONS.includes(input?.operation) && isUuid(input.ownerUserId));
+  const window = positiveInt(input.windowSeconds, MAX_WINDOW_SECONDS), max = positiveInt(input.max, MAX_RATE_COUNT);
+  const row = (await db.query<{ count: number | null }>(
+    `WITH w AS (SELECT date_bin(make_interval(secs => $2::integer), now(), TIMESTAMPTZ '1970-01-01 00:00:00+00') AS ws),
+      admitted AS (INSERT INTO ${S}.rate_limit_buckets AS b (bucket_key, window_start, count) SELECT $1, w.ws, 1 FROM w
+        ON CONFLICT (bucket_key, window_start) DO UPDATE SET count = b.count + 1 WHERE b.count < $3 RETURNING b.count)
+     SELECT (SELECT count FROM admitted) AS count`, [`${input.operation}:${input.ownerUserId}`, window, max])).rows[0];
+  return row?.count !== null && row?.count !== undefined;
+}
+
+/** Removes rate buckets whose window ENDED before `olderThan`; the caller's longest window guards against resetting a live one. */
+export async function pruneCommerceRateBuckets(db: CommerceDb, input: { olderThan: Date; now: Date; longestWindowSeconds: number }): Promise<number> {
+  check(input?.olderThan instanceof Date && input.now instanceof Date && !Number.isNaN(input.olderThan.getTime()) && !Number.isNaN(input.now.getTime()));
+  const longest = positiveInt(input.longestWindowSeconds, MAX_WINDOW_SECONDS);
+  check(input.olderThan.getTime() <= input.now.getTime() - longest * 1000);
+  const removed = (await db.query(`DELETE FROM ${S}.rate_limit_buckets WHERE window_start < $1`, [input.olderThan])).rowCount;
+  if (typeof removed !== "number") fail("CORRUPT_ROW"); // PostgreSQL always reports a count for DELETE
+  return removed as number;
+}
+
+export type IdempotentOperation = "CART_WRITE" | "CHECKOUT";
+const IDEMPOTENT_OPERATIONS: readonly IdempotentOperation[] = ["CART_WRITE", "CHECKOUT"];
+const CLIENT_KEY = /^[A-Za-z0-9._:-]{8,128}$/;
+/** Technical bound on a stored response (bytes of canonical JSON), not a business value. */
+const MAX_RESPONSE_BYTES = 16_384;
+export type IdempotentBegin =
+  | { state: "new"; token: string }
+  | { state: "replay"; status: number; body: Record<string, unknown> }
+  | { state: "conflict" }
+  | { state: "in_progress" };
+
+/**
+ * Claims (owner, operation, key) for one request. A new key is claimed under a fresh token. The same key and request hash replays
+ * the stored response once done, or answers `in_progress` while pending (a pending claim is never taken over: its step may have
+ * acted). The same key with another request hash is `conflict`.
+ */
+export async function beginIdempotent(db: CommerceDb, input: { ownerUserId: string; operation: IdempotentOperation; key: string; requestSha256: string }): Promise<IdempotentBegin> {
+  check(isUuid(input?.ownerUserId) && IDEMPOTENT_OPERATIONS.includes(input.operation) && matches(input.key, CLIENT_KEY) && matches(input.requestSha256, HEX64));
+  const token = randomUUID();
+  const inserted = await db.query(
+    `INSERT INTO ${S}.bff_idempotency(owner_user_id, operation, idempotency_key, request_sha256, state, claim_token)
+     VALUES($1, $2, $3, $4, 'pending', $5::uuid) ON CONFLICT (owner_user_id, operation, idempotency_key) DO NOTHING`,
+    [input.ownerUserId, input.operation, input.key, input.requestSha256, token]);
+  if (inserted.rowCount === 1) return { state: "new", token };
+  const row = (await db.query<{ request_sha256: string; state: string; response_status: number | null; response_body: unknown }>(
+    `SELECT request_sha256, state, response_status, response_body FROM ${S}.bff_idempotency WHERE owner_user_id = $1 AND operation = $2 AND idempotency_key = $3`,
+    [input.ownerUserId, input.operation, input.key])).rows[0];
+  if (!row) return { state: "in_progress" }; // a released claim between our insert and read: the caller may retry the same key
+  if (row.request_sha256 !== input.requestSha256) return { state: "conflict" };
+  if (row.state !== "done") return { state: "in_progress" };
+  if (!Number.isInteger(row.response_status) || !isPlainObject(row.response_body)) fail("CORRUPT_ROW");
+  return { state: "replay", status: row.response_status as number, body: row.response_body as Record<string, unknown> };
+}
+
+/** Stores the final response under the live claim token. A second finish, or one under another token, is STALE_CLAIM. */
+export async function finishIdempotent(db: CommerceDb, input: { token: string; status: number; body: Record<string, unknown> }): Promise<void> {
+  check(isUuid(input?.token) && Number.isInteger(input.status) && input.status >= 200 && input.status <= 499 && isPlainObject(input.body));
+  const encoded = canonicalJson(input.body);
+  check(Buffer.byteLength(encoded) <= MAX_RESPONSE_BYTES);
+  const result = await db.query(
+    `UPDATE ${S}.bff_idempotency SET state = 'done', response_status = $2, response_body = $3::jsonb, completed_at = now()
+      WHERE claim_token = $1::uuid AND state = 'pending'`, [input.token, input.status, encoded]);
+  if (result.rowCount !== 1) fail("STALE_CLAIM");
+}
+
+/** Releases a pending claim whose request never reached Medusa, so the same request may be sent again. Done rows are kept. */
+export async function abandonIdempotent(db: CommerceDb, input: { token: string }): Promise<void> {
+  check(isUuid(input?.token));
+  await db.query(`DELETE FROM ${S}.bff_idempotency WHERE claim_token = $1::uuid AND state = 'pending'`, [input.token]);
+}
