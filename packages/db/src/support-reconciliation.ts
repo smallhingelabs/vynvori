@@ -6,8 +6,8 @@ import { TransitionEvidenceV1Schema, type ProviderOutcomeEvidencePort } from "@v
 import { ReconciliationOutcomeV1Schema, SupportStorefrontIdV1Schema, type ReconciliationOutcomeV1 } from "@vynvori/contracts/support-internal";
 
 /**
- * M8a SA7 hold reconciliation, support side (ADR-0027 D5 and D6, ADR-0027 "M8a SA7" section; migration support 0006). Library only: nothing
- * under apps/ imports it yet (a static test enforces that); SA10 adds the gated staff route.
+ * M8a SA7 hold reconciliation, support side (ADR-0027 D5 and D6, ADR-0027 "M8a SA7" section; migration support 0006). Library. Exactly one app
+ * module imports it, the reviewed SA10c runtime `apps/web/src/server/support-runtime.ts` (a static test enforces that), and it wires NO provider-outcome evidence port.
  *
  * Two staff commands resolve ONE reconciliation hold, and only with one of the two authoritative outcomes of doc 22
  * (`reconciled_delivered`, `reconciled_uncharged_failure`):

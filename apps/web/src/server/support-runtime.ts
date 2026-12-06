@@ -2,6 +2,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { addCustomerEvidence, addStaffEvidence, assignCase, getCaseForStaff, getCustomerCase, listCasesForStaff, listCustomerCases, openCustomerCase, parseCaseEvidenceLimits, transitionCase } from "@vynvori/db/support-cases";
 import { decideQuarantine } from "@vynvori/db/support-quarantine";
+import { approveReconciliation, escalateReconciliation, proposeReconciliation, readReconciliationCase } from "@vynvori/db/support-reconciliation";
 import { authorizeRemedy, dryRunRemedy, readRemedyForStaff } from "@vynvori/db/support-remedies";
 import { parseStaffStepUpMaxAge } from "@vynvori/db/support-staff";
 import { getNoticeLogForStaff, listCustomerNotices, type BrandNoticeMap } from "@vynvori/db/support-notifications";
@@ -90,6 +91,12 @@ export function createSupportRuntime(env: Env, flags: FlagDeps = defaultFlagDeps
       authorizeRemedy: input => authorizeRemedy(pool, input, { stepUpMaxAgeSeconds }),
       dryRunRemedy: input => dryRunRemedy(pool, input, { stepUpMaxAgeSeconds }),
       decideQuarantine: input => decideQuarantine(pool, input, { stepUpMaxAgeSeconds }),
+      // Reconciliation: NO provider-outcome evidence port is wired. It would need a ledger composition that the ledger isolation rule (ADR-0021 D13) forbids until the founder decides
+      // the composition root (ADR-0027 "SA10 wiring"). Without it propose and approve answer EVIDENCE_REQUIRED and the hold stays; read and escalate need no ledger.
+      readReconciliation: input => readReconciliationCase(pool, input),
+      proposeReconciliation: input => proposeReconciliation(pool, input, { providerEvidence: undefined }, { stepUpMaxAgeSeconds }),
+      approveReconciliation: input => approveReconciliation(pool, input, { providerEvidence: undefined }, { stepUpMaxAgeSeconds }),
+      escalateReconciliation: input => escalateReconciliation(pool, input),
     },
   };
   return supportHttpHandlers(config, deps);

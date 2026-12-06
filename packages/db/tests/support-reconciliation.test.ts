@@ -125,7 +125,8 @@ test("pure: nothing under apps/ or packages/commerce imports the reconciliation 
       const path = join(directory, name), info = statSync(path);
       if (info.isDirectory()) { walk(path); continue; }
       if (!/\.(ts|tsx|mjs|js)$/.test(name) || /\.test\.|[\\/]tests[\\/]/.test(path)) continue;
-      if (/support-reconciliation|@vynvori\/db\/support-reconciliation/.test(readFileSync(path, "utf8"))) offenders.push(path);
+      // Only the one reviewed runtime (SA10c, support-runtime.ts, no ledger module and no evidence port) may import it.
+      if (!/[\\/]apps[\\/]web[\\/]src[\\/]server[\\/]support-runtime\.ts$/.test(path) && /support-reconciliation|@vynvori\/db\/support-reconciliation/.test(readFileSync(path, "utf8"))) offenders.push(path);
     }
   };
   for (const root of [here("../../../apps"), here("../../commerce/src")]) walk(root);
