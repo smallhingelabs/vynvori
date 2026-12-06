@@ -27,7 +27,7 @@ const migrationSql = () => readFileSync(here("../support-migrations/0003_cases.s
 const rollbackSql = () => readFileSync(here("../support-migrations/rollback/0003_cases.down.sql"), "utf8");
 const rollback5Sql = () => readFileSync(here("../support-migrations/rollback/0005_notifications.down.sql"), "utf8");
 const rollback4Sql = () => readFileSync(here("../support-migrations/rollback/0004_policy_versions.down.sql"), "utf8"); // 0004 sits above 0003: it goes first
-const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8"); // 0008 (SA9) sits above 0003: it goes first
+const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0007_remedies.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0006_reconciliation.down.sql"), "utf8"); // 0008 (SA9) and 0006 (SA7, rolled back right after it) sit above 0003: it goes first
 const strip = (sql: string) => sql.split("\n").filter(line => !line.trim().startsWith("--")).join("\n");
 const STATES = SupportCaseStateV1Schema.options, KINDS = SupportCaseKindV1Schema.options;
 
@@ -273,8 +273,8 @@ test("0003 cases: journal, five empty tables, ten definers, privileges and rollb
       assert.ok((await admin.query("SELECT to_regclass('vynvori_support.staff_grants') AS t")).rows[0].t !== null, "the staff tables remain");
       await assert.rejects(admin.query(rollbackSql()), sqlMessage(/is not applied/), "a second rollback refuses");
       const result = await applySupportMigrations(admin, { database: databaseFor("cases"), role: "synthetic", planSha256: supportMigrationPlan().digest });
-      assert.equal(result.applied, 4, "0003, 0004, 0005 and 0008 apply again");
-      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 6);
+      assert.equal(result.applied, 6, "0003, 0004, 0005, 0006, 0007 and 0008 apply again");
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 8);
       for (const table of CASE_TABLES) assert.equal((await admin.query(`SELECT count(*)::int AS n FROM vynvori_support.${table}`)).rows[0].n, 0);
     });
   } finally { await admin.end().catch(() => undefined); await dropSupport("cases").catch(() => undefined); }
@@ -609,7 +609,7 @@ test("customer and staff case commands under dedicated non-superuser roles (Post
 
     await t.test("review regressions: a replayed system fact never reopens a closed case; key spaces are per actor kind; a staff replay is bound to its actor; blank, oversized and malformed values are refused", async () => {
       // 1. an occurrence deduplicated onto an open case is remembered: replaying it after the case closed returns that case, never a new one
-      const sys = { ownerProfileId: customer, storefrontId: STORE, kind: "provider_unknown" as const, sourceKind: "unknown_hold" as const, subjectRef: "op-review-1", actor: "ledger-observer" };
+      const sys = { ownerProfileId: customer, storefrontId: STORE, kind: "persistence_failure" as const, sourceKind: "persistence_failure" as const, subjectRef: "op-review-1", actor: "ledger-observer" }; // not provider_unknown: that kind closes only through reconciliation (support 0007)
       const ref1 = "r1-" + randomUUID().slice(0, 6), ref2 = "r2-" + randomUUID().slice(0, 6);
       const first = await openSystemCase(db, { ...sys, sourceRef: ref1 }); assert.ok(first.ok); if (!first.ok) return;
       const second = await openSystemCase(db, { ...sys, sourceRef: ref2 }); assert.ok(second.ok && second.caseId === first.caseId && second.deduplicated);
