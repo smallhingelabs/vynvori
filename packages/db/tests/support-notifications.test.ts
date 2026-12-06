@@ -720,7 +720,7 @@ test("0005 notifications: rollback on an empty database (after 0008) drops only 
     const functionCount = async () => (await admin.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support'")).rows[0].n as number;
     const caseTriggers = async () => (await admin.query("SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname='vynvori_support' AND c.relname='case_events' AND NOT t.tgisinternal ORDER BY t.tgname")).rows.map(row => row.tgname as string);
     const triggersBefore = await caseTriggers(), functionsBefore = await functionCount();
-    assert.ok(triggersBefore.includes("case_events_zzz_notice")); assert.equal(functionsBefore, 90);
+    assert.ok(triggersBefore.includes("case_events_zzz_notice")); assert.equal(functionsBefore, 93);
     await assert.rejects(admin.query(rollbackSql()), sqlMessage(/later support migration is applied/), "0008 must be rolled back before 0005");
     await admin.query(rollback8Sql());
     await admin.query(rollbackSql());
@@ -735,7 +735,7 @@ test("0005 notifications: rollback on an empty database (after 0008) drops only 
     assert.equal(await functionCount(), functionsBefore); assert.deepEqual(await caseTriggers(), triggersBefore);
     for (const table of NOTICE_TABLES) assert.equal((await admin.query(`SELECT count(*)::int AS n FROM vynvori_support.${table}`)).rows[0].n, 0);
     await admin.end(); admin = await freshSupport("notifications");
-    assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 9);
+    assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 10);
   } finally { await admin.end().catch(() => undefined); await dropSupport("notifications").catch(() => undefined); }
 });
 

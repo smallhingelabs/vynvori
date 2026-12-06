@@ -274,7 +274,7 @@ test("0003 cases: journal, five empty tables, ten definers, privileges and rollb
       await assert.rejects(admin.query(rollbackSql()), sqlMessage(/is not applied/), "a second rollback refuses");
       const result = await applySupportMigrations(admin, { database: databaseFor("cases"), role: "synthetic", planSha256: supportMigrationPlan().digest });
       assert.equal(result.applied, 8, "0003, 0004, 0005, 0006, 0007, 0008, 0009 and 0010 apply again");
-      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 9);
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 10);
       for (const table of CASE_TABLES) assert.equal((await admin.query(`SELECT count(*)::int AS n FROM vynvori_support.${table}`)).rows[0].n, 0);
     });
   } finally { await admin.end().catch(() => undefined); await dropSupport("cases").catch(() => undefined); }
