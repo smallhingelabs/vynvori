@@ -185,6 +185,11 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
           const index = s.refused.findIndex(item => item.status === entry.status);
           if (index === -1) result.errors.push(entry.text); else { result.expectedRefusals.push({ status: entry.status, path: new URL(s.refused[index].url).pathname }); s.refused.splice(index, 1); }
         }
+        // Closing a page destroys its document just as a navigation does: let the router go quiet first, or WebKit logs a prefetch it cancels as an
+        // "access control checks" console error. A page that never goes quiet is reported, not hidden.
+        for (const open of context.pages()) {
+          try { await open.settleRsc?.(); } catch (error) { result.errors.push(`${error.message} (at session close)`); }
+        }
         await context.close();
       };
       // Start a session on the chosen scenario through the simulation controls on /studio.
