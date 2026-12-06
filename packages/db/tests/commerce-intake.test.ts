@@ -36,7 +36,7 @@ test("D13 static: intake imports nothing from the ledger, never reads Medusa's d
   assert.doesNotMatch(source, /FROM\s+medusa|public\.\w+/i);
   assert.doesNotMatch(source, /INSERT\s+INTO\s+vynvori_production/i, "jobs only via vynvori_production.intake_production_job");
   assert.match(source, /vynvori_production\.intake_production_job\(/);
-  assert.doesNotMatch(source, /digital_entitlements/, "S8 creates no entitlement (export lines are S12)");
+  assert.doesNotMatch(source, /INSERT\s+INTO\s+vynvori_commerce\.digital_entitlements/i, "S8 and S10 create no entitlement (export lines are S12); S10 only moves an existing one to refunded or revoked");
   assert.doesNotMatch(source, /\?\?\s*\d|\|\|\s*\d|DEFAULT\s+\d/, "no numeric default");
 });
 
@@ -255,7 +255,8 @@ test("order intake against disposable PostgreSQL: idempotent under races, quaran
         after = batch.at(-1)!.inboxId;
       }
       for (const id of ids) assert.ok(seen.includes(id), `${id} is reached by paging`);
-      assert.ok(!seen.includes("evt_with_finding") && !seen.includes("evt_s10"), "parked with a finding, or for S10, is not re-checked");
+      assert.ok(!seen.includes("evt_with_finding"), "parked with a finding for a human is not re-checked");
+      assert.ok(seen.includes("evt_s10"), "S10: a refund or cancel hint S9 parked as NOT_HANDLED_YET is re-checked, now that S10 handles it");
       assert.ok(!seen.includes("evt_unavail"), "an event that was ingested later is not re-checked");
       assert.equal(new Set(seen).size, seen.length, "no event twice in one pass");
       await assert.rejects(eventsToRecheck(pool, 0, null), code("INVALID_ARGUMENT"));

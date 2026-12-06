@@ -1,6 +1,8 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import { OrderPaidVerifiedEventV1Schema, type OrderPaidVerifiedEventV1 } from "@vynvori/contracts/commerce-events";
+import {
+  OrderCanceledEventV1Schema, OrderPaidVerifiedEventV1Schema, PaymentRefundedEventV1Schema, type OrderPaidVerifiedEventV1,
+} from "@vynvori/contracts/commerce-events";
 import {
   CommerceStoreError, enqueueOutbox, getQuoteForOwner, markInboxEvent, receiveInboxEvent, type CommerceDb, type InboxEvent,
 } from "./commerce-store";
@@ -247,6 +249,126 @@ export async function recordParked(pool: CommercePool, event: IntakeEvent, input
   });
 }
 
+// ---- M4 S10 refund, cancel and out-of-order (ADR-0030 D10) ---------------------------------------------------------------
+
+/** The authoritative refund and cancel state of one order, as fetched from Medusa by `ingestReversal` (commerce-ingest.ts). */
+export type VerifiedReversal = Readonly<{
+  medusaOrderId: string; orderCanceled: boolean; capturedMinor: number; refundedMinor: number;
+  refunds: readonly Readonly<{ medusaRefundId: string; amountMinor: number }>[]; verifiedAt: string;
+}>;
+export type ReversalOutcome =
+  /** Jobs moved to `cancelled_before_release` (and entitlements to refunded or revoked) in this transaction. */
+  | { kind: "reversed"; inboxId: string; jobsCancelled: number; refundsRecorded: number; canceledRecorded: boolean }
+  /** A partial refund: history recorded and an open finding raised; jobs stay pending (held for a human; M5 re-fetches). */
+  | { kind: "partial_refund"; inboxId: string; refundsRecorded: number }
+  /** Everything was already recorded, or the jobs were already cancelled (a late refund): history appended, nothing else moved. */
+  | { kind: "recorded"; inboxId: string; refundsRecorded: number; canceledRecorded: boolean }
+  /** Medusa shows nothing captured (an authorized-only cancel): nothing to reverse. */
+  | { kind: "nothing_captured"; inboxId: string }
+  /** Captured but not ingested yet: parked (with one finding per order) and looked at again by the reconciler. */
+  | { kind: "not_ingested"; inboxId: string }
+  | { kind: "duplicate"; inboxId: string; status: InboxEvent["status"] }
+  | { kind: "event_conflict"; inboxId: string };
+export const ORDER_CANCELED_TOPIC = "commerce.order_canceled.v1";
+export const PAYMENT_REFUNDED_TOPIC = "commerce.payment_refunded.v1";
+/** Technical bound on refunds per order in one fetch (Medusa answers one order's payment state). */
+const MAX_REFUNDS = 200;
+
+function checkReversal(reversal: VerifiedReversal) {
+  check(isRecord(reversal) && MEDUSA_ID.test(reversal.medusaOrderId) && typeof reversal.orderCanceled === "boolean" && amount(reversal.capturedMinor)
+    && amount(reversal.refundedMinor) && reversal.refundedMinor <= reversal.capturedMinor && ISO.test(reversal.verifiedAt)
+    && Array.isArray(reversal.refunds) && reversal.refunds.length <= MAX_REFUNDS);
+  const seen = new Set<string>();
+  let sum = 0;
+  for (const refund of reversal.refunds) {
+    check(isRecord(refund) && MEDUSA_ID.test(refund.medusaRefundId) && amount(refund.amountMinor) && !seen.has(refund.medusaRefundId));
+    seen.add(refund.medusaRefundId); sum += refund.amountMinor;
+  }
+  check(sum === reversal.refundedMinor);
+}
+
+/**
+ * Records one order's refunds and cancel (D10) in ONE transaction. History is appended (one `commerce_order_events` row per
+ * refund id and one per cancel, each unique), never erased. When the order is fully reversed (cancelled, or refunded up to the
+ * captured amount the mirror verified), every job still pending moves to `cancelled_before_release` through the production
+ * definer, and every live entitlement moves to `refunded` (money returned) or `revoked`. A partial refund only records and raises
+ * a finding: the job stays pending, and the release step (M5) re-fetches the payment state. One outbox row per newly recorded
+ * refund and per cancel. Idempotent: the same event is `duplicate`; another event for the same facts records nothing new.
+ */
+export async function recordReversal(pool: CommercePool, event: IntakeEvent, reversal: VerifiedReversal): Promise<ReversalOutcome> {
+  checkEvent(event); checkReversal(reversal);
+  return inTransaction(pool, async tx => {
+    const inbox = await lockedInbox(tx, event);
+    if (inbox.conflict) return { kind: "event_conflict", inboxId: inbox.event.id };
+    if (inbox.event.status === "processed" || inbox.event.status === "quarantined") return { kind: "duplicate", inboxId: inbox.event.id, status: inbox.event.status };
+    const orderId = reversal.medusaOrderId;
+    const mirror = (await tx.query<{ captured_minor: string }>(
+      `SELECT captured_minor::text AS captured_minor FROM vynvori_commerce.commerce_orders WHERE medusa_order_id = $1`, [orderId])).rows[0];
+    if (!mirror) {
+      if (reversal.capturedMinor === 0) { await markInboxEvent(tx, inbox.event.id, "processed", null); return { kind: "nothing_captured", inboxId: inbox.event.id }; }
+      // Captured, refunded or cancelled, and not ingested (yet): an intake may be in flight, or the capture was quarantined. The
+      // event waits for the reconciler; a human is told once per order.
+      if (inbox.event.status === "received") await markInboxEvent(tx, inbox.event.id, "parked", "ORDER_NOT_INGESTED");
+      await raiseFinding(tx, { key: `order:${orderId}:reversal_before_intake`, code: "REVERSAL_BEFORE_INTAKE", medusaOrderId: orderId, inboxId: inbox.event.id,
+        detail: { refundedMinor: reversal.refundedMinor, orderCanceled: reversal.orderCanceled } });
+      return { kind: "not_ingested", inboxId: inbox.event.id };
+    }
+    const correlationId = `${event.producer}:${event.eventId}`.slice(0, 160).replace(/[^A-Za-z0-9._:-]/g, "_");
+    let refundsRecorded = 0, canceledRecorded = false;
+    const newRefunds: string[] = [];
+    for (const refund of reversal.refunds) {
+      const added = (await tx.query(
+        `INSERT INTO vynvori_commerce.commerce_order_events(medusa_order_id,kind,medusa_ref_id,amount_minor,inbox_id) VALUES($1,'payment_refunded',$2,$3,$4::bigint)
+         ON CONFLICT (medusa_order_id, kind, medusa_ref_id) DO NOTHING`, [orderId, refund.medusaRefundId, refund.amountMinor, inbox.event.id])).rowCount === 1;
+      if (!added) continue;
+      refundsRecorded++; newRefunds.push(refund.medusaRefundId);
+      const key = `payment_refunded:${refund.medusaRefundId}`;
+      const message = PaymentRefundedEventV1Schema.parse({
+        eventId: key, eventType: PAYMENT_REFUNDED_TOPIC, occurredAt: reversal.verifiedAt, producer: "vynvori-reconciler", schemaVersion: 1,
+        aggregateType: "order", aggregateId: orderId, correlationId, idempotencyKey: key, payload: { medusaOrderId: orderId, medusaRefundId: refund.medusaRefundId } });
+      await enqueueOutbox(tx, { topic: PAYMENT_REFUNDED_TOPIC, aggregateId: orderId, idempotencyKey: key, payload: message as unknown as Record<string, unknown> });
+    }
+    if (reversal.orderCanceled) {
+      canceledRecorded = (await tx.query(
+        `INSERT INTO vynvori_commerce.commerce_order_events(medusa_order_id,kind,medusa_ref_id,amount_minor,inbox_id) VALUES($1,'order_canceled',$1,NULL,$2::bigint)
+         ON CONFLICT (medusa_order_id, kind, medusa_ref_id) DO NOTHING`, [orderId, inbox.event.id])).rowCount === 1;
+      if (canceledRecorded) {
+        const key = `order_canceled:${orderId}`;
+        const message = OrderCanceledEventV1Schema.parse({
+          eventId: key, eventType: ORDER_CANCELED_TOPIC, occurredAt: reversal.verifiedAt, producer: "vynvori-reconciler", schemaVersion: 1,
+          aggregateType: "order", aggregateId: orderId, correlationId, idempotencyKey: key, payload: { medusaOrderId: orderId } });
+        await enqueueOutbox(tx, { topic: ORDER_CANCELED_TOPIC, aggregateId: orderId, idempotencyKey: key, payload: message as unknown as Record<string, unknown> });
+      }
+    }
+    // Fully reversed against the captured amount the MIRROR verified at intake, not a number this event carries.
+    const recordedRefunds = (await tx.query<{ refunded: string }>(
+      `SELECT COALESCE(sum(amount_minor), 0)::text AS refunded FROM vynvori_commerce.commerce_order_events WHERE medusa_order_id = $1 AND kind = 'payment_refunded'`, [orderId])).rows[0];
+    if (!recordedRefunds) throw new CommerceStoreError("CORRUPT_ROW");
+    const refunded = BigInt(recordedRefunds.refunded), captured = BigInt(mirror.captured_minor);
+    const canceled = reversal.orderCanceled || (await tx.query(
+      `SELECT 1 FROM vynvori_commerce.commerce_order_events WHERE medusa_order_id = $1 AND kind = 'order_canceled'`, [orderId])).rowCount === 1;
+    if (canceled || refunded >= captured) {
+      const reason = canceled ? "ORDER_CANCELED" : "FULL_REFUND";
+      const moved = (await tx.query<{ moved: number }>(`SELECT vynvori_production.cancel_production_jobs_before_release($1, $2) AS moved`, [orderId, reason])).rows[0];
+      await tx.query(
+        `UPDATE vynvori_commerce.digital_entitlements SET status = $2 WHERE medusa_order_id = $1 AND status IN ('paid_pending_artifact', 'under_review', 'ready')`,
+        [orderId, refunded > 0n ? "refunded" : "revoked"]);
+      await markInboxEvent(tx, inbox.event.id, "processed", null);
+      if (!moved) throw new CommerceStoreError("CORRUPT_ROW");
+      const jobsCancelled = Number(moved.moved);
+      if (jobsCancelled === 0) return { kind: "recorded", inboxId: inbox.event.id, refundsRecorded, canceledRecorded };
+      return { kind: "reversed", inboxId: inbox.event.id, jobsCancelled, refundsRecorded, canceledRecorded };
+    }
+    for (const refundId of newRefunds) {
+      await raiseFinding(tx, { key: `order:${orderId}:partial_refund:${refundId}`, code: "PARTIAL_REFUND", medusaOrderId: orderId, inboxId: inbox.event.id,
+        detail: { refundedMinor: Number(refunded), capturedMinor: Number(captured) } });
+    }
+    await markInboxEvent(tx, inbox.event.id, "processed", null);
+    if (newRefunds.length > 0) return { kind: "partial_refund", inboxId: inbox.event.id, refundsRecorded };
+    return { kind: "recorded", inboxId: inbox.event.id, refundsRecorded, canceledRecorded };
+  });
+}
+
 // ---- M4 S9 reconciler state (commerce 0004; ADR-0030 D8) ----------------------------------------------------------------
 
 export type ReconcilePosition = Readonly<{ updatedAt: string; orderId: string }>;
@@ -296,7 +418,8 @@ export async function releaseReconcileCursor(pool: CommercePool, lease: Reconcil
 export type RecheckEvent = Readonly<{ inboxId: string; event: IntakeEvent }>;
 /**
  * Inbox events that are waiting to be looked at again: `received` (a receiver that crashed after recording, before ingesting)
- * and `parked` WITHOUT a finding (Medusa unavailable, or not captured yet). Keyset pages by inbox id, strictly after `afterInboxId`
+ * and `parked` for a reason that can change by itself (Medusa unavailable, not captured yet; S10: a refund or cancel that came
+ * before intake, and S9's parked `NOT_HANDLED_YET` refund and cancel hints, which S10 now handles). Keyset pages by inbox id, strictly after `afterInboxId`
  * (null: from the start), at most `limit` (the caller's page size). Paging, not "the oldest N", so that events which stay parked
  * (an order authorized but never captured) cannot starve newer ones.
  */
@@ -304,7 +427,7 @@ export async function eventsToRecheck(pool: CommercePool, limit: number, afterIn
   check(Number.isSafeInteger(limit) && limit >= 1 && limit <= 500 && (afterInboxId === null || (typeof afterInboxId === "string" && /^[1-9][0-9]{0,18}$/.test(afterInboxId))));
   return withConnection(pool, async db => (await db.query<{ id: string; producer: string; event_id: string; nonce: string; event_type: string; envelope: Record<string, unknown> }>(
     `SELECT id::text AS id, producer, event_id, nonce, event_type, envelope FROM vynvori_commerce.integration_inbox
-      WHERE (status = 'received' OR (status = 'parked' AND status_reason IN ('MEDUSA_UNAVAILABLE', 'NOT_CAPTURED'))) AND id > $2::bigint
+      WHERE (status = 'received' OR (status = 'parked' AND status_reason IN ('MEDUSA_UNAVAILABLE', 'NOT_CAPTURED', 'NOT_HANDLED_YET', 'ORDER_NOT_INGESTED'))) AND id > $2::bigint
       ORDER BY id LIMIT $1`, [limit, afterInboxId ?? "0"])).rows
     .map(row => Object.freeze({ inboxId: row.id, event: Object.freeze({ producer: row.producer, eventId: row.event_id, nonce: row.nonce, eventType: row.event_type, envelope: row.envelope }) })));
 }
