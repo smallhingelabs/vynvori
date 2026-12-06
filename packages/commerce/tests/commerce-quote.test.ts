@@ -103,6 +103,19 @@ test("the same request twice returns the same quote; the same key with another r
   await refuses("IDEMPOTENCY_CONFLICT", () => issueQuote(d2, OWNER, request({ medusaVariantId: "variant_SYN_L" }), signal));
 });
 
+test("a replay never revives an expired quote or one priced under an older policy: a new key is required", async () => {
+  const { deps: d, quotes } = deps();
+  const first = await issueQuote(d, OWNER, request(), signal);
+  const later = deps({ now: () => new Date(first.record.expiresAt) });
+  (later.deps as { quotes: QuoteStorePort }).quotes = quotes;
+  await refuses("QUOTE_REPLAY_STALE", () => issueQuote(later.deps, OWNER, request(), signal));
+  const repriced = deps({ pricePolicy: { async read() { return { ...POLICY, pricePolicyVersion: "SYN-policy-2" }; } } });
+  (repriced.deps as { quotes: QuoteStorePort }).quotes = quotes;
+  await refuses("QUOTE_REPLAY_STALE", () => issueQuote(repriced.deps, OWNER, request(), signal));
+  const fresh = await issueQuote(later.deps, OWNER, request({ idempotencyKey: "idem-SYN-0002" }), signal);
+  assert.equal(fresh.replayed, false); assert.notEqual(fresh.record.quoteId, first.record.quoteId);
+});
+
 test("another owner's composition is NOT_FOUND, read through the owner-scoped store before anything else", async () => {
   const { deps: d, quotes } = deps();
   await refuses("NOT_FOUND", () => issueQuote(d, OTHER, request(), signal), quotes);

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -64,16 +64,29 @@ test("tampering with ANY signed field is rejected", () => {
   for (const [name, value] of Object.entries(tampered)) {
     const result = verifyQuote({ ...base, [name]: value } as typeof base, twoKeys, MID);
     assert.equal(result.ok, false, name);
-    if (name !== "schemaVersion") assert.ok(!result.ok && ["HASH_MISMATCH", "BAD_SIGNATURE"].includes(result.reason), `${name}: ${JSON.stringify(result)}`);
+    if (name !== "schemaVersion") assert.ok(!result.ok && ["HASH_MISMATCH", "BAD_SIGNATURE", "MALFORMED"].includes(result.reason), `${name}: ${JSON.stringify(result)}`);
   }
   assert.equal(Object.keys(tampered).length, Object.keys(signedFieldsOf(fields())).length, "every signed field is covered");
   // A recomputed content hash without the key still fails on the signature.
-  const forged = { ...base, unitPriceMinor: 1, components: [{ ...base.components[0]!, amountMinor: 1 }] };
+  const forged = { ...base, unitPriceMinor: 1, components: [{ ...base.components[0]!, amountMinor: 1 }] }; // consistent, so only the key stops it
   const rehashed = { ...forged, contentSha256: createHash("sha256").update(canonicalQuoteEncoding(forged)).digest("hex") };
   assert.deepEqual(verifyQuote(rehashed, ring(), MID), { ok: false, reason: "BAD_SIGNATURE" });
   assert.deepEqual(verifyQuote({ ...base, signature: "0".repeat(64) }, ring(), MID), { ok: false, reason: "BAD_SIGNATURE" });
   assert.deepEqual(verifyQuote({ ...base, signature: "XYZ" }, ring(), MID), { ok: false, reason: "MALFORMED" });
   assert.deepEqual(verifyQuote({ ...base, contentSha256: "0".repeat(64) }, ring(), MID), { ok: false, reason: "HASH_MISMATCH" });
+});
+
+test("a signed record that breaks a structural invariant or uses a non-canonical timestamp is MALFORMED, even with a valid signature", () => {
+  for (const over of [
+    { quantity: 2 }, { unitPriceMinor: 2223 }, { components: [{ kind: "print_option", policyLineId: "SYN", zoneId: null, amountMinor: -1 }], unitPriceMinor: -1 },
+    { zones: ["front", "back"] }, { zones: ["front", "front"] }, { issuedAt: "2026-12-05T10:00:00Z" }, { expiresAt: "Sat, 05 Dec 2026 10:15:00 GMT" },
+  ] as Partial<QuoteSignedFields>[]) assert.deepEqual(verifyQuote(signed(over), ring(), MID), { ok: false, reason: "MALFORMED" }, JSON.stringify(over));
+});
+
+test("the HMAC is domain-separated: a bare HMAC over the encoding with the same key does not verify", () => {
+  const f = fields(), encoding = canonicalQuoteEncoding(f);
+  const bare = createHmac("sha256", KEY_A).update(encoding).digest("hex");
+  assert.deepEqual(verifyQuote({ ...f, contentSha256: createHash("sha256").update(encoding).digest("hex"), signature: bare }, ring(), MID), { ok: false, reason: "BAD_SIGNATURE" });
 });
 
 test("the encoding is independent of key order (jsonb) but not of array order, and refuses non-integers and missing fields", () => {
@@ -105,6 +118,8 @@ test("key rings are validated: 1..2 keys, at least 32 bytes, signing key present
   bad(undefined); bad({ signingKeyId: "k-a", keys: new Map() }); bad(ring("k-z")); bad(ring("k-a", [["k-a", randomBytes(31)]]));
   bad(ring("k-a", [["k-a", KEY_A], ["k-b", KEY_B], ["k-c", randomBytes(32)]])); bad(ring("bad id!", [["bad id!", KEY_A]]));
   bad({ signingKeyId: "k-a", keys: { "k-a": KEY_A } });
+  bad(ring("k-a", [["k-a", KEY_A], ["k-b", Buffer.from(KEY_A)]])); // the same bytes under two ids
+  bad(ring("k-a", [["k-a", Buffer.alloc(32)]])); bad(ring("k-a", [["k-a", Buffer.alloc(64, 7)]])); // constant bytes
   assert.throws(() => signQuote(fields({ keyId: "k-b" }), ring("k-a", [["k-a", KEY_A], ["k-b", KEY_B]])), QuoteCoreError);
 });
 

@@ -26,7 +26,7 @@ import { assertKeyRing, QUOTE_SCHEMA_VERSION, signQuote, verifyQuote, type Quote
 export type CommerceQuoteErrorCode =
   | "QUOTE_NOT_CONFIGURED" | "INVALID_REQUEST" | "NOT_FOUND" | "COMPOSITION_UNTAGGED" | "VERSION_STALE" | "VERSION_BLOCKED"
   | "PROFILE_NOT_QUOTABLE" | "NOTHING_TO_PRINT" | "PRICE_POLICY_NOT_CONFIGURED" | "ZONES_NOT_OFFERED" | "VARIANT_NOT_OFFERED"
-  | "IDEMPOTENCY_CONFLICT";
+  | "IDEMPOTENCY_CONFLICT" | "QUOTE_REPLAY_STALE";
 export class CommerceQuoteError extends Error {
   constructor(readonly code: CommerceQuoteErrorCode) { super(code); this.name = "CommerceQuoteError"; }
 }
@@ -155,8 +155,8 @@ export async function issueQuote(deps: QuoteDeps, ownerUserId: string, body: unk
 
   const policy = deps.pricePolicy ? await deps.pricePolicy.read(config.storefrontId, signal) : null;
   if (!policy) throw new CommerceQuoteError("PRICE_POLICY_NOT_CONFIGURED");
-  const key = zones.join("\u0000");
-  const offered = policy.printOptions.filter(option => [...new Set(option.zones)].sort().join("\u0000") === key);
+  const sameZones = (optionZones: readonly string[]) => { const sorted = [...new Set(optionZones)].sort(); return sorted.length === zones.length && sorted.every((zone, i) => zone === zones[i]); };
+  const offered = policy.printOptions.filter(option => sameZones(option.zones));
   if (offered.length !== 1) throw new CommerceQuoteError("ZONES_NOT_OFFERED"); // none, or an ambiguous policy: never pick one
   const option = offered[0]!;
 
@@ -184,6 +184,11 @@ export async function issueQuote(deps: QuoteDeps, ownerUserId: string, body: unk
     if (error instanceof Error && (error as { code?: unknown }).code === "IDEMPOTENCY_CONFLICT") throw new CommerceQuoteError("IDEMPOTENCY_CONFLICT");
     throw error;
   }
+  // A replay returns the stored quote only while it is still valid and was priced under the policy in force now; otherwise the
+  // client must ask again under a NEW Idempotency-Key (a key never renews an old quote, and never re-prices silently).
+  if (stored.replayed && (!verifyQuote(stored.quote, config.keyRing, now).ok || stored.quote.pricePolicyVersion !== policy.pricePolicyVersion)) {
+    throw new CommerceQuoteError("QUOTE_REPLAY_STALE");
+  }
   return Object.freeze({ view: toView(stored.quote), record: stored.quote, replayed: stored.replayed });
 }
 
@@ -201,7 +206,8 @@ export type ContextVerification = QuoteVerification | { ok: false; reason: "OWNE
 
 /**
  * Verifies a quote for the caller's own authenticated context (the S6/S7 re-checks): signature and clock through the core, then
- * binding. A quote replayed under another owner, another brand or another channel is refused, and a `sandbox_quote_only` quote
+ * binding. Callers never trust an issue response instead of this check, and they also compare the quote's variant, region and
+ * currency with the cart and line they act on (this function does not know them). A quote replayed under another owner, another brand or another channel is refused, and a `sandbox_quote_only` quote
  * is refused outside a sandbox deployment (D3).
  */
 export function verifyQuoteFor(record: CommerceQuoteRecordV1, context: QuoteContext, keyRing: QuoteKeyRing, now: Date): ContextVerification {

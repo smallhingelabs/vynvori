@@ -35,6 +35,10 @@ export class QuoteCoreError extends Error {
 
 const KEY_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
+/** The only timestamp form a quote carries (Date#toISOString): it round-trips byte-for-byte through the store. */
+const ISO_MS_Z = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+/** Domain separation: these key bytes sign quotes only, even if the same bytes were ever reused for another MAC. */
+const HMAC_DOMAIN = "vynvori.commerce-quote.v1\n";
 const SIGNED_KEYS: readonly (keyof QuoteSignedFields)[] = [
   "schemaVersion", "quoteId", "ownerUserId", "storefrontId", "medusaSalesChannelId", "compositionId", "compositionVersionId", "sceneSha256",
   "printProfileId", "printProfileVersion", "profileStatus", "medusaVariantId", "zones", "medusaRegionId", "currency", "components",
@@ -86,11 +90,17 @@ export function signedFieldsOf(record: QuoteSignedFields): QuoteSignedFields {
 /** Throws unless the ring has 1..2 keys of at least 32 bytes with valid ids, and the signing key is one of them. */
 export function assertKeyRing(ring: QuoteKeyRing): void {
   if (!ring || !(ring.keys instanceof Map) || ring.keys.size < 1 || ring.keys.size > QUOTE_KEY_RING_MAX || !ring.keys.has(ring.signingKeyId)) throw new QuoteCoreError("KEY_RING_INVALID");
-  for (const [id, key] of ring.keys) if (!KEY_ID.test(id) || !(key instanceof Uint8Array) || key.byteLength < QUOTE_KEY_MIN_BYTES) throw new QuoteCoreError("KEY_RING_INVALID");
+  const seen = new Set<string>();
+  for (const [id, key] of ring.keys) {
+    if (!KEY_ID.test(id) || !(key instanceof Uint8Array) || key.byteLength < QUOTE_KEY_MIN_BYTES) throw new QuoteCoreError("KEY_RING_INVALID");
+    const hex = Buffer.from(key).toString("hex");
+    if (seen.has(hex) || key.every(byte => byte === key[0])) throw new QuoteCoreError("KEY_RING_INVALID"); // duplicate or constant bytes
+    seen.add(hex);
+  }
 }
 
 const sha256Hex = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
-const hmacHex = (key: Uint8Array, text: string) => createHmac("sha256", key).update(text, "utf8").digest("hex");
+const hmacHex = (key: Uint8Array, text: string) => createHmac("sha256", key).update(HMAC_DOMAIN + text, "utf8").digest("hex");
 
 /** Signs under the ring's signing key. `fields.keyId` must already name that key (it is itself a signed field). */
 export function signQuote(fields: QuoteSignedFields, ring: QuoteKeyRing): QuoteSignature {
@@ -116,8 +126,14 @@ export function verifyQuote(record: QuoteSignedFields & QuoteSignature, ring: Qu
   try { encoding = canonicalQuoteEncoding(signedFieldsOf(record)); } catch { return { ok: false, reason: "MALFORMED" }; }
   if (record.schemaVersion !== QUOTE_SCHEMA_VERSION || typeof record.contentSha256 !== "string" || !HEX64.test(record.contentSha256)
     || typeof record.signature !== "string" || !HEX64.test(record.signature)) return { ok: false, reason: "MALFORMED" };
+  if (!ISO_MS_Z.test(record.issuedAt) || !ISO_MS_Z.test(record.expiresAt)) return { ok: false, reason: "MALFORMED" };
   const issued = Date.parse(record.issuedAt), expires = Date.parse(record.expiresAt);
   if (Number.isNaN(issued) || Number.isNaN(expires) || expires <= issued) return { ok: false, reason: "MALFORMED" };
+  // Structural invariants are re-checked here too (the Medusa copy cannot import the contract schema): one unit, non-negative
+  // components that sum to the unit price, zones unique and sorted. A signed record that breaks one is refused, never trusted.
+  if (record.quantity !== 1 || record.unitPriceMinor < 0 || record.components.some(c => c.amountMinor < 0)
+    || record.components.reduce((sum, c) => sum + c.amountMinor, 0) !== record.unitPriceMinor
+    || record.zones.some((zone, index) => index > 0 && (record.zones[index - 1] as string) >= zone)) return { ok: false, reason: "MALFORMED" };
   const key = ring.keys.get(record.keyId);
   if (!key) return { ok: false, reason: "UNKNOWN_KEY" };
   if (!timingSafeEqual(Buffer.from(sha256Hex(encoding), "hex"), Buffer.from(record.contentSha256, "hex"))) return { ok: false, reason: "HASH_MISMATCH" };
