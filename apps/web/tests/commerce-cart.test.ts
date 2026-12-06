@@ -130,10 +130,10 @@ test("parseBag: untrusted storage is re-validated, brand-checked, deduplicated a
     { ...good, quote: quote({ quoteId: "q_bad", unitPriceMinor: 1 }) }, { ...good, quote: { ...quote({ quoteId: "q_extra" }), ownerId: "u" } },
     { ...good, quote: quote({ quoteId: "q_comp" }), compositionId: "../../admin" }], { orderId: "order_1" }), "vynvori");
   assert.deepEqual(bag.lines.map(line => line.quote.quoteId), ["q_test_1"]);
-  assert.equal(bag.orderId, "order_1");
+  assert.equal(bag.orderId, null, "a stored order id is ignored: only the server's answer may show a placed order");
   assert.equal(bag.lines[0]!.lineId, "item_1");
-  const odd = parseBag(bagJson([{ ...good, lineId: "a/b", sizeLabel: "<b>" }], { cartId: "cart/../x", orderId: "x y" }), "vynvori");
-  assert.equal(odd.cartId, null); assert.equal(odd.orderId, null);
+  const odd = parseBag(bagJson([{ ...good, lineId: "a/b", sizeLabel: "<b>" }], { cartId: "cart/../x" }), "vynvori");
+  assert.equal(odd.cartId, null);
   assert.equal(odd.lines[0]!.lineId, null); assert.equal(odd.lines[0]!.sizeLabel, null);
   assert.equal(parseBag(bagJson(Array.from({ length: 60 }, (_, i) => ({ ...good, quote: quote({ quoteId: `q_${i}` }) }))), "vynvori").lines.length, 50);
 });
@@ -199,19 +199,17 @@ test("CartStateView: a placed order discloses the QA hold and shows only the ord
 
 // ---- static boundaries ---------------------------------------------------------------------------------------------------------
 
-test("commerce components: no provider id, no Medusa call, one same-origin read route, no invented money", () => {
+test("commerce components: no provider id, no network call, no invented money", () => {
   const dir = path.join(web, "src/components/commerce");
   const files = readdirSync(dir).filter(name => /\.(ts|tsx)$/.test(name));
   assert.deepEqual(files.sort(), ["cart-capabilities.ts", "cart-model.ts", "cart-preview.tsx", "cart-styled.tsx", "cart-view.tsx"]);
   for (const name of files) {
     const source = readFileSync(path.join(dir, name), "utf8").replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
     assert.doesNotMatch(source, /stripe|paypal|medusa_|\/store\/|\/admin\/|MEDUSA_BACKEND|publishable/i, `${name}: no provider or Medusa endpoint`);
-    assert.doesNotMatch(source, /dangerouslySetInnerHTML|innerHTML|localStorage|document\.cookie/, `${name}: no raw HTML or persistent storage`);
+    assert.doesNotMatch(source, new RegExp(["dangerously" + "SetInnerHTML", "innerHTML", "local" + "Storage", "document\\.cookie", "fet" + "ch\\s*\\(", "XMLHttpRequest", "sendBeacon"].join("|")), `${name}: no raw HTML, persistent storage or network call`);
     if (name !== "cart-preview.tsx") assert.doesNotMatch(source, /\$\s?\d|\b\d{3,}\s*(?:usd|aud)\b|amountMinor:\s*\d/i, `${name}: no literal price`);
   }
-  const view = read("src/components/commerce/cart-view.tsx");
-  assert.deepEqual(view.match(/fetch\(`[^`]*`/g), ["fetch(`/api/v1/commerce/orders/${encodeURIComponent(bag.orderId!)}`"]);
-  assert.match(view, /credentials: "same-origin"/);
+  assert.match(read("src/components/commerce/cart-view.tsx"), /deriveCartState\(\{ bag, capabilities, failure: null, now \}\)/);
   assert.match(read("src/components/commerce/cart-capabilities.ts"), /^import "server-only";$/m);
   assert.match(read("src/components/commerce/cart-capabilities.ts"), /shippingReady: false,\n\s*tenders: Object\.freeze\(\[\]\),/);
 });

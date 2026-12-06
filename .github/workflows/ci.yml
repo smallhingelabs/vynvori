@@ -376,6 +376,13 @@ jobs:
         env:
           M0_BROWSER: ${{ matrix.engine }}
           M0_EVIDENCE_DIR: ${{ runner.temp }}/browser-${{ matrix.engine }}
+      # M4 S11: /cart and /checkout with the commerce gate closed (preview unchanged, real 404, no commerce request, axe).
+      - name: Commerce browser spec (gate closed)
+        if: ${{ !cancelled() }}
+        run: node scripts/browser-commerce.mjs
+        env:
+          M0_BROWSER: ${{ matrix.engine }}
+          M0_EVIDENCE_DIR: ${{ runner.temp }}/browser-${{ matrix.engine }}/commerce
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: ${{ !cancelled() }}
         with:

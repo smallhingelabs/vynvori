@@ -97,6 +97,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /**
  * Reads the bag the browser kept (sessionStorage). Untrusted: every line is re-validated against the quote-view contract and the
  * deploy's brand, and anything that does not parse is dropped, never repaired. The server re-verifies every quote anyway.
+ * Any stored order id is ignored.
  */
 export function parseBag(raw: string | null, storefrontId: string): Bag {
   if (!raw) return EMPTY_BAG;
@@ -105,7 +106,6 @@ export function parseBag(raw: string | null, storefrontId: string): Bag {
   if (!value || typeof value !== "object" || Array.isArray(value)) return EMPTY_BAG;
   const record = value as Record<string, unknown>;
   const cartId = typeof record.cartId === "string" && ID.test(record.cartId) ? record.cartId : null;
-  const orderId = typeof record.orderId === "string" && ID.test(record.orderId) ? record.orderId : null;
   const lines: BagLine[] = [];
   for (const item of Array.isArray(record.lines) ? record.lines.slice(0, 50) : []) {
     if (!item || typeof item !== "object") continue;
@@ -115,6 +115,7 @@ export function parseBag(raw: string | null, storefrontId: string): Bag {
     lines.push({ quote: quote.data, compositionId: line.compositionId, lineId: typeof line.lineId === "string" && ID.test(line.lineId) ? line.lineId : null,
       sizeLabel: typeof line.sizeLabel === "string" && /^[A-Za-z0-9 ]{1,12}$/.test(line.sizeLabel) ? line.sizeLabel : null });
   }
-  return { cartId, lines, orderId };
+  // A placed order is never read from storage: only the server's answer to placing it may show one.
+  return { cartId, lines, orderId: null };
 }
 export const BAG_STORAGE_KEY = "vynvori.bag.v1";

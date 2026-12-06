@@ -4,8 +4,8 @@ import { useEffect, useState } from "react";
 import { Tee } from "@/components/home/tee";
 import { Button } from "@/components/ui/button";
 import {
-  BAG_STORAGE_KEY, EMPTY_BAG, deriveCartState, failureFrom, formatMoney, parseBag, shortVersion,
-  type Bag, type BagLine, type CartCapabilities, type CartState, type CommerceFailure, type Tender,
+  BAG_STORAGE_KEY, EMPTY_BAG, deriveCartState, formatMoney, parseBag, shortVersion,
+  type Bag, type BagLine, type CartCapabilities, type CartState, type Tender,
 } from "./cart-model";
 
 /**
@@ -111,30 +111,20 @@ export function CartStateView({ state, tender = null, onTender = () => {}, onRet
   </section>;
 }
 
-/** The container: reads the bag the browser kept, confirms a placed order with the server, and derives the state. */
+/**
+ * The container: reads the bag the browser kept and derives the state. It makes no network call in S11: the cart contents, delivery
+ * options and tenders have no server source yet, and a placed order is shown only from the server's own answer to placing it, which a
+ * later step wires (never from what the browser stored).
+ */
 export function CartView({ capabilities, storefrontId }: { capabilities: CartCapabilities; storefrontId: string }) {
   const [bag, setBag] = useState<Bag>(EMPTY_BAG);
-  const [failure, setFailure] = useState<CommerceFailure | null>(null);
   const [tender, setTender] = useState<Tender | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let stored: string | null = null;
     try { stored = window.sessionStorage.getItem(BAG_STORAGE_KEY); } catch { /* storage blocked: an empty bag */ }
     setBag(parseBag(stored, storefrontId)); setNow(Date.now());
   }, [storefrontId]);
-  useEffect(() => {
-    if (!bag.orderId) return;
-    const controller = new AbortController();
-    void (async () => {
-      try {
-        const response = await fetch(`/api/v1/commerce/orders/${encodeURIComponent(bag.orderId!)}`, { cache: "no-store", credentials: "same-origin", signal: controller.signal });
-        if (!response.ok) setFailure(failureFrom(await response.json().catch(() => null)));
-        else setFailure(null);
-      } catch { if (!controller.signal.aborted) setFailure("UNAVAILABLE"); }
-    })();
-    return () => controller.abort();
-  }, [bag.orderId, attempt]);
-  const state = deriveCartState({ bag: failure && bag.orderId ? { ...bag, orderId: null } : bag, capabilities, failure, now });
-  return <CartStateView state={state} tender={tender} onTender={setTender} onRetry={() => { setFailure(null); setNow(Date.now()); setAttempt(n => n + 1); }} />;
+  const state = deriveCartState({ bag, capabilities, failure: null, now });
+  return <CartStateView state={state} tender={tender} onTender={setTender} />;
 }
