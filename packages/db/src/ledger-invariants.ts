@@ -26,7 +26,7 @@ export type InvariantCode =
   | "RESERVED_BUCKET_MISMATCH" | "HELD_BUCKET_MISMATCH" | "CONSUMED_BUCKET_MISMATCH"
   | "RESERVATION_TRAIL_MISMATCH" | "ALLOCATION_SUM_MISMATCH" | "AUTHORIZATION_ALLOCATION_MISMATCH"
   | "HOLD_RESOLUTION_MISMATCH" | "PROMO_UNIQUENESS_VIOLATED" | "PROMO_CLAIM_TRAIL_MISMATCH" | "PROMO_EVENT_COMMAND_KIND_MISMATCH" | "SYNTHETIC_GRANT_SOURCE_REGISTERED"
-  | "TRIGGER_MISSING" | "TRIGGER_DISABLED" | "TRIGGER_MISMATCH" | "TRIGGER_UNEXPECTED" | "RULE_UNEXPECTED"
+  | "TRIGGER_MISSING" | "TRIGGER_DISABLED" | "TRIGGER_NOT_ALWAYS" | "TRIGGER_MISMATCH" | "TRIGGER_UNEXPECTED" | "RULE_UNEXPECTED"
   | "FUNCTION_PRIVILEGE_MISMATCH" | "FUNCTION_SEARCH_PATH_UNPINNED" | "FUNCTION_BODY_CHANGED" | "FUNCTION_UNEXPECTED"
   | "UNIQUE_KEY_VIOLATED" | "ENTRY_ORPHANED" | "CONSTRAINT_NOT_VALIDATED" | "INDEX_INVALID" | "ROW_SECURITY_ENABLED" | "SESSION_SETTING_OVERRIDE";
 
@@ -73,7 +73,7 @@ export interface FindOrphanedReservationsOptions {
   readonly olderThan: Date;
 }
 
-// ---- trigger manifest: the exact set of triggers migrations 0002-0012 leave on vynvori_ledger tables -------------------------
+// ---- trigger manifest: the exact set of triggers migrations 0002-0013 leave on vynvori_ledger tables -------------------------
 
 /** Compact trigger shape: B|A (before/after), then the events I U D T. T is a statement trigger; everything else is per row. */
 type Shape = "BI" | "BU" | "BD" | "BT" | "BUD" | "AI";
@@ -136,7 +136,7 @@ const EXPECTED_DEFINERS: ReadonlySet<string> = new Set([
   "ledger_command_resolve_hold", "ledger_command_record_promo_decision",
 ]);
 
-/** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0012 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
+/** md5(prosrc) of every function in vynvori_ledger as migrations 0002-0013 leave it. A migration that changes a function body must update this in the same PR (maintenance rule). */
 const EXPECTED_FUNCTION_BODIES: Readonly<Record<string, string>> = {
   promo_claim_events_command_kind_bind: "cc99c77c4a463784a9b5054d7a2026a8",
   ledger_command_resolve_hold: "2b7b83d8eb5314158181a6dd3c90f7d7", ledger_command_record_promo_decision: "4f590cef0267505f4753b5144ad522d8",
@@ -156,7 +156,7 @@ const EXPECTED_FUNCTION_BODIES: Readonly<Record<string, string>> = {
   ledger_authorizations_check_insert: "6f73686ea8cc955bb906a80abded30fd", ledger_entries_apply_to_reservation: "92f71e377853fcabe7ae2fed16b57c93",
   ledger_entries_apply_to_wallet: "17d47ba36c2232b5eff071ee7ade091d", ledger_entries_bind_reservation: "f1aa633c2627178fafcafa45e8876d46",
   ledger_entries_check_command: "e9443d4703633220c760dbc2e55b7996", ledger_package_edge_allowed: "f52967761a6ea8a34b273de81937294d",
-  ledger_package_events_apply: "bdb2f558134bc9bfdca22c76f75f4825", ledger_package_events_bind: "ddc31d616056590c79387e25107e87c9",
+  ledger_package_events_apply: "bdb2f558134bc9bfdca22c76f75f4825", ledger_package_events_bind: "d2970d6512ece3ef41b3b028fc74cd19",
   ledger_package_events_check_complete: "2d2a9696c80ed688690da6a573d945b5", ledger_packages_check_insert: "efd9af978e982b306096c72e0446138b",
   ledger_packages_update_guard: "d6cf2585854ae543dc78019850cca774", ledger_quote_check_allocation_sums: "cd4d7f02cbcab28748c12edd83e75084",
   ledger_quotes_check_version: "deb900f1ad4d4f473eb865afc3698448", ledger_quotes_refuse_authorized_lineage: "7bff808f82a412636ea0fc4f3cb9b289",
@@ -496,8 +496,10 @@ async function checkTriggers(q: LedgerQueryable, into: Collector) {
     if (!row) { into.findings.push({ invariant: "TRIGGER_MISSING", userId: null, subjectId: key, detail }); continue; }
     found.delete(key);
     const enabled = String(row["enabled"]);
-    // 'O' fires in the origin and local replication modes, 'A' always. 'R' (replica only) and 'D' (disabled) leave the ledger unguarded.
-    if (enabled !== "O" && enabled !== "A") into.findings.push({ invariant: "TRIGGER_DISABLED", userId: null, subjectId: key, detail: { ...detail, state: enabled } });
+    // 'A' fires in every replication role (migration 0013 sets it on every ledger trigger). 'R' (replica only) and 'D' (disabled) leave the ledger
+    // unguarded. 'O' (the default mode, what a plain ENABLE TRIGGER restores after a correction) does not fire under session_replication_role = replica.
+    if (enabled === "O") into.findings.push({ invariant: "TRIGGER_NOT_ALWAYS", userId: null, subjectId: key, detail: { ...detail, state: enabled } });
+    else if (enabled !== "A") into.findings.push({ invariant: "TRIGGER_DISABLED", userId: null, subjectId: key, detail: { ...detail, state: enabled } });
     const shapeOk = Number(row["tgtype"]) === tgtypeOf(spec.shape) && String(row["fn"]) === spec.fn && String(row["fn_schema"]) === S && Boolean(row["is_constraint"]) === spec.constraint
       && (!spec.constraint || (row["deferrable"] === true && row["initially_deferred"] === true))
       && Number(row["nargs"]) === 0 && String(row["attrs"]) === "" && (row["qual"] === null || row["qual"] === undefined); // no WHEN clause, no UPDATE OF column list, no arguments: it fires on every row
