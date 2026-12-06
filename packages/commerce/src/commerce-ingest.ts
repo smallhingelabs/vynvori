@@ -51,7 +51,7 @@ export type IngestCode =
   | "MEDUSA_UNAVAILABLE" | "ORDER_NOT_FOUND" | "ORDER_MISMATCH" | "PAYMENT_MISMATCH" | "CAPTURE_MISMATCH" | "CAPTURE_NOT_FOUND"
   | "ORDER_CANCELED" | "ORDER_REFUNDED" | "DISPUTE_OPEN" | "CHANNEL_MISMATCH" | "OWNER_UNMAPPED" | "UNSUPPORTED_LINE"
   | "LINE_METADATA_INVALID" | "LINE_QUANTITY" | "STOREFRONT_MISMATCH" | "QUOTE_NOT_FOUND" | "QUOTE_INVALID" | "QUOTE_MISMATCH"
-  | "QUOTE_REUSED" | "QUOTE_EXPIRED" | "VERSION_MISMATCH" | "SANDBOX_QUOTE_OUTSIDE_SANDBOX" | "NO_SHIPPING_METHOD" | "ORDER_DRIFT";
+  | "QUOTE_REUSED" | "QUOTE_EXPIRED" | "VERSION_MISMATCH" | "SANDBOX_QUOTE_OUTSIDE_SANDBOX" | "NO_SHIPPING_METHOD" | "ORDER_DRIFT" | "NOT_CAPTURED";
 export type IngestResult =
   | { outcome: "ingested" | "already_ingested" | "duplicate" | "event_conflict" }
   | { outcome: "quarantined" | "parked"; code: IngestCode };
@@ -75,6 +75,9 @@ function verifyPayment(order: MedusaOrderSnapshotV1, payment: MedusaPaymentState
   if (payment.refundedMinor > 0) throw quarantine("ORDER_REFUNDED", { refundedMinor: payment.refundedMinor });
   if (payment.disputeStatus === "open") throw quarantine("DISPUTE_OPEN");
   // D9 as amended (fact 8): paid is captured == total, read from the payment collection; the order status is not read.
+  // S9: an order.placed (or partial-capture) hint can arrive before the full capture. Less than the total captured is not a
+  // mismatch yet: the event parks WITHOUT a finding and the reconciler looks again. More than the total is a mismatch.
+  if (payment.capturedMinor < payment.orderTotalMinor) throw new Hold("park", "NOT_CAPTURED", { capturedMinor: payment.capturedMinor, totalMinor: payment.orderTotalMinor }, false);
   if (payment.capturedMinor !== payment.orderTotalMinor) throw quarantine("CAPTURE_MISMATCH", { capturedMinor: payment.capturedMinor, totalMinor: payment.orderTotalMinor });
   // Latest by time, not by array order (security review L2).
   const latest = [...payment.captures].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)).at(-1);

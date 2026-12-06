@@ -1,6 +1,7 @@
 import "server-only";
 import Medusa, { FetchError } from "@medusajs/js-sdk";
-import { bridgeRequestProof, type BridgePayload } from "./medusa-proof-core";
+import { bridgeRequestProof, serviceReadProof, type BridgePayload } from "./medusa-proof-core";
+import { MedusaOrderSnapshotV1Schema, MedusaPaymentStateV1Schema, type MedusaCommercePort, type MedusaFetchOutcome, type MedusaOrderSnapshotV1, type MedusaPaymentStateV1 } from "@vynvori/contracts/commerce-internal";
 import { centralEntityId } from "./central-identity";
 import { CommerceIdentityError, type NativeCustomerProvisioner, type ProvisioningResult } from "./commerce-identity";
 import { CommerceStepError, CustomerAccessError, type CommerceStepErrorCode, type CommerceStepResult, type PrivateCustomerTransport, type CustomerMappingRef, type OwnedCustomerResult, type CustomerCredential } from "./customer-access";
@@ -156,6 +157,90 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
         if (error instanceof FetchError && error.status === 409) throw new CommerceIdentityError("conflict");
         throw new CommerceIdentityError("unavailable");
       }
+    },
+  });
+}
+
+// ---- M4 S9 service read (ADR-0030 S9; Root decision 2026-12-06; NEW trust path for the founder's review) ----------------------
+
+export type ServiceMedusaConfig = Readonly<{ deployment: "local" | "staging"; origin: string; projectId: string; proofKeyId: string; proofKeys: Readonly<Record<string, Uint8Array>>; pageSize: number }>;
+export type ChangedOrdersPage = Readonly<{ orders: readonly Readonly<{ orderId: string; updatedAt: string }>[]; hasMore: boolean }>;
+export type ServiceMedusaClient = MedusaCommercePort & Readonly<{ changedOrders(after: Readonly<{ updatedAt: string; orderId: string }> | null, signal: AbortSignal): Promise<MedusaFetchOutcome<ChangedOrdersPage>> }>;
+const SERVICE_ORDER_ID = /^order_[A-Za-z0-9]{1,64}$/;
+const SERVICE_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+/** Technical bound only; the configured page size (M4_RECONCILE_PAGE_SIZE) must fit under the Medusa route's own bound. */
+const SERVICE_MAX_PAGE = 500;
+
+/**
+ * Server-to-server Medusa reads for the S9 receiver and reconciler ONLY. The service key ring is separate from the user-bridge
+ * keys and is constructed only in those two runtimes. Every outcome is `found`, `not_found` or `unavailable`; a transport error,
+ * a timeout, a non-200 or a response that does not parse is `unavailable`, never "no order" or "not paid". No retry here.
+ */
+export function serviceMedusaClient(input: ServiceMedusaConfig, serviceIdentity: PrivateServiceIdentity, transport: typeof fetch = fetch): ServiceMedusaClient {
+  const config = Object.freeze({ ...input });
+  const url = new URL(config.origin);
+  const local = config.deployment === "local" && url.protocol === "http:" && url.hostname === "127.0.0.1";
+  const staging = config.deployment === "staging" && url.protocol === "https:" && url.hostname.endsWith(".run.app");
+  if ((!local && !staging) || url.origin !== config.origin || !config.projectId || config.projectId.length > 256
+    || !Number.isSafeInteger(config.pageSize) || config.pageSize < 1 || config.pageSize > SERVICE_MAX_PAGE) throw new CommerceIdentityError("unavailable");
+  const proof = serviceReadProof({ origin: config.origin, projectId: config.projectId, keyId: config.proofKeyId, keys: config.proofKeys });
+  async function call(path: "/vynvori/internal/orders/read" | "/vynvori/internal/orders/changed", body: Record<string, string>, signal: AbortSignal): Promise<{ kind: "ok"; data: Record<string, unknown> } | { kind: "unavailable"; reason: "timeout" | "transport" | "invalid_response" }> {
+    let response: Response;
+    try {
+      const iam = await serviceIdentity(config.origin);
+      if (!iam || iam.length > 16384 || /[\x00-\x20\x7f]/.test(iam)) throw new Error();
+      response = await transport(new URL(path, config.origin), { method: "POST", body: JSON.stringify(body), cache: "no-store", redirect: "error",
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+        headers: { "content-type": "application/json", accept: "application/json", "x-serverless-authorization": `Bearer ${iam}`, "x-vynvori-service": proof.sign(path, body) } });
+    } catch (error) { return { kind: "unavailable", reason: error instanceof DOMException && error.name === "TimeoutError" ? "timeout" : "transport" }; }
+    if (response.status !== 200) { await response.body?.cancel().catch(() => {}); return { kind: "unavailable", reason: "transport" }; }
+    const reader = response.body?.getReader();
+    if (!reader) return { kind: "unavailable", reason: "invalid_response" };
+    const chunks: Uint8Array[] = []; let size = 0;
+    try { while (true) { const part = await reader.read(); if (part.done) break; size += part.value.length; if (size > 262144) return { kind: "unavailable", reason: "invalid_response" }; chunks.push(part.value); } }
+    catch { return { kind: "unavailable", reason: "transport" }; }
+    finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    try {
+      const data: unknown = JSON.parse(Buffer.concat(chunks).toString());
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error();
+      return { kind: "ok", data: data as Record<string, unknown> };
+    } catch { return { kind: "unavailable", reason: "invalid_response" }; }
+  }
+  async function read(orderId: string, signal: AbortSignal): Promise<MedusaFetchOutcome<{ order: unknown; payment: unknown }>> {
+    if (!SERVICE_ORDER_ID.test(orderId)) return { kind: "not_found" };
+    const result = await call("/vynvori/internal/orders/read", { orderId }, signal);
+    if (result.kind === "unavailable") return result;
+    if (result.data.kind === "not_found") return { kind: "not_found" };
+    if (result.data.kind !== "found") return { kind: "unavailable", reason: "invalid_response" };
+    return { kind: "found", value: { order: result.data.order, payment: result.data.payment } };
+  }
+  return Object.freeze({
+    /** Contract validation happens in ingest (`MedusaOrderSnapshotV1Schema`); here only the id is pinned to the request. */
+    async fetchOrder(orderId: string, signal: AbortSignal): Promise<MedusaFetchOutcome<MedusaOrderSnapshotV1>> {
+      const outcome = await read(orderId, signal);
+      if (outcome.kind !== "found") return outcome;
+      const parsed = MedusaOrderSnapshotV1Schema.safeParse(outcome.value.order);
+      return parsed.success && parsed.data.medusaOrderId === orderId ? { kind: "found", value: parsed.data } : { kind: "unavailable", reason: "invalid_response" };
+    },
+    async fetchPaymentState(orderId: string, signal: AbortSignal): Promise<MedusaFetchOutcome<MedusaPaymentStateV1>> {
+      const outcome = await read(orderId, signal);
+      if (outcome.kind !== "found") return outcome;
+      const parsed = MedusaPaymentStateV1Schema.safeParse(outcome.value.payment);
+      return parsed.success && parsed.data.medusaOrderId === orderId ? { kind: "found", value: parsed.data } : { kind: "unavailable", reason: "invalid_response" };
+    },
+    async changedOrders(after: Readonly<{ updatedAt: string; orderId: string }> | null, signal: AbortSignal): Promise<MedusaFetchOutcome<ChangedOrdersPage>> {
+      if (after !== null && (!SERVICE_ISO.test(after.updatedAt) || !SERVICE_ORDER_ID.test(after.orderId))) return { kind: "unavailable", reason: "invalid_response" };
+      const result = await call("/vynvori/internal/orders/changed", { afterUpdatedAt: after?.updatedAt ?? "", afterId: after?.orderId ?? "", limit: String(config.pageSize) }, signal);
+      if (result.kind === "unavailable") return result;
+      const { orders, hasMore } = result.data;
+      if (!Array.isArray(orders) || orders.length > config.pageSize || typeof hasMore !== "boolean") return { kind: "unavailable", reason: "invalid_response" };
+      const page: { orderId: string; updatedAt: string }[] = [];
+      for (const row of orders as unknown[]) {
+        const record = row as Record<string, unknown> | null;
+        if (!record || typeof record.orderId !== "string" || !SERVICE_ORDER_ID.test(record.orderId) || typeof record.updatedAt !== "string" || !SERVICE_ISO.test(record.updatedAt)) return { kind: "unavailable", reason: "invalid_response" };
+        page.push({ orderId: record.orderId, updatedAt: record.updatedAt });
+      }
+      return { kind: "found", value: Object.freeze({ orders: Object.freeze(page), hasMore }) };
     },
   });
 }
