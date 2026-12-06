@@ -149,6 +149,10 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
         page.on("requestfailed", request => { prefetches.delete(request.url()); });
         // Diagnostic only (CI log): when each `_rsc` fetch started and how a failed one failed.
         page.on("request", request => { if (isPrefetch(request)) console.log(`[studio-rsc] ${new Date().toISOString()} start ${new URL(request.url()).pathname}`); });
+        page.on("requestfinished", request => { if (isPrefetch(request)) console.log(`[studio-rsc] ${new Date().toISOString()} finished ${new URL(request.url()).pathname}`); });
+        page.on("framenavigated", frame => { if (frame === page.mainFrame()) console.log(`[studio-nav] ${new Date().toISOString()} framenavigated ${new URL(frame.url()).pathname}`); });
+        page.on("domcontentloaded", () => console.log(`[studio-nav] ${new Date().toISOString()} domcontentloaded`));
+        page.on("close", () => console.log(`[studio-nav] ${new Date().toISOString()} page closed`));
         page.on("requestfailed", request => { if (isPrefetch(request)) console.log(`[studio-rsc] ${new Date().toISOString()} FAILED ${new URL(request.url()).pathname} ${request.failure()?.errorText ?? ""}`); });
         // A document load (a reload or a hard navigation) destroys the old document, and the browser reports nothing for a fetch that document still had
         // in flight (response 200, no finish event). Those belong to a page that is gone, so they stop counting at the next load. An error such a
@@ -180,10 +184,10 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
         };
         page.settleRsc = settle;
         const hardNavigate = page.goto.bind(page);
-        page.goto = async (url, options) => { await settle(DOCUMENT_QUIET_MS); return hardNavigate(url, options); };
+        page.goto = async (url, options) => { await settle(DOCUMENT_QUIET_MS); console.log(`[studio-nav] ${new Date().toISOString()} goto ${url}`); return hardNavigate(url, options); };
         // A reload destroys the document exactly as a goto does, and WebKit logs a prefetch it cancels as an "access control checks" console error. Settle first.
         const hardReload = page.reload.bind(page);
-        page.reload = async options => { await settle(DOCUMENT_QUIET_MS); return hardReload(options); };
+        page.reload = async options => { await settle(DOCUMENT_QUIET_MS); console.log(`[studio-nav] ${new Date().toISOString()} reload`); return hardReload(options); };
         return page;
       }
       const page = wire(await context.newPage());
