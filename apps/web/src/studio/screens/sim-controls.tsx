@@ -60,6 +60,18 @@ const SUPPORT_KIND: Readonly<Record<string, "quality_issue" | "financial_reconci
 /** Actions whose result is a different read-only view of the page, not a command. */
 export const viewTargetFor = (action: string, ctx: StudioActionContext): string | null => (action === "view_partial" ? `/studio/projects/${ctx.projectId}?view=concepts` : null);
 
+/**
+ * Where a click on a view tab goes through the router instead of a document load. The tab stays a real link (its `href` works without script, on a
+ * middle click and on a copied address); this only decides whether the page may soft-navigate to it. A modified or non-primary click, a link that opens
+ * elsewhere, and any address that is not a read-only view of this project's own pages are left to the browser.
+ */
+export type ClickLike = Readonly<{ button: number; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean; defaultPrevented: boolean }>;
+export function softViewTarget(href: string | null, opensElsewhere: boolean, click: ClickLike, ctx: StudioActionContext): string | null {
+  if (href === null || opensElsewhere || click.defaultPrevented || click.button !== 0 || click.metaKey || click.ctrlKey || click.shiftKey || click.altKey) return null;
+  const own = `/studio/projects/${ctx.projectId}`;
+  return ctx.views.some(view => view.href === href) && (href === own || href.startsWith(`${own}?view=`) || href === `${own}/history`) ? href : null;
+}
+
 /** Turn one safe action on one screen into the requests it makes. `subject` is the control's `data-st-subject` (a version id). */
 export function planFor(action: string, ctx: StudioActionContext, fields: FieldReader, subject: string | null): Plan {
   const project = `/projects/${ctx.projectId}`;
@@ -321,11 +333,17 @@ export function SimControls(props: SimControlsProps) {
   useEffect(() => {
     function onClick(event: MouseEvent) {
       if (!(event.target instanceof Element) || latest.current.busy) return;
-      const target = event.target.closest<HTMLElement>('button[data-st-action], a[data-action="resume"], a[data-nav="review-brief"]');
+      const target = event.target.closest<HTMLElement>('button[data-st-action], a[data-action="resume"], a[data-nav="review-brief"], a[data-st-view]');
       if (target === null || target.getAttribute("aria-disabled") === "true" || target.hasAttribute("disabled")) return;
       if (target.matches('a[data-nav="review-brief"]')) { event.preventDefault(); void saveBrief(); return; }
       const ctx = latest.current.context;
       if (ctx === null) return;
+      if (target.matches("a[data-st-view]")) {
+        // A view tab soft-navigates: the router renders the server's answer without a document load, and the heading takes focus when the screen changes.
+        const soft = softViewTarget(target.getAttribute("href"), target.hasAttribute("target") && target.getAttribute("target") !== "_self", event, ctx);
+        if (soft !== null) { event.preventDefault(); pending.current = true; startRefresh(() => router.push(soft)); }
+        return;
+      }
       const action = target.matches('a[data-action="resume"]') ? "resume" : target.getAttribute("data-st-action") ?? "";
       event.preventDefault();
       const view = viewTargetFor(action, ctx);
@@ -352,7 +370,7 @@ export function SimControls(props: SimControlsProps) {
         ? <button type="button" className="button button-outline" aria-disabled={busy} data-st-sim="final-quote"
           onClick={() => { if (!busy) void runPlan(planFor("inspect_final_quote", context, dom, null)); }}>Ask for the final quote (simulation)</button>
         : null}
-      <nav aria-label="Views of this project"><ul>{context.views.map(view => <li key={view.href}><a className="text-link" href={view.href}>{view.label}</a></li>)}</ul></nav>
+      <nav aria-label="Views of this project"><ul>{context.views.map(view => <li key={view.href}><a className="text-link" href={view.href} data-st-view="true">{view.label}</a></li>)}</ul></nav>
     </> : null}
     <p className="meta" role="status" data-st-sim="status">{status}</p>
     {problem ? <p className="notice" role="alert" data-st-sim="problem">{problem}</p> : null}
