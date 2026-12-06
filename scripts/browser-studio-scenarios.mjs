@@ -455,6 +455,25 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
       } finally { await s.close(); }
     });
 
+    await full("Studio mock: pressing a control three times in one instant sends its request once and leaves the page working", async () => {
+      const s = await open({ scenario: "batch-0-1-2-3" });
+      try {
+        await guideToReview(s.page); await toPlanReview(s.page); await approveAndQuote(s.page);
+        await authorizeBundle(s.page); await onScreen(s.page, "ST-09");
+        const button = s.page.locator('[data-st-sim="advance"]');
+        const running = Number(/\((\d+) running\)/.exec(await button.textContent())?.[1] ?? "0");
+        assert(running >= 1, `something is running: ${running}`);
+        const before = s.page.api.started;
+        // Three clicks in one task, before React has rendered anything: the first is the only one that may start a request.
+        await button.evaluate(element => { element.click(); element.click(); element.click(); });
+        await afterRequest(s.page, before);
+        assert.equal(s.page.api.started - before, running, "one press sent one request per running operation, not three presses' worth");
+        // The page is usable again after the refresh arrived: one more Advance works.
+        const moved = s.page.api.started;
+        if (await s.page.locator('[data-st-sim="advance"]').getAttribute("aria-disabled") !== "true") { await advance(s.page); assert(s.page.api.started > moved, "the next press after the refresh sends its request"); }
+      } finally { await s.close(); }
+    });
+
     await full("Studio mock: an unknown slot keeps its hold, opens a case, and nothing is tried again", async () => {
       const s = await open({ scenario: "two-persisted-third-unknown" });
       try {

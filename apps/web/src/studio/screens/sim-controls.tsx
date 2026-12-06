@@ -15,7 +15,7 @@
 // The simulation controls in the frame: "Advance simulation" (the mock-only `advance` route, one named operation one step, never a timer), the
 // read-only views of this project, and "Ask for the final quote" (the one control a screen of SM4 to SM7 does not carry). Nothing here shows money.
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import type { StudioActionContext } from "./registry";
 
 const API = "/api/v1/studio";
@@ -220,7 +220,11 @@ export type SimControlsProps =
 
 export function SimControls(props: SimControlsProps) {
   const router = useRouter();
-  const [busy, setBusy] = useState(false), [status, setStatus] = useState(""), [problem, setProblem] = useState("");
+  // `working` covers a request in flight; `refreshing` covers the router's refresh or push until the new page has arrived (a transition), so a control
+  // is not live while the page under it is being replaced. `gate` closes the gap before React has rendered either: two clicks in one task send one request.
+  const [working, setBusy] = useState(false), [refreshing, startRefresh] = useTransition(), gate = useRef(false);
+  const busy = working || refreshing;
+  const [status, setStatus] = useState(""), [problem, setProblem] = useState("");
   const [scenario, setScenario] = useState(""), [ready, setReady] = useState(false);
   const context = props.mode === "project" ? props.context : null;
   const latest = useRef({ context, busy });
@@ -238,7 +242,7 @@ export function SimControls(props: SimControlsProps) {
     if (!plan.ok) { setProblem(plan.message); setStatus(""); if (plan.focus) focusField(plan.focus); return; }
     const ctx = latest.current.context;
     let revision = ctx?.revision ?? 0;
-    setBusy(true); setProblem(""); setStatus("Working…");
+    if (gate.current) return; gate.current = true; setBusy(true); setProblem(""); setStatus("Working…");
     try {
       for (const step of plan.steps) {
         if (step.kind === "refresh") continue;
@@ -261,7 +265,7 @@ export function SimControls(props: SimControlsProps) {
           // A refusal is final for this attempt: the next press is a new attempt with a new key. An unknown outcome (a thrown network error) keeps the key.
           refused(slot);
           setProblem(errorText(reply)); setStatus("");
-          if (reply.json.screen) { pending.current = true; router.refresh(); }
+          if (reply.json.screen) { pending.current = true; startRefresh(() => router.refresh()); }
           return;
         }
         if (typeof reply.json.revision === "number") revision = reply.json.revision;
@@ -270,47 +274,47 @@ export function SimControls(props: SimControlsProps) {
       // every other command keeps the view it was pressed on and asks for it again.
       const movesProject = ctx !== null && plan.steps.some(step => step.kind === "post" && /^\/projects\/[^/]+\/finals\//.test(step.path)) && new URLSearchParams(window.location.search).has("view");
       setStatus(plan.done); pending.current = true;
-      if (movesProject) router.push(`/studio/projects/${ctx.projectId}`); else router.refresh();
+      if (movesProject) startRefresh(() => router.push(`/studio/projects/${ctx.projectId}`)); else startRefresh(() => router.refresh());
     } catch {
       setProblem("The simulation could not be reached. Nothing is retried for you; press the control again to repeat the same request."); setStatus("");
-    } finally { setBusy(false); }
+    } finally { gate.current = false; setBusy(false); }
   }
 
   async function advance(): Promise<void> {
     const ctx = latest.current.context;
     if (ctx === null) return;
     if (ctx.running.length === 0) { setProblem("Nothing is running, so there is nothing to advance."); setStatus(""); return; }
-    setBusy(true); setProblem(""); setStatus("Advancing…");
+    if (gate.current) return; gate.current = true; setBusy(true); setProblem(""); setStatus("Advancing…");
     try {
       for (const operation of ctx.running) {
         const slot = `${ctx.projectId}|${ctx.revision}|advance:${operation.operationId}`;
         const body = { operationId: operation.operationId }, reply = await call("POST", `/projects/${ctx.projectId}/advance`, body, keyFor(slot, body));
         if (reply.status >= 400) { refused(slot); setProblem(errorText(reply)); setStatus(""); return; }
       }
-      setStatus(`Advanced ${ctx.running.length === 1 ? "one operation" : `${ctx.running.length} operations`} by one step.`); pending.current = true; router.refresh();
-    } catch { setProblem("The simulation could not be reached. Nothing is retried for you."); setStatus(""); } finally { setBusy(false); }
+      setStatus(`Advanced ${ctx.running.length === 1 ? "one operation" : `${ctx.running.length} operations`} by one step.`); pending.current = true; startRefresh(() => router.refresh());
+    } catch { setProblem("The simulation could not be reached. Nothing is retried for you."); setStatus(""); } finally { gate.current = false; setBusy(false); }
   }
 
   async function saveBrief(): Promise<void> {
     const mode = document.querySelector('[data-st-screen="ST-02"]') ? "free" : "guided";
     const built = briefFromFields(mode, namedRead);
     if (!built.ok) { setProblem(built.message); setStatus(""); focusField(built.focus); return; }
-    setBusy(true); setProblem(""); setStatus("Saving your brief…");
+    if (gate.current) return; gate.current = true; setBusy(true); setProblem(""); setStatus("Saving your brief…");
     try {
       const slot = "draft", body = { expectedRevision: 0, brief: built.brief };
       const reply = await call("POST", "/drafts", body, keyFor(slot, body));
       if (reply.status >= 400 || typeof reply.json.projectId !== "string") { refused(slot); setProblem(errorText(reply)); setStatus(""); return; }
-      setStatus("Brief saved. Opening the review."); router.push(`/studio/projects/${reply.json.projectId}`);
-    } catch { setProblem("The simulation could not be reached. Nothing is retried for you."); setStatus(""); } finally { setBusy(false); }
+      setStatus("Brief saved. Opening the review."); startRefresh(() => router.push(`/studio/projects/${reply.json.projectId}`));
+    } catch { setProblem("The simulation could not be reached. Nothing is retried for you."); setStatus(""); } finally { gate.current = false; setBusy(false); }
   }
 
   async function startSession(): Promise<void> {
-    setBusy(true); setProblem(""); setStatus("Starting…");
+    if (gate.current) return; gate.current = true; setBusy(true); setProblem(""); setStatus("Starting…");
     try {
       const reply = await call("POST", "/config/session", { action: "start", scenarioId: scenario === "" ? null : scenario }, null);
       if (reply.status !== 200) { setProblem(errorText(reply)); setStatus(""); return; }
       setStatus(scenario === "" ? "A new simulated session started on the default path. Choose Guide Me or Create Freely." : "A new simulated session started on that scenario. Choose Guide Me or Create Freely.");
-    } catch { setProblem("The simulation could not be reached."); setStatus(""); } finally { setBusy(false); }
+    } catch { setProblem("The simulation could not be reached."); setStatus(""); } finally { gate.current = false; setBusy(false); }
   }
 
   // One delegated listener: the screens carry no script of their own. It reads the latest props and state through the ref.
@@ -325,7 +329,7 @@ export function SimControls(props: SimControlsProps) {
       const action = target.matches('a[data-action="resume"]') ? "resume" : target.getAttribute("data-st-action") ?? "";
       event.preventDefault();
       const view = viewTargetFor(action, ctx);
-      if (view !== null) { pending.current = true; router.push(view); return; }
+      if (view !== null) { pending.current = true; startRefresh(() => router.push(view)); return; }
       void runPlan(planFor(action, ctx, dom, target.getAttribute("data-st-subject")));
     }
     document.addEventListener("click", onClick);
