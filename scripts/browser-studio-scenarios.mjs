@@ -32,6 +32,11 @@ import { AXE_TAGS, until } from "./browser-editor-scenarios.mjs";
 export const STUDIO_VIEWPORTS = [[320, 480], [390, 568], [390, 844]];
 const BRIEF = { niche: "night markets", aesthetic: "Geometric", palette: "Black and ivory", motif: "a folded arch", exactText: "SAMPLE" };
 const MAX_STEPS = 12;
+// A router refresh finishes its request, and only some hundreds of milliseconds later (React's commit on a loaded runner) do the visible links start their
+// `_rsc` prefetches again. CI logs (WebKit) showed that batch starting 6 ms before a reload/goto and being cancelled by the document load, which WebKit reports as an
+// unhandled "access control checks" rejection of Next's own prefetch (the app does not call it). So before a document load or a session close the router must
+// stay quiet for longer than that commit delay. This is test-only timing; no error is filtered.
+const DOCUMENT_QUIET_MS = 1500;
 
 async function freePort() {
   const socket = net.createServer();
@@ -175,10 +180,10 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
         };
         page.settleRsc = settle;
         const hardNavigate = page.goto.bind(page);
-        page.goto = async (url, options) => { await settle(); return hardNavigate(url, options); };
+        page.goto = async (url, options) => { await settle(DOCUMENT_QUIET_MS); return hardNavigate(url, options); };
         // A reload destroys the document exactly as a goto does, and WebKit logs a prefetch it cancels as an "access control checks" console error. Settle first.
         const hardReload = page.reload.bind(page);
-        page.reload = async options => { await settle(); return hardReload(options); };
+        page.reload = async options => { await settle(DOCUMENT_QUIET_MS); return hardReload(options); };
         return page;
       }
       const page = wire(await context.newPage());
@@ -193,7 +198,7 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
         // Closing a page destroys its document just as a navigation does: let the router go quiet first, or WebKit logs a prefetch it cancels as an
         // "access control checks" console error. A page that never goes quiet is reported, not hidden.
         for (const open of context.pages()) {
-          try { await open.settleRsc?.(); } catch (error) { result.errors.push(`${error.message} (at session close)`); }
+          try { await open.settleRsc?.(DOCUMENT_QUIET_MS); } catch (error) { result.errors.push(`${error.message} (at session close)`); }
         }
         await context.close();
       };
