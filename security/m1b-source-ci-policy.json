@@ -42,7 +42,7 @@
       "design/reference/package.json": "90975762ee6a311b2662c361086bb719961c890bdb2c2b7f5118db468ad4c0fa",
       "package.json": "5bdb75562b2f91e30f364a42f520d244691cb5753d42f7d1182eaca57d685974",
       "packages/commerce/package.json": "d5cb971620e3d64b1c95a66889a857770394728ad38f34c30020145432c1e105",
-      "packages/db/package.json": "7ad92328046e0baec9cdcfb4e0cc58f6cb5d174796a5df3e99b78c03f19cca1c",
+      "packages/db/package.json": "48fb4b58b3bb78ef8691bc6802519b7e530a09447b4bc3b155c18eb13b68c776",
       "packages/shared/package.json": "a15291dbf2bbafba80d3d7ecfba0c7be2931774c139dfac64cc331329838896a",
       "services/image-processing/package.json": "43f6cd5946c21f2cdd14f6a99c332cf8d478a694a45f830bed1cffc78ad5b96b"
     },
@@ -175,7 +175,7 @@
       "packages/db/migrations/0000_organic_valkyrie.sql": "57fc08491edd7bc06546b45803662dbe1d799bb86f4e337817a04206e14084ac",
       "packages/db/migrations/meta/0000_snapshot.json": "36d98cfa7b37403fb6eed40c6f9ed207fc6de3d079a58f1cc16a31dbb584ae02",
       "packages/db/migrations/meta/_journal.json": "cb6e287213d315214a1cb47938eb6bb4e551315dca23f89aa4c0ed7b578f07d1",
-      "packages/db/package.json": "64dd8cc542a23bd61bda8441c699ccaedf971f848249f352396ffa599bf8e249",
+      "packages/db/package.json": "f3de043bede4da63ac4024652dcac582ec1097b6edc6f96768ce0f880e17b413",
       "packages/db/src/auth-state.ts": "271ad50c280cfb0f21da97f27b264d0021d9de55f1887058e88415f4da6b5fd6",
       "packages/db/src/commerce-mappings.ts": "02a2ae11f36017e5a8272c0a545c0fdb0336f2ce986d7a04dfc7e19a08d32d23",
       "packages/db/src/identity-migrations.ts": "0e6c93bb2da58e04dee9853ffff8670eebcef84639bb1fad981e4c0092bba702",
