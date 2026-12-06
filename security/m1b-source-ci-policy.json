@@ -256,7 +256,7 @@
       ".github/workflows/m2.yml": "46dc862d234c2fecd61730788fc11e2c651a338d325683236c1ca5cd92b5bd51",
       ".github/workflows/medusa-container.yml": "b12f33e9b1a5f1a75110d1d6eed519fa5a3273889184050f16dd01c15ec61f8d",
       "package.json": "be5b63ea800f9ebaaf40d14169a09644806ef0024aa19d8743fe13abda18e76e",
-      ".env.example": "6b66b28c961b7cfff7a62e566bc8eada770ea41066831ccea858ae846617ae38",
+      ".env.example": "f56c1dbe4b4fd075a293d5ce0cdee48cf46b9769f072b8acc85158746d15c3aa",
       "security/fixtures/m2-reviewed-audit.json": "6aaa3b3a363960a4e0c783c15ea3846afb5ab73e8be37787d01b0007504bda36",
       "security/fixtures/pr5-reviewed-audits.json": "32c7a5a83f2e5628bda23f9db200b659ec4e3b098a51b70e2599110c11a323c5",
       "security/fixtures/pr5-reviewed-runtime.json": "4ac584b452a1d5315eb826201e488dda70c6392d7ac806cde2d6c1294b2d111f",
