@@ -3,7 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { Tender } from "./cart-model";
 import { checkoutAttempt, dropAttempt, keepAttempt, keptAttempt, readCtokensFigures, validTotal, type CheckoutAttempt, type ConfirmedTotal } from "@/lib/commerce/checkout-client";
-import { canPay, checkoutPhase, ctokensPhase, startPhase, type PaymentPhase, type RefusalReason } from "./payment-model";
+import type { CardHandle } from "@/lib/commerce/card-sdk";
+import { afterFirstSend, canPay, cardPhase, checkoutPhase, ctokensPhase, startPhase, type PaymentPhase, type RefusalReason } from "./payment-model";
 
 /**
  * Payments P5b-1 (ADR-0029 D1, D4, D5): the payment step of the open cart. Presentational `PaymentPanel` plus the `usePayment` hook
@@ -26,6 +27,17 @@ export function PaymentPanel({ phase, onCheckAgain }: { phase: PaymentPhase; onC
   switch (phase.kind) {
     case "card_form_pending":
       return <div className="bag-pay" role="status"><p className="meta bag-note">Card payment is not connected yet.</p></div>;
+    case "card_ready":
+      return phase.retry ? <div className="bag-pay" role="status"><p className="meta bag-note">The card was not charged. Check the details or use another card.</p></div> : null;
+    case "card_checking":
+      return <div className="bag-pay" role="status">
+        <p className="meta bag-note">We are checking your card payment. Do not pay again.</p>
+        {onCheckAgain && <Button variant="outline" onClick={onCheckAgain}>Check again</Button>}
+      </div>;
+    case "charged_no_order":
+      return <div className="bag-pay" role="status">
+        <p className="meta bag-note">Your card payment went through, but the order was not placed. Do not pay again: a person reviews every payment like this one.</p>
+      </div>;
     case "ctokens_loading":
       return <div className="bag-pay" role="status" aria-busy="true"><p className="meta bag-note">Reading your ctokens balance.</p></div>;
     case "ctokens_ready":
@@ -69,62 +81,107 @@ export type PaymentControl = Readonly<{ phase: PaymentPhase; pay: () => void; ch
  *  - Just before the first send the ctokens figures are read again; if the total changed, the new figures are shown and nothing is
  *    sent, so the customer pays only an amount they saw. (The server still re-checks caps at completion.)
  */
-export function usePayment({ cartId, quoteIds, total, tender, fetchImpl }: { cartId: string | null; quoteIds: readonly string[]; total: ConfirmedTotal | null; tender: Tender | null; fetchImpl?: typeof fetch }): PaymentControl | null {
+export function usePayment({ cartId, quoteIds, total, tender, card = null, fetchImpl }: { cartId: string | null; quoteIds: readonly string[]; total: ConfirmedTotal | null; tender: Tender | null; card?: CardHandle | null; fetchImpl?: typeof fetch }): PaymentControl | null {
   const [phase, setPhase] = useState<PaymentPhase | null>(null);
   const attempt = useRef<CheckoutAttempt | null>(null);
   const busy = useRef(false);
+  /** Set from the moment a card confirmation starts until it is known to have charged nothing: pins the page like an attempt. */
+  const cardStarted = useRef(false);
   // The page passes no fetchImpl and gets the global; tests pass a fake. Resolved per call so the hooks' inputs stay the props.
   const resolveFetch = useCallback((): typeof fetch | null => fetchImpl ?? (typeof fetch === "function" ? fetch.bind(globalThis) : null), [fetchImpl]);
 
   useEffect(() => {
     const doFetch = resolveFetch();
-    if (attempt.current && attempt.current.cartId === cartId) return;
+    if (cardStarted.current || (attempt.current && attempt.current.cartId === cartId)) return;
     attempt.current = cartId && doFetch ? keptAttempt(cartId, doFetch) : null;
     if (attempt.current) { setPhase({ kind: "checking" }); return; }
     if (!cartId || !tender || !doFetch) { setPhase(null); return; }
+    if (tender === "card") { setPhase(card ? { kind: "card_ready", retry: false } : startPhase(tender)); return; }
     let live = true;
     setPhase(startPhase(tender));
     if (tender === "ctokens") void readCtokensFigures(cartId, doFetch).then(answer => {
       if (live && !attempt.current) setPhase(answer ? ctokensPhase(answer.status, answer.body) : { kind: "refused", reason: "unavailable" });
     });
     return () => { live = false; };
-  }, [cartId, tender, resolveFetch]);
+  }, [cartId, tender, card, resolveFetch]);
+
+  /**
+   * Sends the checkout's FIRST send for an attempt already kept (one key), and applies the after-send rule. `charged`: the money
+   * already moved (a card intent succeeded), so a refusal frees nothing.
+   */
+  const firstSend = useCallback(async (current: CheckoutAttempt, charged: boolean) => {
+    const { phase: next, forget, release } = afterFirstSend(checkoutPhase(await current.send()), charged);
+    if (forget) dropAttempt(current.cartId);
+    if (release) { attempt.current = null; cardStarted.current = false; }
+    setPhase(next);
+  }, []);
+  /** A new attempt, kept (ref and session storage) BEFORE any money can move, so a reload comes back to "checking". */
+  const begin = useCallback((forCart: string, confirmed: ConfirmedTotal, doFetch: typeof fetch) => {
+    const current = checkoutAttempt(forCart, quoteIds, confirmed, doFetch);
+    attempt.current = current; keepAttempt(current);
+    return current;
+  }, [quoteIds]);
+  /** Runs one step; a step that throws leaves the page on "checking" (never stuck on "paying", never "failed"). */
+  const step = useCallback((work: () => Promise<void>) => {
+    busy.current = true; setPhase({ kind: "paying" });
+    void (async () => {
+      try { await work(); }
+      catch { setPhase(attempt.current ? { kind: cardStarted.current ? "card_checking" : "checking" } : { kind: "refused", reason: "unavailable" }); }
+      finally { busy.current = false; }
+    })();
+  }, []);
 
   const pay = useCallback(() => {
     const doFetch = resolveFetch();
-    if (!cartId || !doFetch || attempt.current || busy.current || !phase || phase.kind !== "ctokens_ready" || !canPay(phase)) return;
-    const shown = phase.figures;
-    busy.current = true; setPhase({ kind: "paying" });
-    void (async () => {
-      try {
-        const fresh = await readCtokensFigures(cartId, doFetch);
-        const now = fresh ? ctokensPhase(fresh.status, fresh.body) : ({ kind: "refused", reason: "unavailable" } as const);
-        if (now.kind !== "ctokens_ready" || now.figures.totalCtokens !== shown.totalCtokens) { setPhase(now); return; }
-        if (!validTotal(total)) { setPhase({ kind: "refused", reason: "unavailable" }); return; }
-        const current = checkoutAttempt(cartId, quoteIds, total, doFetch);
-        attempt.current = current; keepAttempt(current);
-        const next = checkoutPhase(await current.send());
-        if (next.kind === "paid" || next.kind === "refused" || next.kind === "tender_unavailable") {
-          dropAttempt(cartId);
-          if (next.kind !== "paid") attempt.current = null;
-        }
+    if (!cartId || !doFetch || attempt.current || busy.current || !phase || !canPay(phase) || !validTotal(total)) return;
+    const confirmed = total;
+    if (phase.kind === "card_ready") {
+      if (!card) return;
+      step(async () => {
+        // The attempt is kept before the card is confirmed: if the page reloads after the charge, it comes back to "checking" and
+        // re-sends this same checkout instead of offering the card form again. The provider's confirmation charges the card; the
+        // checkout then completes the order from that paid intent.
+        const current = begin(cartId, confirmed, doFetch);
+        cardStarted.current = true;
+        const outcome = await card.confirm();
+        if (outcome === "succeeded") return firstSend(current, true);
+        const next = cardPhase(outcome, phase);
+        if (next.kind === "card_ready") { dropAttempt(cartId); attempt.current = null; cardStarted.current = false; }
         setPhase(next);
-      } finally { busy.current = false; }
-    })();
-  }, [cartId, quoteIds, total, resolveFetch, phase]);
+      });
+      return;
+    }
+    if (phase.kind !== "ctokens_ready") return;
+    const shown = phase.figures;
+    step(async () => {
+      const fresh = await readCtokensFigures(cartId, doFetch);
+      const now = fresh ? ctokensPhase(fresh.status, fresh.body) : ({ kind: "refused", reason: "unavailable" } as const);
+      if (now.kind !== "ctokens_ready" || now.figures.totalCtokens !== shown.totalCtokens) { setPhase(now); return; }
+      await firstSend(begin(cartId, confirmed, doFetch), false);
+    });
+  }, [cartId, card, total, resolveFetch, phase, step, begin, firstSend]);
 
   const checkAgain = useCallback(() => {
     const current = attempt.current;
-    if (!current || busy.current || phase?.kind !== "checking") return;
-    busy.current = true; setPhase({ kind: "paying" });
-    void (async () => {
-      try {
-        const next = checkoutPhase(await current.checkAgain(), { recheck: true });
-        if (next.kind === "paid") dropAttempt(current.cartId);
-        setPhase(next);
-      } finally { busy.current = false; }
-    })();
-  }, [phase]);
+    if (!current || busy.current) return;
+    if (phase?.kind === "card_checking" && card) {
+      step(async () => {
+        // Reads the intent; it never confirms again. Only "succeeded" moves on, and only to this attempt's checkout.
+        const outcome = await card.check();
+        if (outcome === "succeeded") return firstSend(current, true);
+        if (outcome === "open") { dropAttempt(current.cartId); attempt.current = null; cardStarted.current = false; setPhase({ kind: "card_ready", retry: true }); return; }
+        setPhase({ kind: "card_checking" });
+      });
+      return;
+    }
+    // "checking", or a card check with the form gone (tender switched, reload): re-send this attempt's checkout, read strictly.
+    if (phase?.kind !== "checking" && phase?.kind !== "card_checking") return;
+    step(async () => {
+      const next = checkoutPhase(await current.checkAgain(), { recheck: true });
+      if (next.kind === "paid") dropAttempt(current.cartId);
+      setPhase(next);
+    });
+  }, [phase, card, step, firstSend]);
 
   if (!phase) return null;
   return { phase, pay, checkAgain, payable: canPay(phase) && attempt.current === null && validTotal(total) };

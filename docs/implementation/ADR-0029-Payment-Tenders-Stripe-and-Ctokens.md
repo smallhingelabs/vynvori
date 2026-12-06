@@ -545,3 +545,28 @@ A workflow failure answers `REFUND_OUTCOME_UNKNOWN`: the provider may have moved
 - Re-pin M1b if `service-read.ts` or the new admin routes are fingerprinted.
 
 **Rollback.** Revert the step. No data migration is involved. Dispute markers left in `payment.metadata` are inert without this code, and the service read returns to `unknown`.
+
+## P5b: Checkout payment UI (implemented in two PRs)
+
+Root split P5b on 2026-12-06 (18:34Z). P5b-1 is the payment states (PR #174). P5b-2 is the card form. Delivery options and the bag-to-server-cart wiring belong to M4, not to this step. `cart-capabilities.ts` still gives no tenders and the card client secret has no source, so in every deployment the pay path stays inert until M4 wires the cart.
+
+- **P5b-1 (#174).**
+  - The browser derives every payment state from the server's answers. "Pay N ctokens" shows only the server's figures and parses them strictly, and it reads them again just before sending.
+  - After a checkout is sent, only two answers are definite: a 201 with an order id, or a refusal the server gives on the first send before any payment step. Anything else shows "checking".
+  - "Check again" re-sends the same Idempotency-Key and body, and is read strictly: paid or checking, never a refusal.
+  - The sent attempt (cart id, key and quote ids) is kept per cart in session storage, so a reload returns to "checking".
+- **P5b-2 (card).**
+  - Founder approval, in omor's own words (2026-12-06 18:38Z): "add the @stripe/stripe-js package and open those Stripe domains, test mode only".
+  - Dependency: `@stripe/stripe-js` 10.5.0, pinned exact. It has no dependencies, `npm audit` reports 0 findings, and no waiver was added.
+  - CSP: `script-src` gains `https://js.stripe.com`. `connect-src` gains `https://api.stripe.com`. `frame-src` becomes `'self' https://js.stripe.com https://hooks.stripe.com`, where `'self'` keeps what `default-src` gave frames before. Nothing broader was added. Stripe's guide also lists the optional `https://*.js.stripe.com` ("to improve performance... where possible"); it is not added.
+  - Test mode only: `apps/web/src/lib/commerce/card-sdk.ts` accepts only a `pk_test_` publishable key from `NEXT_PUBLIC_PAYMENTS_STRIPE_PUBLISHABLE_KEY`. A live key leaves the card form closed, and a test checks this.
+  - Only that file imports Stripe.js, through the `pure` entry, so no script loads until a form mounts. The Payment Element is card only, with no wallets and with `redirect: "if_required"`, so 3D Secure runs in Stripe's own frame.
+  - The attempt is kept before the card is confirmed. An unclear confirmation only ever re-reads the intent and never confirms again.
+  - If the card was charged but the checkout is then refused, the phase is `charged_no_order`. That phase never says "nothing was charged" and never allows a second payment. The P6 pass reports the intent (`stripe_intent_without_medusa_payment`) for a person.
+- **Requirements on M4 (delivery step):**
+  - Do not call the payment step again for a cart that has a kept attempt. A new call replaces the session and creates a new PaymentIntent.
+  - Read the intent's status when the page mounts.
+- **Server follow-ups:**
+  - The checkout should accept the total the customer confirmed.
+  - Add a read that finds an order by its cart, so "checking" can resolve after a 5xx.
+- **Founder check before M4 enables the form:** run one test-mode card payment in a real browser under this CSP, including a 3D Secure test card.

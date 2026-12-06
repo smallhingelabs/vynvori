@@ -13,8 +13,14 @@ import type { Tender } from "./cart-model";
 export type CtokensFigures = Readonly<{ totalCtokens: number; balanceCtokens: number; afterCtokens: number; sufficient: boolean; withinCaps: boolean }>;
 
 export type PaymentPhase =
-  /** Card was chosen; the card form (P5b-2) is not connected yet, so it shows as a slot. */
+  /** Card was chosen but no card form can open: no payment session from the delivery step yet, or no test-mode key. */
   | Readonly<{ kind: "card_form_pending" }>
+  /** The card form is open. `retry` after a decline or an unfinished confirmation: nothing was charged. */
+  | Readonly<{ kind: "card_ready"; retry: boolean }>
+  /** The card confirmation gave no clear answer: check the payment before anything else. */
+  | Readonly<{ kind: "card_checking" }>
+  /** The card was charged (its intent succeeded) but the checkout was refused: never "nothing was charged", never pay again. */
+  | Readonly<{ kind: "charged_no_order" }>
   | Readonly<{ kind: "ctokens_loading" }>
   | Readonly<{ kind: "ctokens_ready"; figures: CtokensFigures }>
   | Readonly<{ kind: "ctokens_insufficient"; figures: CtokensFigures }>
@@ -93,5 +99,27 @@ export function checkoutPhase(answer: Readonly<{ status: number; body: unknown }
   return { kind: "checking" };
 }
 
-/** Whether the confirm button may send the checkout: only a ready ctokens confirmation (card waits for P5b-2). */
-export const canPay = (phase: PaymentPhase) => phase.kind === "ctokens_ready";
+/**
+ * What a FIRST checkout send's phase means for the kept attempt. `charged` is true when the money already moved before the checkout
+ * (a card intent that succeeded): then a refusal is `charged_no_order` and nothing is released. Otherwise paid or a definite
+ * before-payment refusal ends the attempt (`forget`), and only a refusal frees the page for a new attempt (`release`).
+ */
+export function afterFirstSend(next: PaymentPhase, charged: boolean): Readonly<{ phase: PaymentPhase; forget: boolean; release: boolean }> {
+  const refused = next.kind === "refused" || next.kind === "tender_unavailable";
+  if (charged && refused) return { phase: { kind: "charged_no_order" }, forget: false, release: false };
+  return { phase: next, forget: refused || next.kind === "paid", release: refused };
+}
+
+/** Whether the confirm button may act: a ready ctokens confirmation or an open card form. */
+export const canPay = (phase: PaymentPhase) => phase.kind === "ctokens_ready" || phase.kind === "card_ready";
+
+/**
+ * A card confirmation's outcome (card-sdk `CardOutcome`) as a phase. `succeeded` has no phase of its own: the caller sends the
+ * checkout next. A decline or an unfinished confirmation charged nothing (the same intent may be tried again); `invalid` leaves the
+ * form's own messages showing; anything unclear is `card_checking`.
+ */
+export function cardPhase(outcome: "declined" | "invalid" | "open" | "unknown", previous: PaymentPhase): PaymentPhase {
+  if (outcome === "declined" || outcome === "open") return { kind: "card_ready", retry: true };
+  if (outcome === "invalid") return { kind: "card_ready", retry: previous.kind === "card_ready" && previous.retry };
+  return { kind: "card_checking" };
+}

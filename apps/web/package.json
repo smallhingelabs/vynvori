@@ -9,6 +9,7 @@
     "typecheck": "node ../../scripts/web.mjs typegen && tsc --noEmit --incremental false"
   },
   "dependencies": {
+    "@stripe/stripe-js": "10.5.0",
     "@vercel/analytics": "^2.0.1",
     "@vynvori/commerce": "0.0.0",
     "@vynvori/contracts": "0.0.0",

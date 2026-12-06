@@ -216,7 +216,7 @@ test("CartStateView: a placed order discloses the QA hold and shows only the ord
 test("commerce components: no provider id, no network call, no invented money", () => {
   const dir = path.join(web, "src/components/commerce");
   const files = readdirSync(dir).filter(name => /\.(ts|tsx)$/.test(name));
-  assert.deepEqual(files.sort(), ["cart-capabilities.ts", "cart-model.ts", "cart-preview.tsx", "cart-styled.tsx", "cart-view.tsx", "payment-model.ts", "payment-panel.tsx"]);
+  assert.deepEqual(files.sort(), ["card-form.tsx", "cart-capabilities.ts", "cart-model.ts", "cart-preview.tsx", "cart-styled.tsx", "cart-view.tsx", "payment-model.ts", "payment-panel.tsx"]);
   for (const name of files) {
     const source = readFileSync(path.join(dir, name), "utf8").replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
     assert.doesNotMatch(source, /stripe|paypal|medusa_|\/store\/|\/admin\/|MEDUSA_BACKEND|publishable/i, `${name}: no provider or Medusa endpoint`);

@@ -44,7 +44,8 @@ test("seo: the noindex header in next.config.mjs stays until indexing opens, and
   // Opening one brand while another stays closed needs a brand-aware header in the same reviewed PR, with this test changed to match.
   const anyClosed = Object.values(BRANDS).some(brand => !indexingOpen(brand.seo));
   assert.equal(header, anyClosed, "a brand's launchApproved/origin and the X-Robots-Tag header must change together");
-  assert.match(config, /Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"/, "CSP unchanged");
+  // Payments P5b-2: omor approved the three Stripe.js hosts in his own words (2026-12-06 18:38Z, test mode only); nothing broader.
+  assert.match(config, /Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline' https:\/\/js\.stripe\.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https:\/\/api\.stripe\.com; frame-src 'self' https:\/\/js\.stripe\.com https:\/\/hooks\.stripe\.com; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"/, "CSP exactly as approved");
 });
 
 test("seo: while closed, robots disallows everything, the sitemap is empty and pages are noindex without canonicals", () => {
