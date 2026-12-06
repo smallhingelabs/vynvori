@@ -261,6 +261,8 @@ END
 $fn$;
 
 -- ---- approve ---------------------------------------------------------------------------------------------------------------------
+-- The command hash covers the proposal, the operation and the revision, NOT the evidence presented now: evidence is checked against the proposal
+-- AFTER the replay lookup, so a retry of a finished approval answers from the record even when the port is unavailable at retry time.
 -- Same contract as propose for (1) to (6). Then: the proposal is named by the caller and must belong to this case (PROPOSAL_NOT_FOUND);
 -- the approver must be a different PERSON from the proposer (SAME_APPROVER: compared by profile, so a second grant of the same person
 -- does not count); the evidence kind and reference presented now must equal the proposal's (EVIDENCE_REQUIRED when absent,
@@ -308,7 +310,7 @@ BEGIN
 
   SELECT * INTO v_case FROM vynvori_support.support_cases c WHERE c.case_id = p_case_id AND c.storefront_id = p_storefront FOR UPDATE;
   IF NOT FOUND THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'NOT_FOUND'); END IF;
-  v_hash := vynvori_support.support_case_command_hash('reconcile-approve|' || p_proposal_id::text || '|' || p_operation_id || '|' || COALESCE(p_evidence_kind, '') || '|' || COALESCE(p_evidence_ref, '') || '|' || p_expected_revision::text);
+  v_hash := vynvori_support.support_case_command_hash('reconcile-approve|' || p_proposal_id::text || '|' || p_operation_id || '|' || p_expected_revision::text);
   SELECT * INTO v_event FROM vynvori_support.case_events e WHERE e.case_id = p_case_id AND e.actor_kind = 'staff' AND e.command_key = p_command_key;
   IF FOUND THEN
     SELECT * INTO v_prior FROM vynvori_support.reconciliation_decisions d WHERE d.event_id = v_event.event_id;

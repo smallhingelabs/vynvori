@@ -28,7 +28,7 @@ import { databaseFor, dropSupport, freshSupport, supportTarget } from "./support
 const here = (relative: string) => fileURLToPath(new URL(relative, import.meta.url));
 const migrationSql = () => readFileSync(here("../support-migrations/0005_notifications.sql"), "utf8");
 const rollbackSql = () => readFileSync(here("../support-migrations/rollback/0005_notifications.down.sql"), "utf8");
-const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8"); // 0008 (SA9) sits above 0005: it goes first
+const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0006_reconciliation.down.sql"), "utf8"); // 0008 (SA9) and 0006 (SA7, rolled back right after it) sit above 0005: it goes first
 const strip = (sql: string) => sql.split("\n").filter(line => !line.trim().startsWith("--")).join("\n");
 const stripSource = (source: string) => source.replace(/\/\*[\s\S]*?\*\//g, "").split("\n").filter(line => !line.trim().startsWith("//")).join("\n");
 const STATES = SupportCaseStateV1Schema.options, KEYS = SupportTemplateKeyV1Schema.options;
@@ -720,22 +720,22 @@ test("0005 notifications: rollback on an empty database (after 0008) drops only 
     const functionCount = async () => (await admin.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support'")).rows[0].n as number;
     const caseTriggers = async () => (await admin.query("SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname='vynvori_support' AND c.relname='case_events' AND NOT t.tgisinternal ORDER BY t.tgname")).rows.map(row => row.tgname as string);
     const triggersBefore = await caseTriggers(), functionsBefore = await functionCount();
-    assert.ok(triggersBefore.includes("case_events_zzz_notice")); assert.equal(functionsBefore, 73);
+    assert.ok(triggersBefore.includes("case_events_zzz_notice")); assert.equal(functionsBefore, 80);
     await assert.rejects(admin.query(rollbackSql()), sqlMessage(/later support migration is applied/), "0008 must be rolled back before 0005");
     await admin.query(rollback8Sql());
     await admin.query(rollbackSql());
     assert.deepEqual((await admin.query("SELECT file FROM vynvori_support_migrations.applied ORDER BY file")).rows.map(row => row.file), ["0001_support_schema.sql", "0002_staff_grants.sql", "0003_cases.sql", "0004_policy_versions.sql"]);
     for (const table of NOTICE_TABLES) assert.equal((await admin.query("SELECT to_regclass($1) AS t", ["vynvori_support." + table])).rows[0].t, null, table + " is gone");
-    assert.equal(await functionCount(), 45, "the 25 notice and 3 quarantine functions are gone and the 45 earlier ones (staff, cases, policy) remain");
+    assert.equal(await functionCount(), 45, "the 25 notice, 7 reconciliation and 3 quarantine functions are gone and the 45 earlier ones (staff, cases, policy) remain");
     assert.deepEqual(await caseTriggers(), triggersBefore.filter(name => name !== "case_events_zzz_notice"), "case_events keeps every other trigger");
     assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND proname LIKE 'support_notice_%'")).rows[0].n, 0);
     await assert.rejects(admin.query(rollbackSql()), sqlMessage(/is not applied/), "a second rollback refuses");
     const result = await applySupportMigrations(admin, { database: databaseFor("notifications"), role: "synthetic", planSha256: supportMigrationPlan().digest });
-    assert.equal(result.applied, 2, "only 0005 and 0008 apply again");
+    assert.equal(result.applied, 3, "only 0005, 0006 and 0008 apply again");
     assert.equal(await functionCount(), functionsBefore); assert.deepEqual(await caseTriggers(), triggersBefore);
     for (const table of NOTICE_TABLES) assert.equal((await admin.query(`SELECT count(*)::int AS n FROM vynvori_support.${table}`)).rows[0].n, 0);
     await admin.end(); admin = await freshSupport("notifications");
-    assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 6);
+    assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 7);
   } finally { await admin.end().catch(() => undefined); await dropSupport("notifications").catch(() => undefined); }
 });
 
