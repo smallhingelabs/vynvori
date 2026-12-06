@@ -514,6 +514,8 @@ P5 is split (Root, 2026-12-06): P5a is the Medusa route and website BFF; P5b is 
 - `unknown` otherwise. That covers ctokens payments, which have no dispute source, card payments not yet checked, and stale checks.
 - Payment metadata is read only for the marker and never crosses the boundary (fact `pay6.dispute_marker_service_read`).
 
+**Open for M5 (release gate).** A ctokens order always reads `disputeStatus: unknown`, because relics has no dispute or chargeback source (card refunds and chargebacks of ctokens purchases are TCM's, see the relics facts above). M5's release step has to decide whether `unknown` blocks the print release of a ctokens order, or whether ctokens orders take another rule. Until then `unknown` fails closed wherever the consumer treats it so. A card order also reads `unknown` until the founder sets `PAYMENTS_DISPUTE_FRESH_SECONDS`.
+
 **The refund command** (`apps/medusa/src/payments/refund.ts`, route `POST /admin/vynvori/payments/refund`). It runs only under admin authentication and only on the commerce sandbox, so card is in Stripe test mode and ctokens on a development relics. The body is strict: order, tender, a whole amount in minor units, a printable reason and an operator key. Under one lock per order it refuses:
 - `TENDER_MISMATCH`: a tender other than the payment's.
 - `OVER_REFUND`: more than captured minus refunded.
