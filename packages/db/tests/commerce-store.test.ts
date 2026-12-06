@@ -118,6 +118,32 @@ test("commerce store against disposable PostgreSQL: quotes, inbox and outbox", {
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_commerce.commerce_quotes WHERE idempotency_key=$1", [quote.idempotencyKey])).rows[0].n, 1);
     });
 
+    // Regression (CI db-integration on #151): a racing insert of the same request can hit the quote id or content hash unique
+    // index before the (owner, key) arbiter and raise 23505; it must still be a replay, never QUOTE_ID_CONFLICT.
+    await t.test("repeated rounds of racing identical creates are always one insert plus replays, never QUOTE_ID_CONFLICT", async () => {
+      for (let round = 0; round < 8; round++) {
+        const quote = alter(quoteFor(seed), { quoteId: randomUUID(), contentSha256: randomUUID().replace(/-/g, "").padEnd(64, "d"), idempotencyKey: `idem-race-${round}-key` });
+        const results = await Promise.all(Array.from({ length: 50 }, () => insertQuote(poolDb, quote, hex("6"))));
+        assert.equal(results.filter(r => !r.replayed).length, 1, `round ${round}`);
+        assert.ok(results.every(r => r.quote.quoteId === quote.quoteId && r.quote.contentSha256 === quote.contentSha256), `round ${round}`);
+      }
+    });
+
+    await t.test("racing creates of DIFFERENT requests under one key: one wins, every other caller gets a conflict, never a replay", async () => {
+      const base = alter(quoteFor(seed), { idempotencyKey: "idem-race-mixed-key" });
+      const results = await Promise.allSettled(Array.from({ length: 40 }, (_, i) =>
+        i % 2 ? insertQuote(poolDb, base, hex("7"))
+          : insertQuote(poolDb, alter(base, { quoteId: randomUUID(), contentSha256: randomUUID().replace(/-/g, "").padEnd(64, "e") }), i.toString(16).padStart(2, "0").repeat(32))));
+      const won = results.filter(r => r.status === "fulfilled" && !r.value.replayed).length;
+      assert.equal(won, 1);
+      const winner = results.find(r => r.status === "fulfilled" && !r.value.replayed) as PromiseFulfilledResult<{ quote: { quoteId: string } }>;
+      for (const r of results) {
+        if (r.status === "fulfilled") assert.equal(r.value.quote.quoteId, winner.value.quote.quoteId, "a replay only ever returns the stored quote");
+        else assert.ok(code("IDEMPOTENCY_CONFLICT")(r.reason) || code("QUOTE_ID_CONFLICT")(r.reason), String(r.reason));
+      }
+      assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_commerce.commerce_quotes WHERE idempotency_key='idem-race-mixed-key'")).rows[0].n, 1);
+    });
+
     const event = (over: Record<string, unknown> = {}) => ({ producer: "medusa", eventId: "evt-" + randomUUID(), nonce: "nonce-" + randomUUID(), eventType: "order.placed", envelope: { order: "order_synthetic", n: 1 } as Record<string, unknown>, ...over });
 
     await t.test("inbox records an event once; a redelivery is a same-payload duplicate; a reused id or nonce with another payload is flagged", async () => {
