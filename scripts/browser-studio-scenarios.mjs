@@ -100,7 +100,7 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
   // The brand's own browser spec (BRAND=memeskins) runs the main path only: the cookie check, Guide Me and Create Freely to a brief, the whole journey at
   // 390x844 with axe, 200% text and reduced motion, and the keyboard path. The default brand's run does every scenario. Nothing in a scenario changes.
   const suffix = process.env.BRAND ? ` [BRAND=${process.env.BRAND}]` : "";
-  const run = (name, fn) => check(name + suffix, fn);
+  const run = (name, fn) => check(name + suffix, async () => { console.log(`[studio-scenario] ${new Date().toISOString()} start ${name}`); return fn(); });
   const full = (name, fn) => (mainPath ? undefined : run(name, fn));
   try {
     // ---------- one session = one context ----------
@@ -152,6 +152,8 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
         page.on("requestfinished", request => { if (isPrefetch(request)) console.log(`[studio-rsc] ${new Date().toISOString()} finished ${new URL(request.url()).pathname}`); });
         page.on("framenavigated", frame => { if (frame === page.mainFrame()) console.log(`[studio-nav] ${new Date().toISOString()} framenavigated ${new URL(frame.url()).pathname}`); });
         page.on("domcontentloaded", () => console.log(`[studio-nav] ${new Date().toISOString()} domcontentloaded`));
+        page.on("request", request => { if (request.isNavigationRequest()) console.log(`[studio-nav] ${new Date().toISOString()} document request ${request.method()} ${new URL(request.url()).pathname}${new URL(request.url()).search}`); });
+        page.on("console", message => { if (message.type() !== "error") console.log(`[studio-console] ${new Date().toISOString()} ${message.type()} ${message.text().slice(0, 240)}`); });
         page.on("close", () => console.log(`[studio-nav] ${new Date().toISOString()} page closed`));
         page.on("requestfailed", request => { if (isPrefetch(request)) console.log(`[studio-rsc] ${new Date().toISOString()} FAILED ${new URL(request.url()).pathname} ${request.failure()?.errorText ?? ""}`); });
         // A document load (a reload or a hard navigation) destroys the old document, and the browser reports nothing for a fetch that document still had
