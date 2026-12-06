@@ -127,11 +127,15 @@ const caseIdOf = (card: ConceptCardV1): string | null => {
   return operation && (operation.state === "under_review" || operation.state === "remedy_required") ? operation.caseId : null;
 };
 
-function Action({ action, label, pressed, subject }: Readonly<{ action: string; label: string; pressed?: boolean; subject?: string | undefined }>) {
-  // aria-disabled, not disabled: the control stays in the tab order and says why it does nothing yet (SM8 connects it to the engine). The reason is
-  // part of its accessible name instead of an id reference, because the gallery renders many variants on one page and ids would collide.
-  return <button type="button" className="button button-outline cs-action" data-st-action={action} data-st-subject={subject} aria-disabled="true" aria-pressed={pressed}>
-    <span>{label}</span><span className="cs-sr">, not available in this simulation yet</span>
+/**
+ * A control for one safe action. It is live only when the server lists the action in `availableActions` (SM8 attaches the click handler in
+ * sim-controls.tsx). Any other action stays aria-disabled, in the tab order, with the reason as part of its accessible name instead of an id
+ * reference, because the gallery renders many variants on one page and ids would collide.
+ */
+export function ConceptAction({ action, label, pressed, subject, allowed }: Readonly<{ action: string; label: string; allowed: readonly string[]; pressed?: boolean; subject?: string | undefined }>) {
+  const live = allowed.includes(action);
+  return <button type="button" className="button button-outline cs-action" data-st-action={action} data-st-subject={subject} {...(live ? {} : { "aria-disabled": "true" })} aria-pressed={pressed}>
+    <span>{label}</span>{live ? null : <span className="cs-sr">, not available in this simulation yet</span>}
   </button>;
 }
 
@@ -165,7 +169,7 @@ function ConceptCard({ card, screen }: Readonly<{ card: ConceptCardV1; screen: C
           <div><dt>Rights</dt><dd>{card.sourceRightsSummary}</dd></div>
         </dl>
         {canSelect
-          ? <Action action="select_concept" subject={card.versionId ?? undefined} label={card.isSelected ? `Concept ${n} is selected` : `Select concept ${n}`} pressed={card.isSelected} />
+          ? <ConceptAction action="select_concept" allowed={screen.availableActions} subject={card.versionId ?? undefined} label={card.isSelected ? `Concept ${n} is selected` : `Select concept ${n}`} pressed={card.isSelected} />
           : null}
       </div>
     </article>
@@ -226,11 +230,11 @@ export function ConceptsScreen({ screen }: StudioScreenProps) {
       : null}
     {compare && packageState ? <p className="cs-package" role="note">Package: {PACKAGE_STATE_LABEL[packageState] ?? packageState}.</p> : null}
     <div className="cs-actions">
-      {wantsSupport ? <Action action="open_support" label="Ask support about this package" /> : null}
+      {wantsSupport ? <ConceptAction action="open_support" allowed={screen.availableActions} label="Ask support about this package" /> : null}
       {compare ? <a className="button button-outline cs-action" href={`${screen.route}/history`}><span>Inspect history</span></a> : null}
       <a className="button button-outline cs-action" href="/studio"><span>Leave safely, your work is kept</span></a>
     </div>
-    <p className="meta cs-note">Controls here are shown for the simulation and do not act yet. Leaving this page never starts, repeats or cancels anything.</p>
+    <p className="meta cs-note">Leaving this page never starts, repeats or cancels anything.</p>
     <Financials financials={screen.bundleFinancials} />
   </section>;
 }
