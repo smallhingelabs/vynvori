@@ -297,3 +297,11 @@ if (failure) throw failure;
   if (reconcileFailure) throw reconcileFailure;
   assert.ok(facts.filter(f => f.name.startsWith("pay6.")).length >= 7, "every reconcile fact ran");
 }
+
+// 11. M4 S11c (ADR-0030). Append-only section granted by Root on 2026-12-06 under the founder's delegated go (S11b grants).
+//     The confirmed-total check and the order-by-cart read run inside the section 6 probe (p7), at the one point where a guarded
+//     cart completes; this section asserts that every S11c fact was printed there. No new process or database state.
+{
+  console.log(`S11c facts recorded: ${facts.filter(f => f.name.startsWith("s11c.")).length}`);
+  assert.ok(facts.filter(f => f.name.startsWith("s11c.")).length >= 3, "every S11c fact ran");
+}

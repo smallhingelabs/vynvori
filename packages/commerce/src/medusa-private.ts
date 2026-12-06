@@ -48,7 +48,7 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
   }
   /** S6 refusal codes the website may see (ADR-0030 S6 `stepError`). BRIDGE_* and anything else are not passed through. */
   const STEP_CODES: Readonly<Record<string, CommerceStepErrorCode>> = Object.freeze({ NOT_FOUND: "NOT_FOUND", QUOTE_REJECTED: "QUOTE_REJECTED", LINE_CONFLICT: "LINE_CONFLICT",
-    CART_NOT_OPEN: "CART_NOT_OPEN", CART_NOT_COMPLETABLE: "CART_NOT_COMPLETABLE", COMMERCE_STEP_REFUSED: "STEP_REFUSED", TENDER_UNAVAILABLE: "TENDER_UNAVAILABLE", BRIDGE_REAUTH_REQUIRED: "REAUTH_REQUIRED" });
+    CART_NOT_OPEN: "CART_NOT_OPEN", CART_NOT_COMPLETABLE: "CART_NOT_COMPLETABLE", COMMERCE_STEP_REFUSED: "STEP_REFUSED", TENDER_UNAVAILABLE: "TENDER_UNAVAILABLE", TOTAL_CHANGED: "TOTAL_CHANGED", BRIDGE_REAUTH_REQUIRED: "REAUTH_REQUIRED" });
   const STEP_ID = /^[A-Za-z0-9_]{1,128}$/;
   const CARD_CLIENT_SECRET = /^pi_[A-Za-z0-9]{1,128}_secret_[A-Za-z0-9]{1,128}$/;
   async function boundedJson(response: Response, limit: number): Promise<unknown> {
@@ -123,7 +123,7 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
       if (!data || typeof data !== "object" || Array.isArray(data)) throw new CommerceStepError("UNAVAILABLE");
       const out: Record<string, unknown> = {};
       for (const key of ["cartId", "lineId", "paymentCollectionId", "orderId"] as const) {
-        if (data[key] === undefined) continue;
+        if (data[key] === undefined || (key === "orderId" && request.step === "order")) continue;
         if (typeof data[key] !== "string" || !STEP_ID.test(data[key] as string)) throw new CommerceStepError("UNAVAILABLE");
         out[key] = data[key] as string;
       }
@@ -141,6 +141,12 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
             typeof data.withinCaps !== "boolean" || data.afterCtokens !== (data.balanceCtokens as number) - (data.totalCtokens as number) ||
             data.sufficient !== (data.balanceCtokens as number) >= (data.totalCtokens as number)) throw new CommerceStepError("UNAVAILABLE");
         out.ctokens = Object.freeze({ totalCtokens: data.totalCtokens, balanceCtokens: data.balanceCtokens, afterCtokens: data.afterCtokens, sufficient: data.sufficient, withinCaps: data.withinCaps });
+      }
+      // M4 S11c: the order a cart became. The answer must name this cart, and the order id is a well-formed id or an explicit null.
+      if (request.step === "order") {
+        const orderId = data.orderId;
+        if (data.cartId !== request.cartId || !(orderId === null || (typeof orderId === "string" && /^order_[A-Za-z0-9]{1,64}$/.test(orderId)))) throw new CommerceStepError("UNAVAILABLE");
+        out.cartOrder = Object.freeze({ orderId: orderId as string | null });
       }
       return Object.freeze(out) as CommerceStepResult;
     },

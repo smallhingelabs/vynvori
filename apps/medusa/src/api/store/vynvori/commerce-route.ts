@@ -39,6 +39,7 @@ export function stepError(error: unknown): StepError {
   if (message === "Personalized line conflict") return { status: 409, code: "LINE_CONFLICT" };
   if (message === "Cart is not open") return { status: 409, code: "CART_NOT_OPEN" };
   if (message === "Cart cannot be completed") return { status: 422, code: "CART_NOT_COMPLETABLE" };
+  if (message === "Cart total changed") return { status: 409, code: "TOTAL_CHANGED" };
   if (message === "Personalized checkout is not available") return { status: 503, code: "COMMERCE_UNAVAILABLE" };
   const type = (error as { type?: unknown } | null)?.type;
   if (type === "invalid_data" || type === "not_allowed" || type === "not_found" || type === "conflict") return { status: 422, code: "COMMERCE_STEP_REFUSED" };

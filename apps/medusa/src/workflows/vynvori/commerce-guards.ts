@@ -12,6 +12,8 @@
  * fact fulfilment.guard_rolls_back). Admin HTTP writes that carry the marker key are refused by the boundary, so staff cannot
  * forge a release through the Admin API.
  */
+import { BigNumber } from "@medusajs/framework/utils";
+import { majorToMinor } from "../../commerce/commerce-quote-core";
 import { PERSONALIZATION_SETTINGS_KEY, resolvePersonalizationSettings, type PersonalizationSettings } from "./personalization-settings";
 
 export const PERSONALIZED_LINE_TAG = "personalized-line.v1";
@@ -44,13 +46,33 @@ export function optionalPersonalizationSettings(container: Resolver): Personaliz
 /** The completion payload the custom complete route passes beside the cart id. Proven identity only, never browser input. */
 export type CompletionProof = Readonly<{
   quotes: readonly unknown[]; customerId: string; ownerUserId: string; publishableChannelIds: readonly string[];
+  /** M4 S11c: the total the customer confirmed, in minor units of `currencyCode` (checked against the locked cart). */
+  expectedTotalMinor: number; currencyCode: string;
 }>;
 export function completionProofOf(input: unknown): CompletionProof | null {
   const proof = (input as { vynvori?: unknown } | null)?.vynvori as Partial<CompletionProof> | undefined;
   if (!proof || typeof proof !== "object" || !Array.isArray(proof.quotes) || typeof proof.customerId !== "string" || proof.customerId === ""
     || typeof proof.ownerUserId !== "string" || proof.ownerUserId === "" || !Array.isArray(proof.publishableChannelIds)
-    || !proof.publishableChannelIds.every(id => typeof id === "string")) return null;
+    || !proof.publishableChannelIds.every(id => typeof id === "string")
+    || typeof proof.expectedTotalMinor !== "number" || !Number.isSafeInteger(proof.expectedTotalMinor) || proof.expectedTotalMinor < 0
+    || typeof proof.currencyCode !== "string" || !/^[a-z]{3}$/.test(proof.currencyCode)) return null;
   return proof as CompletionProof;
+}
+
+/** The fixed message the complete route maps to TOTAL_CHANGED (409). */
+export const TOTAL_CHANGED_MESSAGE = "Cart total changed";
+/**
+ * M4 S11c: true only when the cart Medusa is about to complete (read by the workflow under its completion lock) costs exactly
+ * what the customer confirmed, in the same currency. A total that cannot be read is never treated as a match.
+ */
+export function confirmedTotalMatches(cart: Readonly<{ total?: unknown; currency_code?: unknown }> | null | undefined, proof: Pick<CompletionProof, "expectedTotalMinor" | "currencyCode">): boolean {
+  if (!cart || cart.currency_code !== proof.currencyCode || cart.total === undefined || cart.total === null) return false;
+  let major: number;
+  try { major = new BigNumber(cart.total as never).numeric; } catch { return false; }
+  if (!Number.isFinite(major) || major < 0) return false;
+  let minor: number;
+  try { minor = majorToMinor(String(major), proof.currencyCode); } catch { return false; }
+  return minor === proof.expectedTotalMinor;
 }
 
 /** Order metadata key of the release marker (plan D12). Shape defined here; M5 S12 is its only writer. */

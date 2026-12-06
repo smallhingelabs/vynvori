@@ -14,6 +14,7 @@ import { AddPersonalizedLineSchema, parseQuote } from "../src/api/store/vynvori/
 import { ShippingSchema } from "../src/api/store/vynvori/carts/[id]/shipping/route";
 import { assertTenderAllowed, PaymentSessionSchema } from "../src/api/store/vynvori/carts/[id]/payment-session/route";
 import { CompleteSchema, parseQuotes } from "../src/api/store/vynvori/carts/[id]/complete/route";
+import { CartOrderSchema, orderForCart } from "../src/api/store/vynvori/carts/[id]/order/route";
 
 // SYNTHETIC values only (M4 S6).
 const key = () => randomBytes(32).toString("base64url");
@@ -49,9 +50,10 @@ test("config: closed without the marker; exact and complete with it; never defau
 
 test("proof: the S6 steps are signable; anything else is not; both proof copies stay identical", () => {
   for (const path of ["/store/vynvori/carts", "/store/vynvori/carts/cart_01ABC/personalized-lines", "/store/vynvori/carts/cart_1/shipping",
-    "/store/vynvori/carts/cart_1/payment-session", "/store/vynvori/carts/cart_1/ctokens-balance", "/store/vynvori/carts/cart_1/complete", "/auth/customer/tcm/owned"]) assert.equal(isBridgePath(path), true, path);
+    "/store/vynvori/carts/cart_1/payment-session", "/store/vynvori/carts/cart_1/ctokens-balance", "/store/vynvori/carts/cart_1/complete", "/store/vynvori/carts/cart_1/order", "/auth/customer/tcm/owned"]) assert.equal(isBridgePath(path), true, path);
   for (const path of ["/store/carts", "/store/vynvori/carts/cart_1", "/store/vynvori/carts/cart_1/complete/x", "/store/vynvori/carts/a.b/complete",
-    "/store/vynvori/carts//complete", "/store/vynvori/carts/cart_1/line-items", "/store/vynvori/carts?x=1"]) assert.equal(isBridgePath(path), false, path);
+    "/store/vynvori/carts//complete", "/store/vynvori/carts/cart_1/line-items", "/store/vynvori/carts?x=1",
+    "/store/vynvori/carts/cart_1/orders", "/store/vynvori/carts/cart_1/order/x", "/store/orders"]) assert.equal(isBridgePath(path), false, path);
   const proof = bridgeRequestProof({ origin: "https://synthetic.invalid", projectId: "p", keyId: "k", keys: { k: randomBytes(32) } });
   const body = { authIdentityId: "a", customerId: "c", quote: "{}" }, path = "/store/vynvori/carts/cart_1/personalized-lines";
   const signed = proof.sign(path, body, "tok");
@@ -110,7 +112,11 @@ test("route bodies are strict flat strings; parsers refuse non-objects", () => {
   for (const tender of ["card", "ctokens"]) { assertTenderAllowed(tender, false); assertTenderAllowed(tender, true); }
   for (const bad of [{ ...actor, tender: "card", data: "{}" }, { ...actor, tender: "stripe" }, { ...actor, providerId: "pp_system_default" }, { ...actor, tender: "card", providerId: "pp_vynvori-stripe_card" }])
     assert.equal(PaymentSessionSchema.safeParse(bad).success, false, "no browser payment data");
-  assert.ok(CompleteSchema.safeParse({ ...actor, ownerUserId: owner, quotes: "[{}]" }).success);
+  const complete = { ...actor, ownerUserId: owner, quotes: "[{}]", expectedTotalMinor: "5144", currencyCode: "usd" };
+  assert.ok(CompleteSchema.safeParse(complete).success);
+  for (const bad of [{ ...actor, ownerUserId: owner, quotes: "[{}]" }, { ...complete, expectedTotalMinor: "05" }, { ...complete, expectedTotalMinor: "-1" }, { ...complete, expectedTotalMinor: "1.5" },
+    { ...complete, expectedTotalMinor: 5144 }, { ...complete, currencyCode: "USD" }, { ...complete, expectedTotalMinor: "1".repeat(16) }])
+    assert.equal(CompleteSchema.safeParse(bad).success, false, JSON.stringify(bad));
   assert.throws(() => parseQuote("[]"), (error: unknown) => error instanceof CommerceStepError && error.code === "QUOTE_REJECTED");
   assert.throws(() => parseQuote("not json"), (error: unknown) => error instanceof CommerceStepError && error.code === "QUOTE_REJECTED");
   for (const raw of ["{}", "[]", "[1]", "[[]]", JSON.stringify(Array.from({ length: 51 }, () => ({})))])
@@ -125,4 +131,23 @@ test("errors map to fixed codes and never echo internal detail", () => {
   assert.deepEqual(stepError(new Error("Personalized checkout is not available")), { status: 503, code: "COMMERCE_UNAVAILABLE" });
   assert.deepEqual(stepError(Object.assign(new Error("Shipping option so_1 is not valid for cart_1"), { type: "invalid_data" })), { status: 422, code: "COMMERCE_STEP_REFUSED" });
   assert.deepEqual(stepError(new Error("connection refused 10.0.0.1")), { status: 503, code: "COMMERCE_UNAVAILABLE" });
+});
+
+test("M4 S11c: a changed total maps to TOTAL_CHANGED; the order of a cart is its own customer's only, else null", async () => {
+  assert.deepEqual(stepError(new Error("Cart total changed")), { status: 409, code: "TOTAL_CHANGED" });
+  assert.equal(CartOrderSchema.safeParse({ authIdentityId: "authid_SYN", customerId: "cus_SYN" }).success, true);
+  assert.equal(CartOrderSchema.safeParse({ authIdentityId: "authid_SYN", customerId: "cus_SYN", orderId: "order_1" }).success, false);
+  const query = (links: unknown[], order?: unknown) => ({
+    async graph({ entity }: { entity: string }) { return { data: entity === "order_cart" ? links : order === undefined ? [] : [order] }; },
+  });
+  assert.equal(await orderForCart(query([]), "cart_1", "cus_A"), null, "not completed yet");
+  assert.equal(await orderForCart(query([{ cart_id: "cart_1", order_id: "order_SYN1" }], { id: "order_SYN1", customer_id: "cus_A" }), "cart_1", "cus_A"), "order_SYN1");
+  assert.equal(await orderForCart(query([{ cart_id: "cart_1", order_id: "order_SYN1" }], { id: "order_SYN1", customer_id: "cus_B" }), "cart_1", "cus_A"), null, "another customer's order is never named");
+  assert.equal(await orderForCart(query([{ cart_id: "cart_OTHER", order_id: "order_SYN1" }]), "cart_1", "cus_A"), null, "a link for another cart is ignored");
+  for (const [links, order] of [
+    [[{ cart_id: "cart_1", order_id: "order_SYN1" }, { cart_id: "cart_1", order_id: "order_SYN2" }], undefined],
+    [[{ cart_id: "cart_1", order_id: "not-an-order" }], undefined],
+    [[{ cart_id: "cart_1", order_id: "order_SYN1" }], undefined],
+    [[{ cart_id: "cart_1", order_id: "order_SYN1" }], { id: "order_SYN9", customer_id: "cus_A" }],
+  ] as const) await assert.rejects(orderForCart(query([...links], order), "cart_1", "cus_A"), undefined, "an unreadable link or order is unavailable, never 'no order'");
 });

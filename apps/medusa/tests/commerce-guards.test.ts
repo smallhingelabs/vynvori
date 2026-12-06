@@ -46,9 +46,11 @@ test("a snapshot is guarded by a personalized line anywhere or by a brand channe
 });
 
 test("the completion proof must be fully formed", () => {
-  const proof = { quotes: [], customerId: "cus_SYN", ownerUserId: "own", publishableChannelIds: ["sc_SYN"] };
+  const proof = { quotes: [], customerId: "cus_SYN", ownerUserId: "own", publishableChannelIds: ["sc_SYN"], expectedTotalMinor: 5144, currencyCode: "usd" };
   assert.deepEqual(completionProofOf({ id: "cart", vynvori: proof }), proof);
-  for (const bad of [{ ...proof, quotes: "x" }, { ...proof, customerId: "" }, { ...proof, ownerUserId: 1 }, { ...proof, publishableChannelIds: [1] }])
+  const { expectedTotalMinor: _t, ...noTotal } = proof;
+  for (const bad of [{ ...proof, quotes: "x" }, { ...proof, customerId: "" }, { ...proof, ownerUserId: 1 }, { ...proof, publishableChannelIds: [1] },
+    noTotal, { ...proof, expectedTotalMinor: -1 }, { ...proof, expectedTotalMinor: 1.5 }, { ...proof, expectedTotalMinor: "5144" }, { ...proof, currencyCode: "USD" }, { ...proof, currencyCode: undefined }])
     assert.equal(completionProofOf({ id: "cart", vynvori: bad }), null);
   assert.equal(completionProofOf({ id: "cart" }), null);
   assert.equal(completionProofOf(null), null);
@@ -103,12 +105,16 @@ test("completion guard: stock carts in other channels pass; guarded carts need s
   const f = fields(), quote: SignedQuote = { ...f, ...signQuote(f, ring) };
   const cart = (over: Record<string, unknown> = {}) => async () => ({ data: [{ id: "cart_1", customer_id: "cus_SYN", sales_channel_id: "sc_SYN", region_id: "reg_SYN", currency_code: "usd", completed_at: null,
     items: [{ id: "li_1", variant_id: "variant_SYN", quantity: 1, unit_price: "22.22", is_custom_price: true, metadata: { ...lineMetadataFor(quote) } }], ...over }] });
-  const proof = { quotes: [quote], customerId: "cus_SYN", ownerUserId: quote.ownerUserId, publishableChannelIds: ["sc_SYN"] };
+  const proof = { quotes: [quote], customerId: "cus_SYN", ownerUserId: quote.ownerUserId, publishableChannelIds: ["sc_SYN"], expectedTotalMinor: 5144, currencyCode: "usd" };
+  const locked = { total: 51.44, currency_code: "usd" };
   await guardCartCompletion({ id: "cart_1" }, container(undefined, cart({ sales_channel_id: "sc_OTHER", items: [{ id: "li", metadata: null }] })));
   await guardCartCompletion({ id: "cart_1" }, container(undefined, cart({ completed_at: "2026-12-06T09:00:00.000Z" })));
   await refused(guardCartCompletion({ id: "cart_1", vynvori: proof }, container(undefined, cart())), /not available/);
   await refused(guardCartCompletion({ id: "cart_1" }, container(settings(), cart())), /cannot be completed/);
-  await guardCartCompletion({ id: "cart_1", vynvori: proof }, container(settings(), cart()));
+  await guardCartCompletion({ id: "cart_1", vynvori: proof }, container(settings(), cart()), locked);
+  // M4 S11c: the locked cart must cost exactly what the customer confirmed, in the same currency; unreadable is never a match.
+  for (const other of [{ total: 51.45, currency_code: "usd" }, { total: 51.44, currency_code: "eur" }, { currency_code: "usd" }, { total: "x", currency_code: "usd" }, undefined])
+    await refused(guardCartCompletion({ id: "cart_1", vynvori: proof }, container(settings(), cart()), other), /^Cart total changed$/);
   await refused(guardCartCompletion({ id: "cart_1", vynvori: { ...proof, customerId: "cus_OTHER" } }, container(settings(), cart())), /cannot be completed/);
   await refused(guardCartCompletion({ id: "cart_1", vynvori: proof }, container(settings(), cart({ items: [] }))), /cannot be completed/);
   await refused(guardCartCompletion({ id: "cart_1", vynvori: proof }, container(settings(), async () => ({ data: [] }))), /cannot be completed/);

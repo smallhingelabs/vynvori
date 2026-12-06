@@ -58,10 +58,12 @@ function world() {
     async complete(secret, cartId, input) {
       calls.push("complete"); const cart = owned(secret, cartId);
       if (cart.completed) throw new CommerceBridgeError("CART_NOT_OPEN");
+      if (input.expectedTotalMinor !== "5144" || input.currencyCode !== "usd") throw new CommerceBridgeError("TOTAL_CHANGED");
       const ids = (JSON.parse(input.quotes) as { quoteId: string }[]).map(q => q.quoteId).sort();
       if (JSON.stringify(ids) !== JSON.stringify([...cart.lines].sort())) throw new CommerceBridgeError("CART_NOT_COMPLETABLE");
       cart.completed = "order_" + cartId.slice(5); return { orderId: cart.completed };
     },
+    async readCartOrder(secret, cartId) { calls.push("readCartOrder"); return { orderId: owned(secret, cartId).completed }; },
     async readOrder(secret, orderId) {
       const owner = ownerOf(secret);
       for (const cart of carts.values()) if (cart.completed === orderId && cart.owner === owner) return { orderId, status: "pending", createdAt: NOW.toISOString() };
@@ -128,7 +130,9 @@ async function quoteFor(http: Http, session = ALICE_SESSION) {
 async function cartFor(http: Http, session = ALICE_SESSION) {
   return (await read(await http.createCart(call("/api/v1/commerce/carts", { session, body: {} })))).body.cart.cartId as string;
 }
-const checkoutBody = (quoteIds: string[]) => ({ quoteIds });
+/** S11c: every checkout carries the total the customer confirmed; the fake Medusa's carts cost SYNTHETIC_TOTAL_MINOR. */
+const SYNTHETIC_TOTAL_MINOR = 5144;
+const checkoutBody = (quoteIds: string[], expectedTotalMinor = SYNTHETIC_TOTAL_MINOR, currencyCode = "usd") => ({ quoteIds, expectedTotalMinor, currencyCode });
 const paymentBody = (tender = "sandbox") => ({ tender, shippingOptionId: "so_SYN1", firstName: "Syn", lastName: "Thetic",
   address1: "1 Synthetic Way", city: "Testville", postalCode: "0000", countryCode: "au" });
 const CARD_CLIENT_SECRET = "pi_SYNTHETIC1_secret_SYNTHETIC2";
@@ -143,6 +147,7 @@ test("closed gate: every route answers 503 COMMERCE_DISABLED before reading the 
     ["readCart", call("/x", { session: ALICE_SESSION }), { id: "cart_1" }], ["addItem", call("/x", { session: ALICE_SESSION, body: {} }), { id: "cart_1" }],
     ["checkout", call("/x", { session: ALICE_SESSION, body: {} }), { id: "cart_1" }], ["readOrder", call("/x"), { id: "order_1" }],
     ["preparePayment", call("/x", { session: ALICE_SESSION, body: {} }), { id: "cart_1" }], ["readCtokensBalance", call("/x", { session: ALICE_SESSION }), { id: "cart_1" }],
+    ["readCartOrder", call("/x", { session: ALICE_SESSION }), { id: "cart_1" }],
   ];
   for (const [name, request, params] of routes) {
     const { status, body } = await read(await http[name](request, params));
@@ -381,4 +386,30 @@ test("Payments P5a: the tender comes from the closed set; card answers its clien
   const lying = setup({}, { bridge: { ...world().deps.bridge!, async setShipping() {}, async createPaymentSession() { return { tender: "card" as const }; } } });
   const lyingCart = await cartFor(lying.http);
   assert.equal((await lying.http.preparePayment(call("/x", { session: ALICE_SESSION, body: paymentBody("card") }), { id: lyingCart })).status, 503, "card without a client secret is unavailable, never a half-open payment");
+});
+
+test("M4 S11c: checkout needs the confirmed total; a changed total is 409 TOTAL_CHANGED and orders nothing; the cart's order is the owner's only", async () => {
+  const { http, calls } = setup();
+  const quote = await quoteFor(http), quoteId = quote.body.quote.quoteId as string;
+  const cartId = await cartFor(http), bobCart = await cartFor(http, BOB_SESSION);
+  await http.addItem(call("/x", { session: ALICE_SESSION, body: { quoteId } }), { id: cartId });
+  await paid(http, cartId);
+  for (const body of [{ quoteIds: [quoteId] }, { ...checkoutBody([quoteId]), expectedTotalMinor: "5144" }, { ...checkoutBody([quoteId]), expectedTotalMinor: -1 },
+    { ...checkoutBody([quoteId]), expectedTotalMinor: 51.44 }, { ...checkoutBody([quoteId]), currencyCode: "USD" }, { ...checkoutBody([quoteId]), currencyCode: undefined }])
+    assert.equal((await http.checkout(call("/x", { session: ALICE_SESSION, body }), { id: cartId })).status, 400, JSON.stringify(body));
+  assert.equal(calls.filter(c => c === "complete").length, 0, "a checkout without a well-formed confirmed total never reaches Medusa");
+  const before = await read(await http.readCartOrder(call("/x", { session: ALICE_SESSION }), { id: cartId }));
+  assert.deepEqual([before.status, before.body], [200, { order: null }], "no order yet");
+  const changed = await read(await http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([quoteId], SYNTHETIC_TOTAL_MINOR + 1) }), { id: cartId }));
+  assert.equal(changed.status, 409); assert.equal(changed.body.error.code, "COMMERCE_TOTAL_CHANGED");
+  assert.deepEqual((await read(await http.readCartOrder(call("/x", { session: ALICE_SESSION }), { id: cartId }))).body, { order: null }, "a refused total created no order");
+  const done = await read(await http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([quoteId]) }), { id: cartId }));
+  assert.equal(done.status, 201);
+  const after = await read(await http.readCartOrder(call("/x", { session: ALICE_SESSION }), { id: cartId }));
+  assert.deepEqual(after.body, { order: { orderId: done.body.order.orderId } }, "the lost-answer recovery read names the order");
+  for (const [session, id] of [[BOB_SESSION, cartId], [ALICE_SESSION, bobCart]] as const) {
+    const { status, body } = await read(await http.readCartOrder(call("/x", { session }), { id }));
+    assert.equal(status, 404); assert.equal(body.error.code, "COMMERCE_NOT_FOUND");
+  }
+  assert.equal((await http.readCartOrder(call("/x"), { id: cartId })).status, 401);
 });
