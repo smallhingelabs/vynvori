@@ -317,6 +317,75 @@ The `.env.example` names wait for the founder's confirmation through Root and ar
 
 **M1b reviewed-source fingerprints.** The four granted files are listed in `security/m1b-source-ci-policy.json`, and their digests are now stale. Root re-pins them in a Root pull request after the founder's review, and no step pull request edits that policy.
 
+## S8 addendum (order intake, 2026-12-06)
+
+**Go and allocations.** The founder resumed the overnight run on 2026-12-06 at 12:54Z, and the coordinator (Root, delegated) started S8. At 12:55Z Root allocated the following, all recorded here and in the S8 pull request:
+- **Commerce journal:** `0003_order_intake` (lock 5), as already swapped at 09:53Z.
+- **Production journal:** `0001_production_jobs_intake`, with advisory lock `742110/6`.
+- **Grant:** creating `packages/db/production-migrations/` (runner, `plan.json`, rollback and tests), plus the `@vynvori/db` exports `./production-migrations` and `./commerce-intake`.
+
+M5 owns the production journal after `0001`. The registry update is a Root pull request.
+
+**Commerce 0003** adds four tables to `vynvori_commerce`, each guarded by triggers:
+- **`commerce_orders`:** the verified order mirror. It is immutable, has the PK `medusa_order_id`, and holds the mock shipping option ids, the region, `captured_minor = total_minor` and `dispute_status_at_intake` (none or unknown).
+- **`commerce_order_events`:** capture, refund and cancel history. It is append-only.
+- **`digital_entitlements`:** born `paid_pending_artifact` and forward-only. The UNIQUE key is (line, export kind, source version, export profile version). A revoked or refunded entitlement keeps its artifact record, because the ready artifact is immutable.
+- **`reconciliation_findings`:** born `open` and resolved once, with who and why. Rows are never edited or deleted.
+
+**Production 0001** adds `production_jobs`, whose D9 state CHECK allows exactly three states: `pending_asset_verification`, `cancelled_before_release` and `production_exception`. Its keys are UNIQUE(order, line) and UNIQUE(`quote_id`), so one signed quote prices one garment. The migration also adds the append-only `production_job_transitions` and two SECURITY DEFINER functions.
+- **Owner guards:** triggers let a job be inserted only by the owner of `intake_production_job`, and updated only by the owner of `cancel_production_jobs_before_release`. The only legal move is from pending to cancelled_before_release. A missing function fails closed.
+- **Intake checks:** `intake_production_job` re-checks that the frozen version belongs to the given owner and brand, with the same scene hash and profile. It is idempotent per (order, line).
+- **No writer for `production_exception`:** none exists (the C-09 gap), and a later step adds one.
+
+**`ingestCapturedPayment`** lives in `packages/commerce/src/commerce-ingest.ts`, behind `MedusaCommercePort`. It fetches the order and the payment state, then runs these checks:
+- payment: currency and total, not cancelled, not refunded, dispute not open, `captured == total`, and the named capture, or the latest one by time;
+- order: the deploy channel and at least one shipping method;
+- owner: the `ready` M1b mapping, never an email;
+- every line, against its quote:
+  - owner-scoped lookup;
+  - hash and HMAC at issue time;
+  - the order placed inside the quote's window;
+  - brand, channel, region, variant, currency, unit price, version, scene and personalization key;
+  - sandbox profile only on a sandbox deployment;
+  - no quote used twice;
+- the personalized lines' sum is not above the total.
+
+It then calls `recordVerifiedIntake` in `packages/db/src/commerce-intake.ts`. That is one transaction for the inbox row, the mirror, the capture row, one job per line (only through the definer) and one `commerce.order_paid_verified.v1` outbox row.
+
+The concurrency rules:
+- Delivery of the same event is serialized by `FOR UPDATE` on the inbox row.
+- When the push and the pull race, the first commit ingests. Every later event for that order is `already_ingested` when its total, owner, brand and set of lines and quotes match the mirror. Otherwise it is `ORDER_DRIFT` and is quarantined with a finding.
+- A reused quote rolls the whole transaction back, then the event is quarantined as `QUOTE_REUSED`.
+
+When something fails, nothing is created and nothing corrects itself:
+- **Mismatch:** it is quarantined with a coarse code and one finding.
+- **Medusa unavailable, or a port that throws:** the event parks without a finding, and the reconciler decides when to look again. A response that does not parse parks with a finding.
+- **Any line that is not personalized, such as a credit package:** the whole order parks with a finding and grants nothing.
+
+`pullCaptureEvent` gives the reconciler one event id per capture: `capture:{captureId}`.
+
+**Decisions taken in S8** (overnight authority; listed for the founder's review):
+- **(a) Synthetic port only.** The real `MedusaCommercePort` needs a service-level Medusa read route and a proof allowlist, which are outside S8's file list. S8 ships with the synthetic port, and S9 brings the bridge-backed port with its own grant.
+- **(b) No entitlements yet.** S8 creates the entitlement table but no entitlement rows, because garment lines create jobs and export-line entitlements are S12. "One entitlement" is proved by a 50-way race on the unique key.
+- **(c) Mixed orders park.** An order with any unsupported line is parked whole.
+- **(d) Cancel function now.** Production `0001` already carries the cancel definer so that S10 can implement D10.
+- **(e) Expiry against placement time.** An expired quote on an already-paid order is accepted only when the order was placed inside the quote's window.
+
+**Security review (independent read-only pass):** no critical or high findings.
+- **Fixed and tested:**
+  - **M1, definer trusted its caller:** it now checks version, owner, brand, scene and profile.
+  - **M2, `already_ingested` dropped changed facts:** these are now `ORDER_DRIFT`.
+  - **M3, expiry never enforced:** a `QUOTE_EXPIRED` check against `placedAt` was added.
+  - **M4, quote reuse across orders:** now blocked by UNIQUE(`quote_id`) plus `QUOTE_REUSED`.
+  - **L1:** an unparseable response raises a finding.
+  - **L2:** the latest capture is chosen by time.
+  - **L3:** history birth rows are accepted only from intake, and later rows only from cancel.
+  - **L5:** the sum of the lines must not exceed the total.
+- **Recorded:**
+  - **L4, rollout precondition:** the guards only bind if the rollout gives the two definer functions a dedicated owner role that has table privileges and is not the runtime role. That role is cloud and rollout work for the founder.
+  - **L6:** a sandbox deployment accepts an `approved` quote, but no approved profile exists today.
+  - **Test databases:** local Postgres results are feedback only, and the database suites count only in CI `db-integration`.
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.
