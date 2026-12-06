@@ -1,6 +1,6 @@
 -- 0007_remedies (ADR-0027 D7, M8a SA8). Remedy authority, execution state and dry runs, plus the provider_unknown kind rule of the case
 -- state machine (the M1 residual left by SA3 and SA7). Additive: creates five tables and ten functions in vynvori_support (schema from 0001;
--- staff tables from 0002; cases from 0003; policy versions from 0004), plus three trigger functions. It REPLACES exactly one existing
+-- staff tables from 0002; cases from 0003; policy versions from 0004): seven commands, reads and operator functions, and three trigger functions. It REPLACES exactly one existing
 -- function body, support_case_transition (same signature, same owner, same REVOKE), and nothing else. No GRANT, no role, no owner change,
 -- no row inserted; the only REVOKEs are function-level FROM PUBLIC. Journal number 0007 as the registry allocates it to SA8 (0008 is SA9,
 -- already in this journal; the runner requires strictly increasing numbers, not contiguous ones).
@@ -412,7 +412,7 @@ DECLARE
   v_prior vynvori_support.remedy_decisions%ROWTYPE;
   v_hash text;
   v_ok boolean;
-  v_now timestamptz := pg_catalog.clock_timestamp();
+  v_now timestamptz;
   v_policy jsonb;
   v_terms jsonb;
 BEGIN
@@ -437,6 +437,9 @@ BEGIN
 
   SELECT * INTO v_case FROM vynvori_support.support_cases c WHERE c.case_id = p_case_id AND c.storefront_id = p_storefront FOR UPDATE;
   IF NOT FOUND THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'NOT_FOUND'); END IF;
+  -- The instant for the terms and policy checks is taken AFTER the case lock is held, never before: a call that waited on the lock must not
+  -- judge the terms by a clock that predates a withdrawal committed during the wait (security review M1, ADR-0027 "M8a SA8").
+  v_now := pg_catalog.clock_timestamp();
   -- The hash covers the whole payload (the idempotency scope and key are the lookup, not the content).
   v_hash := vynvori_support.support_case_command_hash('remedy-authorize|' || p_remedy_kind || '|' || p_remedy_decision_id::text || '|' || p_expected_revision::text || '|' || p_original_package_id
     || '|' || p_original_final_version_id || '|' || p_notice_plan_id || '|' || COALESCE(p_consent_id, '~') || '|' || COALESCE(p_credit_units::text, '~') || '|' || COALESCE(p_order_line_id, '~')

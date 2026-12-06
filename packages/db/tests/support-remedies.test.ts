@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Pool, type Client } from "pg";
 import { SUPPORT_DEFERRED_CAPABILITIES } from "@vynvori/contracts/support-internal";
 import { classifyLinkedRemedy, createDryRunRemedyExecutor, FakeLinkedRemedySide, linkedRemedyKeys, RemedyDryRunError } from "../src/remedy-dry-run";
-import { assignCase, openCustomerCase, openSystemCase, transitionCase } from "../src/support-cases";
+import { openCustomerCase,openSystemCase, transitionCase } from "../src/support-cases";
 import { authorizeRemedy, customerRemedyStatus, dryRunRemedy, readRemedyForStaff, REMEDY_CODES, type AuthorizeRemedyInput } from "../src/support-remedies";
 import { OTHER_STORE, STORE, dropCaseRoles, insertProfile, iso, issueGrant, newCaseRoles, poolAsRole, prepareCaseRuntime, q } from "./support-cases-fixture";
 import { dropSupport, freshSupport, supportTarget } from "./support-fixture";
@@ -92,6 +92,33 @@ test("pure: the plan lists 0007 between 0006 and 0008 with the pinned digest", (
   const plan = JSON.parse(read("../support-migrations/plan.json")) as { migrations: { file: string; sha256: string }[] };
   const files = plan.migrations.map(m => m.file);
   assert.ok(files.indexOf("0006_reconciliation.sql") < files.indexOf("0007_remedies.sql") && files.indexOf("0007_remedies.sql") < files.indexOf("0008_quarantine_releases.sql"));
+});
+
+test("pure (review M1): authorize takes its terms and policy instant AFTER the case lock, never in the declarations", () => {
+  const sql = MIGRATION();
+  const start = sql.indexOf("CREATE FUNCTION vynvori_support.support_remedy_authorize(");
+  const body = strip(sql.slice(start, sql.indexOf("$fn$;", sql.indexOf("BEGIN", start)) + 5));
+  assert.ok(!/v_now timestamptz :=/.test(body), "no clock reading in the declarations");
+  const lock = body.indexOf("FROM vynvori_support.support_cases c WHERE c.case_id = p_case_id AND c.storefront_id = p_storefront FOR UPDATE");
+  const clock = body.indexOf("v_now := pg_catalog.clock_timestamp();");
+  const firstUse = body.indexOf("support_policy_in_force(v_now)");
+  assert.ok(lock > 0 && clock > lock && firstUse > clock, "lock, then clock, then the in-force checks");
+});
+
+test("pure (review L2): every SQL path that can move a case to a terminal state is known, and a provider_unknown case reaches one only through the reconciliation approve", () => {
+  const dir = "../support-migrations/";
+  const files = ["0003_cases.sql", "0006_reconciliation.sql", "0007_remedies.sql", "0008_quarantine_releases.sql"];
+  const callers = files.flatMap(file => {
+    const sql = read(dir + file);
+    return [...sql.matchAll(/CREATE (?:OR REPLACE )?FUNCTION vynvori_support\.(\w+)\([\s\S]*?\n\$fn\$;/g)]
+      .filter(match => /support_case_apply_event\(/.test(match[0]) && match[1] !== "support_case_apply_event").map(match => `${match[1]}@${file}`);
+  });
+  assert.deepEqual(callers.sort(), [
+    "support_case_add_evidence_customer@0003_cases.sql", "support_case_add_evidence_staff@0003_cases.sql", "support_case_assign@0003_cases.sql", "support_case_transition@0003_cases.sql",
+    "support_case_transition@0007_remedies.sql", "support_quarantine_decide@0008_quarantine_releases.sql", "support_reconciliation_approve@0006_reconciliation.sql",
+  ].sort(), "a NEW caller of support_case_apply_event must be reviewed against the provider_unknown kind rule and added here");
+  assert.match(read(dir + "0006_reconciliation.sql"), /c\.kind = 'provider_unknown'|v_case\.kind\s*(<>|IS DISTINCT FROM|=)\s*'provider_unknown'/, "the approve is the provider_unknown closer");
+  assert.match(read(dir + "0008_quarantine_releases.sql"), /v_case\.kind <> 'quarantine_review'/, "the quarantine decision is for quarantine_review cases only");
 });
 
 // ---- pure: library ---------------------------------------------------------------------------------------------------------------
