@@ -13,12 +13,16 @@ import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils";
 import type { MedusaContainer } from "@medusajs/framework/types";
 import {
   createApiKeysWorkflow, createProductsWorkflow, createRegionsWorkflow, createShippingOptionsWorkflow, createStockLocationsWorkflow,
-  createInventoryLevelsWorkflow, linkSalesChannelsToApiKeyWorkflow, linkSalesChannelsToStockLocationWorkflow,
+  createInventoryLevelsWorkflow, linkSalesChannelsToApiKeyWorkflow, linkSalesChannelsToStockLocationWorkflow, updateRegionsWorkflow,
 } from "@medusajs/medusa/core-flows";
+import { regionPaymentProviderIds } from "../payments/providers";
 import { CatalogSeedRefused, minorToMajor, type SandboxCatalogFile } from "./sandbox-catalog-file";
 
 export const SANDBOX_STORE_MARKER = "vynvori_sandbox";
-/** The built-in system payment provider: the only provider a sandbox region gets (ADR-0030 D7). */
+/**
+ * The built-in system payment provider, which every sandbox region gets (ADR-0030 D7). Payments (ADR-0029) add the card
+ * and ctokens providers that this Medusa has registered (see regionPaymentProviderIds); nothing else.
+ */
 const SANDBOX_PAYMENT_PROVIDER = "pp_system_default";
 /** Medusa's built-in manual fulfilment provider: mock shipping only, no carrier (D15). */
 const MOCK_FULFILLMENT_PROVIDER = "manual_manual";
@@ -88,18 +92,28 @@ export async function seedSandboxCatalog(container: MedusaContainer, file: Sandb
   }
 
   // 3. Regions: currency and countries exactly as the file says.
+  //    Payment providers are the one additive change the seed makes to an existing region: a registered provider that the
+  //    region lacks is linked, never removed (ADR-0029 P2/P4).
+  const registeredProviders = (await container.resolve(Modules.PAYMENT).listPaymentProviders({ is_enabled: true })).map(provider => provider.id);
   const regionIdByName = new Map<string, string>();
   for (const wanted of file.regions) {
+    const providers = [SANDBOX_PAYMENT_PROVIDER, ...regionPaymentProviderIds(wanted.currency, registeredProviders)];
     const [existing] = await regions.listRegions({ name: wanted.name }, { relations: ["countries", "payment_providers"] });
     if (existing) {
       const countries = (existing.countries ?? []).map(c => c.iso_2);
       if (existing.currency_code !== wanted.currency || !sameSet(countries, wanted.countries)) throw drift(`region ${wanted.name}`);
       regionIdByName.set(wanted.name, existing.id);
       note("region", wanted.name, false);
+      const linked = (existing.payment_providers ?? []).map(provider => provider.id);
+      const missing = providers.filter(id => !linked.includes(id));
+      if (missing.length > 0) {
+        await updateRegionsWorkflow(container).run({ input: { selector: { id: existing.id }, update: { payment_providers: [...linked, ...missing] } } });
+        for (const id of missing) note("region_payment_provider", `${wanted.name}:${id}`, true);
+      }
       continue;
     }
     const { result: [region] } = await createRegionsWorkflow(container).run({
-      input: { regions: [{ name: wanted.name, currency_code: wanted.currency, countries: wanted.countries, payment_providers: [SANDBOX_PAYMENT_PROVIDER] }] },
+      input: { regions: [{ name: wanted.name, currency_code: wanted.currency, countries: wanted.countries, payment_providers: providers }] },
     });
     if (!region) throw new Error("region not created");
     regionIdByName.set(wanted.name, region.id);
