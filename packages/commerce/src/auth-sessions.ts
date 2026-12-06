@@ -4,7 +4,7 @@ import { centralIdentityClient, CentralIdentityError, type CentralTokens, type V
 import { authSecretHash, credentialVault, opaqueAuthSecret, type CredentialBinding } from "./auth-vault";
 import { loginTransactions, LoginTransactionError } from "./login-transactions";
 import type { commerceIdentityCoordinator, CommerceMappingOutcome } from "./commerce-identity";
-import { CustomerAccessError, type PrivateCustomerTransport, type CustomerMappingRef, type CustomerRead, type OwnedCustomerResult } from "./customer-access";
+import { CommerceStepError, CustomerAccessError, type CommerceStepRequest, type CommerceStepResult, type PrivateCustomerTransport, type CustomerMappingRef, type CustomerRead, type OwnedCustomerResult } from "./customer-access";
 
 type Snapshot = Readonly<{ id: string; userId: string; issuer: string; subject: string; generation: number; credentialsCipher: string;
   expiresAt: Date; idleExpiresAt: Date; status: "active" | "refreshing" | "reauth_required" | "revoked"; refreshDeadline: Date | null }>;
@@ -87,37 +87,56 @@ export function authSessionService(input: Config, store: AuthSessionStore, autho
     const session: AuthenticatedSession = { sessionId: row.id, userId: row.userId, generation: row.generation, expiresAt: row.expiresAt.getTime(), identity: contact };
     return commerce[mode]({ session, contact, accessToken: credentials.accessToken });
   }
+  /** The M1b customer path shared by `customer` and `commerceStep`: mapping, cached or minted customer token, then a post-check. */
+  async function asCustomer<T>(cookieSecret: string, expectedUserId: string | null,
+    use: (context: { identity: VerifiedCentralIdentity; mapping: CustomerMappingRef; accessToken: string; customerToken: string }) => Promise<T>): Promise<T> {
+    if (!commerce || !customerTransport) throw new AuthSessionError("unavailable");
+    const session = await checked(cookieSecret), row = await lookup(cookieSecret), central = decrypt(row);
+    if (session.generation !== row.generation) throw new AuthSessionError("reauth_required");
+    const mapping = await commerce.existing(session);
+    if (!mapping || mapping.state !== "ready") throw new AuthSessionError("commerce_setup_required");
+    if (expectedUserId !== null && session.userId !== expectedUserId) throw new AuthSessionError("reauth_required");
+    const ref: CustomerMappingRef = mapping;
+    const context: CredentialBinding = { deployment: config.deployment, issuer: config.issuer, clientId: config.clientId, generation: row.generation, purpose: "medusa-credentials",
+      ownerId: JSON.stringify([row.id, ref.projectId, ref.authIdentityId, ref.customerId]) };
+    let credential: { token: string; expiresAt: number };
+    const cached = await store.readCustomerCredential(row.id, row.generation, ref.projectId);
+    if (cached) {
+      if (cached.authIdentityId !== ref.authIdentityId || cached.customerId !== ref.customerId) throw new AuthSessionError("unavailable");
+      const value: unknown = JSON.parse(vault.open(cached.cipher, context));
+      if (!value || typeof value !== "object") throw new AuthSessionError("reauth_required");
+      const data = value as Record<string, unknown>;
+      if (typeof data.token !== "string" || !data.token || data.token.length > 8192 || /[\x00-\x20\x7f]/.test(data.token) || data.expiresAt !== cached.expiresAt.getTime()) throw new AuthSessionError("reauth_required");
+      credential = { token: data.token, expiresAt: cached.expiresAt.getTime() };
+    } else {
+      const minted = await customerTransport.exchange({ identity: session.identity, mapping: ref, accessToken: central.accessToken });
+      if (!Number.isSafeInteger(minted.expiresAt) || minted.expiresAt <= now() || minted.expiresAt > session.identity.expiresAt || !minted.token || minted.token.length > 8192 || /[\x00-\x20\x7f]/.test(minted.token)) throw new AuthSessionError("unavailable");
+      credential = { token: minted.token, expiresAt: Math.min(minted.expiresAt, row.expiresAt.getTime()) };
+      if (!await store.cacheCustomerCredential(row.id, row.generation, { cipher: vault.seal(JSON.stringify(credential), context), projectId: ref.projectId, authIdentityId: ref.authIdentityId, customerId: ref.customerId, expiresAt: new Date(credential.expiresAt) })) throw new AuthSessionError("reauth_required");
+    }
+    const result = await use({ identity: session.identity, mapping: ref, accessToken: central.accessToken, customerToken: credential.token });
+    const current = await checked(cookieSecret);
+    if (current.userId !== session.userId || current.generation !== session.generation) throw new AuthSessionError("reauth_required");
+    return result;
+  }
   return Object.freeze({
     async customer(cookieSecret: string, request: CustomerRead): Promise<OwnedCustomerResult> {
       try {
-        if (!commerce || !customerTransport) throw new AuthSessionError("unavailable");
-        const session = await checked(cookieSecret), row = await lookup(cookieSecret), central = decrypt(row);
-        if (session.generation !== row.generation) throw new AuthSessionError("reauth_required");
-        const mapping = await commerce.existing(session);
-        if (!mapping || mapping.state !== "ready") throw new AuthSessionError("commerce_setup_required");
-        const ref: CustomerMappingRef = mapping;
-        const context: CredentialBinding = { deployment: config.deployment, issuer: config.issuer, clientId: config.clientId, generation: row.generation, purpose: "medusa-credentials",
-          ownerId: JSON.stringify([row.id, ref.projectId, ref.authIdentityId, ref.customerId]) };
-        let credential: { token: string; expiresAt: number };
-        const cached = await store.readCustomerCredential(row.id, row.generation, ref.projectId);
-        if (cached) {
-          if (cached.authIdentityId !== ref.authIdentityId || cached.customerId !== ref.customerId) throw new AuthSessionError("unavailable");
-          const value: unknown = JSON.parse(vault.open(cached.cipher, context));
-          if (!value || typeof value !== "object") throw new AuthSessionError("reauth_required");
-          const data = value as Record<string, unknown>;
-          if (typeof data.token !== "string" || !data.token || data.token.length > 8192 || /[\x00-\x20\x7f]/.test(data.token) || data.expiresAt !== cached.expiresAt.getTime()) throw new AuthSessionError("reauth_required");
-          credential = { token: data.token, expiresAt: cached.expiresAt.getTime() };
-        } else {
-          const minted = await customerTransport.exchange({ identity: session.identity, mapping: ref, accessToken: central.accessToken });
-          if (!Number.isSafeInteger(minted.expiresAt) || minted.expiresAt <= now() || minted.expiresAt > session.identity.expiresAt || !minted.token || minted.token.length > 8192 || /[\x00-\x20\x7f]/.test(minted.token)) throw new AuthSessionError("unavailable");
-          credential = { token: minted.token, expiresAt: Math.min(minted.expiresAt, row.expiresAt.getTime()) };
-          if (!await store.cacheCustomerCredential(row.id, row.generation, { cipher: vault.seal(JSON.stringify(credential), context), projectId: ref.projectId, authIdentityId: ref.authIdentityId, customerId: ref.customerId, expiresAt: new Date(credential.expiresAt) })) throw new AuthSessionError("reauth_required");
-        }
-        const result = await customerTransport.owned({ identity: session.identity, mapping: ref, accessToken: central.accessToken, customerToken: credential.token, request });
-        const current = await checked(cookieSecret);
-        if (current.userId !== session.userId || current.generation !== session.generation) throw new AuthSessionError("reauth_required");
-        return result;
+        return await asCustomer(cookieSecret, null, (context) => customerTransport!.owned({ ...context, request }));
       } catch (error) { throw sanitized(error); }
+    },
+    /**
+     * M4 S7 (ADR-0030; founder grant 2026-12-06): one S6 step as this session's own Medusa customer, through the same cached customer
+     * credential as `customer`. `expectedUserId` is the owner the caller already verified; a different session owner is reauth.
+     * S6 refusals pass through as `CommerceStepError` with their fixed code; every other failure is sanitised as for `customer`.
+     */
+    async commerceStep(cookieSecret: string, expectedUserId: string, step: CommerceStepRequest): Promise<CommerceStepResult> {
+      try {
+        return await asCustomer(cookieSecret, expectedUserId, (context) => {
+          if (!customerTransport!.commerceStep) throw new AuthSessionError("unavailable");
+          return customerTransport!.commerceStep({ ...context, step });
+        });
+      } catch (error) { throw error instanceof CommerceStepError ? error : sanitized(error); }
     },
     async completeLogin(state: string, browserBinding: string, code: string) {
       enabled();
