@@ -120,6 +120,8 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
         page.on("pageerror", error => result.errors.push(error.message));
         page.on("console", message => {
           if (message.type() !== "error") return;
+          // Where an error came from, for the CI log only: the error itself is collected below exactly as before.
+          console.log(`[studio-console-error] ${new Date().toISOString()} page=${page.url()} text=${message.text().slice(0, 200)}`);
           const status = /status of (\d{3})/.exec(message.text());
           if (status && s.allow.has(Number(status[1]))) s.pending.push({ status: Number(status[1]), text: message.text() }); else result.errors.push(message.text());
         });
