@@ -197,6 +197,36 @@ S4 adds `packages/commerce/src/commerce-quote-core.ts` (exported as `@vynvori/co
 - **Security review** (read-only reviewer pass) found no critical or high issues. Two medium findings, replay freshness and structural re-checks in the verifier, are fixed and tested. So are four low findings: canonical timestamps, element-wise zone matching, a domain-separated HMAC, and distinct, non-constant ring keys. Clock skew between the BFF and Medusa is not allowed for: `NOT_YET_VALID` is strict. If a skew allowance is ever needed, it is a typed configuration value with no default.
 - **Open for S7 (founder):** where the deployed BFF reads its runtime values. Those are the price policy (today only in the out-of-repo sandbox catalogue file), the quotable-profile list, the HMAC key ring, the lifetime and the tax-policy version. Each needs a named configuration source, and the key ring needs a secret store. No value is chosen here.
 
+## S6 addendum (Medusa personalization and boundary, 2026-12-06, in progress)
+
+S6 adds, under `apps/medusa/src/workflows/`:
+- `vynvori/personalized-line-rules.ts`: pure rules. These are the hard parts:
+  - **Binding:** every quote is verified through the pinned core (D17), then bound to the authenticated context. The checks are: the owner equals the BFF's mapped owner; the cart customer equals the bridge-proven customer (no guest carts, Q7); the brand maps to this deployment's channel, and the quote, the cart and the publishable key all name that channel; region and currency match; `sandbox_quote_only` is accepted only on a sandbox Medusa (D3). Every binding failure is the same `QUOTE_REJECTED`.
+  - **Line:** built only from the verified quote: the quote's variant, quantity 1, the server price (from the core's `minorToMajor`) and the D4 metadata. A re-add of the same quote is idempotent. Any other line carrying the quote's key is `LINE_CONFLICT`, never "fixed".
+  - **Completion re-check:** every line must be backed by exactly one supplied quote that still verifies and binds, and must match it exactly: variant, quantity 1, custom price, metadata. A stock line, an extra or repeated quote, or an empty cart is refused.
+- `vynvori/add-personalized-line.ts`: `addPersonalizedLineWorkflow`. It takes the cart lock itself, with the stock key (the cart id) and settings-driven timeout and TTL (fact 6). It re-reads the cart under the lock, plans the line, runs `addToCartWorkflow` only for a new line, reads the line back, and releases the lock. The lock step's compensation releases it on failure.
+- `vynvori/personalization-settings.ts`: the key ring, the brand-to-channel map, the sandbox switch and the lock timings. These live only in the container, never in workflow input or output, and they fail closed until a loader registers valid settings. That loader waits for the config grant.
+- `vynvori/commerce-guards.ts` and `hooks/vynvori-commerce-guards.ts`. The guards cover a cart or order that carries a personalized line or that sells in one of this deployment's brand channels. Other channels keep stock behaviour, which is what the synthetic harness channels need.
+  - **`completeCartWorkflow.validate`:** a guarded cart completes only with the custom route's proof (`input.vynvori`: quotes plus proven identity) and the completion re-check. The check runs under the stock completion lock, before payment authorization. A cart that is already completed is passed through, because stock re-completion creates nothing.
+  - **`createOrderFulfillmentWorkflow.fulfillmentCreated` (D12):** a guarded order is fulfilled only when the release marker `order.metadata.vynvori_release_v1 = {schemaVersion: "vynvori-release.v1", releasedLineIds, qaDecisionId, releasedAt}` is exactly well formed and lists every fulfilled line. M5 S12 is its only writer, and it writes through the order module. M4 never sets it, so M4 fulfils no guarded order. An order that cannot be read is refused.
+- `api/middlewares.ts`:
+  - The boundary denies `GET` on the collection, product-category, product-tag and product-type Store routes (D6, fact 15).
+  - `releaseMarkerWriteGuard` on `/admin/*` refuses any Admin write whose parsed body names the marker key at any depth. Medusa's body parser runs before custom middlewares. Routes that turn the body parser off, such as uploads, carry no order metadata.
+
+**New executed facts (2.23.1)**, each confirmed by a local run (feedback only) and to be asserted by the s6 harness section:
+- `unit_price` on an add sets `is_custom_price`.
+- An extra completion input key reaches the `validate` hook.
+- **A workflow hook takes exactly one handler** ("Cannot define multiple hook handlers"), so the production guards and the S1 probes' observer handlers on the same two hooks cannot coexist. The founder decides the probe change.
+- The order-fulfilment link exists before `fulfillmentCreated`.
+
+**Still to do in S6 (each waits on a founder grant):**
+- the settings loader and its `.env.example` names;
+- the custom bridge-proofed `/store/vynvori/*` routes (create cart, add line, address and shipping, payment session with server-built data only, complete) and their proof allowlist entries;
+- the s6 harness facts;
+- the S1 probe and assertion updates (one handler per hook; the #18112 routes now answer 403, so recheck upstream's fix at every Medusa upgrade).
+
+The design default stays: no stock Store write route is allowlisted.
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.
