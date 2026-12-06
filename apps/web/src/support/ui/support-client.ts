@@ -31,10 +31,12 @@ export async function request(path: string, init: Readonly<{ method: "GET" | "PO
   } catch { return null; }
 }
 
-async function csrfToken(): Promise<string | null> {
+/** The token, or why there is none: `null` for a failure to reach or a server fault (unavailable, try again), `"refused"` when the server answered but gave none (sign in). */
+async function csrfToken(): Promise<string | "refused" | null> {
   const answer = await request("/api/auth/csrf", { method: "GET" });
-  const token = answer?.status === 200 && answer.body && typeof answer.body === "object" ? (answer.body as { csrfToken?: unknown }).csrfToken : null;
-  return typeof token === "string" && token.length > 0 ? token : null;
+  if (answer === null || answer.status >= 500) return null;
+  const token = answer.status === 200 && answer.body && typeof answer.body === "object" ? (answer.body as { csrfToken?: unknown }).csrfToken : null;
+  return typeof token === "string" && token.length > 0 ? token : "refused";
 }
 
 const query = (entries: readonly (readonly [string, string | null | undefined])[]) => {
@@ -49,11 +51,12 @@ export const readCase = (caseId: string) => request(`/api/v1/support/cases/${cas
 export const listNotices = (options: Readonly<{ after?: string | null; caseId?: string | null }> = {}) =>
   request(`/api/v1/support/notices${query([["caseId", options.caseId], ["after", options.after]])}`, { method: "GET" });
 
-/** A customer message on one case. With no CSRF token nothing is sent, and the answer reads as "sign in" (no write can have happened). */
+/** A customer message on one case. With no CSRF token nothing is sent: a failure to reach the token route is `null` (unavailable), a refusal reads as "sign in". No write can have happened either way. */
 export async function sendMessage(caseId: string, body: string, key: string): Promise<Answer | null> {
   if (!KEY.test(key)) return null;
   const token = await csrfToken();
-  if (!token) return { status: 401, body: { error: { code: "SUPPORT_AUTH_REQUIRED" } } };
+  if (token === null) return null;
+  if (token === "refused") return { status: 401, body: { error: { code: "SUPPORT_AUTH_REQUIRED" } } };
   return request(`/api/v1/support/cases/${caseId}/evidence`, { method: "POST", headers: { "content-type": "application/json", "x-vynvori-csrf": token, "idempotency-key": key }, body: JSON.stringify({ kind: "customer_message", body }) });
 }
 

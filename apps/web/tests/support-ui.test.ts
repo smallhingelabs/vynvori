@@ -145,6 +145,14 @@ test("case list: loading, empty and problem states each say one thing; a retryab
   assert.equal(asked, 0, "a busy 'show more' does nothing");
 });
 
+test("show more: a failed page is announced once next to the button and the button stays", () => {
+  const tree = expand(createElement(CaseListScreen, { state: caseList(FIXTURE_CASES, "c"), actions: { moreProblem: { kind: "unavailable", retryable: true } } }));
+  const alerts = all(tree).filter(el => el.props.role === "alert");
+  assert.equal(alerts.length, 1);
+  assert.match(flat(alerts), /Support is temporarily unavailable/);
+  assert.equal(flat(byTag(tree, "button")), "Show more cases");
+});
+
 test("case detail: the status, the four public steps with one current, the facts, a link to its notices and a labelled reply box", () => {
   const tree = expand(createElement(CaseDetailScreen, { state: ready(REVIEW), reply: reply() })), words = flat(tree);
   assert.equal(byTag(tree, "h1").length, 1);
@@ -180,7 +188,7 @@ test("case detail: a closed case takes no message; a not-found case shows only t
   const failed = expand(createElement(CaseDetailScreen, { state: ready(OPEN), reply: reply({ value: "x", problem: { kind: "too_long", retryable: false } }) }));
   const area = byTag(failed, "textarea")[0]!;
   assert.equal(area.props["aria-invalid"], "true");
-  assert.equal(area.props["aria-errormessage"], "sp-reply-error");
+  assert.equal(area.props["aria-describedby"], "sp-reply-hint sp-reply-error");
   assert.ok(all(failed).some(el => el.props.id === "sp-reply-error" && el.props.role === "alert"));
   assert.match(flat(failed), /That message is too long/);
 });
@@ -290,6 +298,11 @@ test("client: a message takes its CSRF token first, then posts one customer_mess
     assert.deepEqual(none.result, { status: 401, body: { error: { code: "SUPPORT_AUTH_REQUIRED" } } });
     assert.equal(none.calls.length, 1, "only the token request went out");
   }
+  for (const unreachable of [null, { status: 503, body: errorAnswer("X") }, { status: 500, body: {} }] as const) {
+    const none = await withFetch(() => unreachable === null ? "throw" : unreachable, () => sendMessage(OPEN.caseId, "hello", key));
+    assert.equal(none.result, null, "a token route that cannot be reached is unavailable, never a false 'sign in'");
+    assert.equal(none.calls.length, 1);
+  }
   for (const badKey of ["", "short", "has space in it", "x".repeat(129), "bad/key/value1"]) {
     const none = await withFetch(() => ({ status: 200, body: { csrfToken: "t" } }), () => sendMessage(OPEN.caseId, "hello", badKey));
     assert.equal(none.result, null); assert.equal(none.calls.length, 0, badKey);
@@ -326,6 +339,9 @@ test("container: client boundary with no server, environment or storage use, one
   assert.match(app, /const onChange = useCallback\(\(value: string\) => \{ setText\(value\); key\.current = null;/, "a changed text is a new message with a new key");
   assert.match(app, /if \(inFlight\.current \|\| !messageReady\(text\)\) return/, "no double send, no blank send");
   assert.match(app, /await fetchCase\(caseId\)/, "the case is read again after a send");
+  assert.match(app, /kind: "send_unconfirmed"/, "a lost or faulted send says it may have been sent, never that nothing changed");
+  assert.match(app, /setMoreProblem\(next\.problem\)/, "a failed 'show more' is said, not silent");
+  assert.ok((app.match(/titleRef\.current\?\.focus\(\)/g) ?? []).length >= 3, "focus goes to the heading when the control that had it is gone");
   assert.match(app, /return \(\) => \{ generation\.current \+= 1; \}/, "an answer after unmount or after a newer load is ignored");
   for (const file of ["support-model.ts", "support-screens.tsx", "support-fixtures.ts"]) {
     const source = read(`src/support/ui/${file}`);

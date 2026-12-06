@@ -179,7 +179,8 @@ export async function runSupportScenarios({ browser, root, check, result, axe })
       await scenario({ url: "/account/support", api: entry => (entry.path.includes("after=") ? ok(errorAnswer("X"), 503) : ok(casesAnswer(FIXTURE_CASES, "c2"))), refusals: [503] }, async ({ page }) => {
         await page.waitForSelector("[data-sp-state='ready']");
         await page.getByRole("button", { name: "Show more cases" }).click();
-        await until(async () => (await page.getByRole("button", { name: "Show more cases" }).count()) === 1, "the button is back after a failed page");
+        await page.waitForSelector(".sp-more [data-sp-problem='unavailable']");
+        assert.equal(await page.getByRole("button", { name: "Show more cases" }).count(), 1, "the button is still there after a failed page");
         assert.equal(await page.locator("article").count(), 4, "nothing already shown disappeared");
       });
     });
@@ -241,7 +242,8 @@ export async function runSupportScenarios({ browser, root, check, result, axe })
         const area = page.locator("textarea"), send = page.getByRole("button", { name: "Send message" });
         await area.fill("first words");
         await send.click();
-        await page.waitForSelector("[data-sp-problem='unavailable']");
+        await page.waitForSelector("[data-sp-problem='send_unconfirmed']");
+        assert.match(await page.locator("[data-sp-problem='send_unconfirmed']").innerText(), /will not be added twice/);
         assert.equal(await area.inputValue(), "first words", "the text is kept");
         assert.equal(await area.getAttribute("aria-invalid"), "true");
         assert.equal(await page.getByRole("alert").count(), 1);

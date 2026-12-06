@@ -8,13 +8,13 @@ import type { ReactNode, Ref } from "react";
 import { caseHref, formatInstant, type CaseItem, KIND_LABEL, noticesHref, type NoticeItem, type Page, PROBLEM_TEXT, type Problem, type ScreenState, STATE_LABEL, STATE_ORDER } from "./support-model";
 
 /** `focusIndex`: the first item a "show more" added. It takes focus once (the container moves it), so a keyboard or screen-reader user lands on the new items and not on a button that has gone. */
-export type ScreenActions = Readonly<{ onRetry?: (() => void) | undefined; onMore?: (() => void) | undefined; moreBusy?: boolean | undefined; focusIndex?: number | undefined }>;
+export type ScreenActions = Readonly<{ onRetry?: (() => void) | undefined; onMore?: (() => void) | undefined; moreBusy?: boolean | undefined; focusIndex?: number | undefined; moreProblem?: Problem | null | undefined }>;
 const focusProps = (actions: ScreenActions, index: number) => (actions.focusIndex === index ? { tabIndex: -1, "data-sp-focus": "true" } : {});
 
 function Frame({ title, lead, titleRef, current, children }: Readonly<{ title: string; lead: string; titleRef?: Ref<HTMLHeadingElement> | undefined; current: "cases" | "notices"; children: ReactNode }>) {
   return <section className="sp" data-sp-screen={current}>
     <nav className="sp-nav" aria-label="Support">
-      <ul>
+      <ul role="list">
         <li><a href="/account/support" aria-current={current === "cases" ? "page" : undefined}>Your cases</a></li>
         <li><a href="/account/support/notices" aria-current={current === "notices" ? "page" : undefined}>Notices</a></li>
       </ul>
@@ -40,7 +40,7 @@ export function ProblemBlock({ problem, onRetry }: Readonly<{ problem: Problem; 
 }
 
 function Loading({ what }: Readonly<{ what: string }>) {
-  return <div className="sp-loading" role="status" aria-busy="true" data-sp-state="loading"><p>{what}</p></div>;
+  return <div className="sp-loading" role="status" data-sp-state="loading"><p>{what}</p></div>;
 }
 
 function StatePill({ state }: Readonly<{ state: CaseItem["state"] }>) {
@@ -50,7 +50,10 @@ const When = ({ value }: Readonly<{ value: string }>) => <time className="sp-whe
 
 function More({ next, actions, label }: Readonly<{ next: string | null; actions: ScreenActions; label: string }>) {
   if (next === null) return null;
-  return <p className="sp-more"><button type="button" className="button button-outline" aria-disabled={actions.moreBusy ? "true" : undefined} onClick={() => { if (!actions.moreBusy) actions.onMore?.(); }}>{actions.moreBusy ? "Loading…" : label}</button></p>;
+  return <div className="sp-more">
+    {actions.moreProblem ? <p className="sp-error" role="alert" data-sp-problem={actions.moreProblem.kind}><strong>{PROBLEM_TEXT[actions.moreProblem.kind].title}.</strong> {PROBLEM_TEXT[actions.moreProblem.kind].body}</p> : null}
+    <p><button type="button" className="button button-outline" aria-disabled={actions.moreBusy ? "true" : undefined} onClick={() => { if (!actions.moreBusy) actions.onMore?.(); }}>{actions.moreBusy ? "Loading…" : label}</button></p>
+  </div>;
 }
 
 export function CaseListScreen({ state, actions = {}, titleRef }: Readonly<{ state: ScreenState<Page<CaseItem>>; actions?: ScreenActions; titleRef?: Ref<HTMLHeadingElement> | undefined }>) {
@@ -59,7 +62,7 @@ export function CaseListScreen({ state, actions = {}, titleRef }: Readonly<{ sta
     {state.status === "empty" ? <div className="sp-empty" data-sp-state="empty"><h2 className="sp-h2">You have no cases</h2><p>When something needs a person to look at it, it appears here, with its status.</p></div> : null}
     {state.status === "problem" ? <ProblemBlock problem={state.problem} onRetry={actions.onRetry} /> : null}
     {state.status === "ready" ? <>
-      <ul className="sp-list" data-sp-state="ready" aria-label="Your cases">
+      <ul className="sp-list" role="list" data-sp-state="ready" aria-label="Your cases">
         {state.data.items.map((item, index) => <li key={item.caseId}><article className="sp-card" data-sp-kind={item.kind} {...focusProps(actions, index)}>
           <h2 className="sp-h2"><a className="sp-card-link" href={caseHref(item.caseId)}>{KIND_LABEL[item.kind]}<span className="sr-only">, {STATE_LABEL[item.state]}, opened {formatInstant(item.createdAt)}</span></a></h2>
           <p><StatePill state={item.state} /> <When value={item.createdAt} /></p>
@@ -86,12 +89,12 @@ export function CaseDetailScreen({ state, reply, actions = {}, titleRef }: Reado
       <section className="sp-panel" aria-labelledby="sp-status-h" data-sp-state="ready" data-sp-case-state={item.state}>
         <h2 className="sp-h2" id="sp-status-h">Where it stands</h2>
         <p className="sp-message">{item.publicMessage}</p>
-        <ol className="sp-steps" aria-label="Case progress">
+        <ol className="sp-steps" role="list" aria-label="Case progress">
           {STATE_ORDER.map((step, index) => {
             const at = STATE_ORDER.indexOf(item.state);
             const here = step === item.state, done = index < at;
             return <li key={step} aria-current={here ? "step" : undefined} data-sp-step={here ? "current" : done ? "done" : "later"}>
-              {STATE_LABEL[step]}<span className="sr-only">{here ? " (current step)" : done ? " (done)" : " (not yet)"}</span>
+              {STATE_LABEL[step]}<span className="sr-only">{here ? "" : done ? " (done)" : " (not yet)"}</span>
             </li>;
           })}
         </ol>
@@ -112,11 +115,11 @@ export function CaseDetailScreen({ state, reply, actions = {}, titleRef }: Reado
 function ReplyBox({ reply }: Readonly<{ reply: ReplyForm }>) {
   return <section className="sp-panel" aria-labelledby="sp-reply-h" data-sp-reply>
     <h2 className="sp-h2" id="sp-reply-h">Add a message</h2>
-    <label className="sp-field" htmlFor="sp-reply-text">
-      <span>Your message to the person reviewing this case</span>
-      <textarea id="sp-reply-text" name="message" rows={5} value={reply.value} aria-describedby="sp-reply-hint" aria-invalid={reply.problem ? "true" : undefined}
-        aria-errormessage={reply.problem ? "sp-reply-error" : undefined} onChange={event => reply.onChange(event.target.value)} readOnly={reply.busy} />
-    </label>
+    <div className="sp-field">
+      <label htmlFor="sp-reply-text">Your message to the person reviewing this case</label>
+      <textarea id="sp-reply-text" name="message" rows={5} value={reply.value} aria-describedby={reply.problem ? "sp-reply-hint sp-reply-error" : "sp-reply-hint"} aria-invalid={reply.problem ? "true" : undefined}
+        onChange={event => reply.onChange(event.target.value)} readOnly={reply.busy} />
+    </div>
     <p className="sp-hint" id="sp-reply-hint">Do not include passwords or card numbers.</p>
     {reply.problem ? <p className="sp-error" id="sp-reply-error" role="alert" data-sp-problem={reply.problem.kind}><strong>{PROBLEM_TEXT[reply.problem.kind].title}.</strong> {PROBLEM_TEXT[reply.problem.kind].body}</p> : null}
     <p><button type="button" className="button" aria-disabled={reply.busy || reply.value.trim().length === 0 ? "true" : undefined}
@@ -132,7 +135,7 @@ export function NoticesScreen({ state, caseId, actions = {}, titleRef }: Readonl
     {state.status === "empty" ? <div className="sp-empty" data-sp-state="empty"><h2 className="sp-h2">No notices</h2><p>A notice appears here when something changes on one of your cases.</p></div> : null}
     {state.status === "problem" ? <ProblemBlock problem={state.problem} onRetry={actions.onRetry} /> : null}
     {state.status === "ready" ? <>
-      <ul className="sp-list" data-sp-state="ready" aria-label="Notices">
+      <ul className="sp-list" role="list" data-sp-state="ready" aria-label="Notices">
         {state.data.items.map((item, index) => <li key={item.noticeId}><article className="sp-card" data-sp-notice={item.templateKey} {...focusProps(actions, index)}>
           {item.rendered
             ? <><h2 className="sp-h2">{item.rendered.title}</h2><p className="sp-message">{item.rendered.body}</p>

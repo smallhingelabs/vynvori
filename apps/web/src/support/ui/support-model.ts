@@ -14,7 +14,7 @@ export type NoticeItem = Readonly<{
 export type Page<T> = Readonly<{ items: readonly T[]; next: string | null }>;
 
 /** Why a screen cannot show its data. `closed` is the gate (503 SUPPORT_DISABLED); it is also what a deployment without support shows. */
-export type ProblemKind = "closed" | "sign_in" | "not_found" | "not_configured" | "rate_limited" | "unavailable" | "invalid" | "closed_case" | "too_long";
+export type ProblemKind = "closed" | "sign_in" | "not_found" | "not_configured" | "rate_limited" | "unavailable" | "invalid" | "closed_case" | "too_long" | "send_unconfirmed";
 export type Problem = Readonly<{ kind: ProblemKind; retryable: boolean }>;
 
 export type ScreenState<T> =
@@ -45,6 +45,7 @@ export const PROBLEM_TEXT: Readonly<Record<ProblemKind, Readonly<{ title: string
   unavailable: { title: "Support is temporarily unavailable", body: "We could not load this just now. Nothing was changed. Try again in a moment." },
   invalid: { title: "That could not be sent", body: "Check what you wrote and try again." },
   closed_case: { title: "This case is closed", body: "A closed case cannot take a new message." },
+  send_unconfirmed: { title: "We could not confirm your message", body: "It may not have been sent. Send it again: it will not be added twice." },
   too_long: { title: "That message is too long", body: "Shorten it and send it again." },
 });
 

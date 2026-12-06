@@ -10,5 +10,5 @@ export const dynamic = "force-dynamic";
 export default async function SupportCase({ params }: Readonly<{ params: Promise<{ caseId: string }> }>) {
   const { caseId } = await params;
   if (!supportGateOpen(process.env) || !isCaseId(caseId)) notFound();
-  return <CaseDetailApp caseId={caseId} />;
+  return <CaseDetailApp key={caseId} caseId={caseId} />;
 }
