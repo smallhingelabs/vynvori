@@ -19,7 +19,8 @@ export interface ReconcileStorePort {
   claim(stream: string, leaseSeconds: number): Promise<ReconcileLease | null>;
   advance(lease: ReconcileLease, to: ReconcilePosition): Promise<boolean>;
   release(lease: ReconcileLease): Promise<void>;
-  eventsToRecheck(limit: number): Promise<IntakeEvent[]>;
+  /** Keyset pages of events to look at again, strictly after `afterInboxId` (null: from the start). */
+  eventsToRecheck(limit: number, afterInboxId: string | null): Promise<readonly Readonly<{ inboxId: string; event: IntakeEvent }>[]>;
 }
 export type ReconcileDeps = Readonly<{
   ingest: IngestDeps;
@@ -82,9 +83,17 @@ export async function reconcileOnce(deps: ReconcileDeps, options: ReconcileOptio
   if (!lease) return { ...report, status: "busy" };
   try {
     // 1. Events already recorded but not finished: a receiver crash after recording, Medusa unavailable, not captured yet.
-    for (const event of await deps.store.eventsToRecheck(pageSize)) {
-      try { count(report, await recheck(deps.ingest, event, signal)); report.rechecked++; }
-      catch { report.status = "store_failed"; return report; }
+    //    Keyset pages by inbox id, at most maxPages, so events that stay parked never starve newer ones.
+    let afterInbox: string | null = null;
+    for (let page = 0; page < maxPages; page++) {
+      let batch;
+      try { batch = await deps.store.eventsToRecheck(pageSize, afterInbox); } catch { report.status = "store_failed"; return report; }
+      for (const { event } of batch) {
+        try { count(report, await recheck(deps.ingest, event, signal)); report.rechecked++; }
+        catch { report.status = "store_failed"; return report; }
+      }
+      if (batch.length < pageSize) break;
+      afterInbox = batch.at(-1)!.inboxId;
     }
     // 2. Orders Medusa changed since the cursor. The cursor moves only after every order on the page was handled.
     let after = lease.after;

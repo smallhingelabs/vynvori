@@ -119,8 +119,9 @@ class MemoryStore {
       },
       advance: async (lease: ReconcileLease, to: ReconcilePosition) => { if (lease.token !== this.cursor.token) return false; this.cursor.after = to; return true; },
       release: async (lease: ReconcileLease) => { if (lease.token === this.cursor.token) this.cursor.token = null; },
-      eventsToRecheck: async (limit: number) => [...this.inbox.values()]
-        .filter(e => e.status === "parked" && (e.code === "MEDUSA_UNAVAILABLE" || e.code === "NOT_CAPTURED")).slice(0, limit).map(e => e.event),
+      eventsToRecheck: async (limit: number, afterInboxId: string | null) => [...this.inbox.values()].map((e, i) => ({ ...e, inboxId: String(i + 1) }))
+        .filter(e => e.status === "parked" && (e.code === "MEDUSA_UNAVAILABLE" || e.code === "NOT_CAPTURED") && Number(e.inboxId) > Number(afterInboxId ?? 0))
+        .slice(0, limit).map(e => ({ inboxId: e.inboxId, event: e.event })),
     };
   }
 }
@@ -145,7 +146,7 @@ function signed(body: string, opts: SignOptions = {}) {
   const headers: Record<string, string> = { "content-type": opts.type ?? "application/json", ...opts.headers };
   const signature = opts.signature === undefined ? signEvent(bytes, opts.ring ?? eventRing, opts.at ?? NOW_MS) : opts.signature;
   if (signature !== null) headers["x-vynvori-event-signature"] = signature;
-  return new Request("https://web.example.test/api/internal/commerce/events", { method: opts.method ?? "POST", headers, body: opts.method === "GET" ? undefined : bytes });
+  return new Request("https://web.example.test/api/internal/commerce/events", { method: opts.method ?? "POST", headers, body: opts.method === "GET" ? null : bytes });
 }
 const otherRing = (): EventKeyRing => ({ signingKeyId: "e-syn", keys: new Map([["e-syn", randomBytes(32)]]) });
 
@@ -284,6 +285,17 @@ test("a lost push is recovered by the pull; an uncaptured order is not recorded 
   assert.deepEqual((await s.pass()).outcomes, {}, "a pass with nothing new changes nothing");
   assert.ok(await s.store.reconcile().claim("main"));
   assert.equal((await s.pass()).status, "busy", "a concurrent pass is refused while the lease is held");
+});
+
+test("parked events are re-checked page by page, so a never-captured order does not starve newer ones", async () => {
+  const s = system();
+  for (const id of ["order_a", "order_b", "order_c"]) s.medusa.orders.set(id, medusaOrder(id, "2026-12-06T10:05:00.000Z", false));
+  for (const id of ["order_a", "order_b", "order_c"]) assert.equal((await s.receive(signed(JSON.stringify(hint({ orderId: id }))))).status, 202);
+  assert.deepEqual([...s.store.inbox.values()].map(e => e.code), ["NOT_CAPTURED", "NOT_CAPTURED", "NOT_CAPTURED"]);
+  s.medusa.orders.set("order_c", { ...s.medusa.orders.get("order_c")!, payment: payment("order_c", true) });
+  const report = await s.pass(); // page size 2: the newest event is on the second page
+  assert.equal(report.rechecked, 3);
+  assert.ok(s.store.mirrored.has("order_c"), "the captured order behind two never-captured ones is ingested in the same pass");
 });
 
 test("an induced mismatch raises a finding and creates nothing, on push and on pull", async () => {

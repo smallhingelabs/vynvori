@@ -293,14 +293,18 @@ export async function releaseReconcileCursor(pool: CommercePool, lease: Reconcil
     `UPDATE vynvori_commerce.reconcile_cursors SET lease_token = NULL, lease_until = NULL WHERE stream = $1 AND lease_token = $2::uuid`, [lease.stream, lease.token]));
 }
 
+export type RecheckEvent = Readonly<{ inboxId: string; event: IntakeEvent }>;
 /**
  * Inbox events that are waiting to be looked at again: `received` (a receiver that crashed after recording, before ingesting)
- * and `parked` WITHOUT a finding (Medusa unavailable, or not captured yet). Oldest first, at most `limit` (the caller's page size).
+ * and `parked` WITHOUT a finding (Medusa unavailable, or not captured yet). Keyset pages by inbox id, strictly after `afterInboxId`
+ * (null: from the start), at most `limit` (the caller's page size). Paging, not "the oldest N", so that events which stay parked
+ * (an order authorized but never captured) cannot starve newer ones.
  */
-export async function eventsToRecheck(pool: CommercePool, limit: number): Promise<IntakeEvent[]> {
-  check(Number.isSafeInteger(limit) && limit >= 1 && limit <= 500);
-  return withConnection(pool, async db => (await db.query<{ producer: string; event_id: string; nonce: string; event_type: string; envelope: Record<string, unknown> }>(
-    `SELECT producer, event_id, nonce, event_type, envelope FROM vynvori_commerce.integration_inbox
-      WHERE status = 'received' OR (status = 'parked' AND status_reason IN ('MEDUSA_UNAVAILABLE', 'NOT_CAPTURED'))
-      ORDER BY id LIMIT $1`, [limit])).rows.map(row => Object.freeze({ producer: row.producer, eventId: row.event_id, nonce: row.nonce, eventType: row.event_type, envelope: row.envelope })));
+export async function eventsToRecheck(pool: CommercePool, limit: number, afterInboxId: string | null): Promise<RecheckEvent[]> {
+  check(Number.isSafeInteger(limit) && limit >= 1 && limit <= 500 && (afterInboxId === null || (typeof afterInboxId === "string" && /^[1-9][0-9]{0,18}$/.test(afterInboxId))));
+  return withConnection(pool, async db => (await db.query<{ id: string; producer: string; event_id: string; nonce: string; event_type: string; envelope: Record<string, unknown> }>(
+    `SELECT id::text AS id, producer, event_id, nonce, event_type, envelope FROM vynvori_commerce.integration_inbox
+      WHERE (status = 'received' OR (status = 'parked' AND status_reason IN ('MEDUSA_UNAVAILABLE', 'NOT_CAPTURED'))) AND id > $2::bigint
+      ORDER BY id LIMIT $1`, [limit, afterInboxId ?? "0"])).rows
+    .map(row => Object.freeze({ inboxId: row.id, event: Object.freeze({ producer: row.producer, eventId: row.event_id, nonce: row.nonce, eventType: row.event_type, envelope: row.envelope }) })));
 }

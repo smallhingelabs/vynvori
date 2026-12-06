@@ -109,7 +109,7 @@ export function reconcileStore(pool: CommercePool): ReconcileStorePort {
     claim: (stream: string, leaseSeconds: number) => claimReconcileCursor(pool, stream, leaseSeconds),
     advance: (lease, to) => advanceReconcileCursor(pool, lease, to),
     release: lease => releaseReconcileCursor(pool, lease),
-    eventsToRecheck: (limit: number) => eventsToRecheck(pool, limit),
+    eventsToRecheck: (limit: number, afterInboxId: string | null) => eventsToRecheck(pool, limit, afterInboxId),
   };
   return Object.freeze(store);
 }

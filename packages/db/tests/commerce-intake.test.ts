@@ -4,7 +4,8 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { OrderPaidVerifiedEventV1Schema } from "@vynvori/contracts/commerce-events";
 import {
-  ORDER_PAID_VERIFIED_TOPIC, ownerForMedusaCustomer, recordParked, recordQuarantine, recordVerifiedIntake, sceneOfVersion,
+  ORDER_PAID_VERIFIED_TOPIC, advanceReconcileCursor, claimReconcileCursor, eventsToRecheck, ownerForMedusaCustomer, recordParked, recordQuarantine,
+  recordVerifiedIntake, releaseReconcileCursor, sceneOfVersion,
   type CommercePool, type IntakeEvent, type VerifiedLine, type VerifiedOrder,
 } from "../src/commerce-intake";
 import { CommerceStoreError } from "../src/commerce-store";
@@ -215,6 +216,50 @@ test("order intake against disposable PostgreSQL: idempotent under races, quaran
       await assert.rejects(q("DELETE FROM vynvori_commerce.commerce_orders WHERE medusa_order_id='order_par'"), /append-only|immutable|restrict/);
       await assert.rejects(q("UPDATE vynvori_commerce.commerce_order_events SET amount_minor=1"), /append-only|immutable|restrict/);
       await assert.rejects(q("TRUNCATE vynvori_commerce.commerce_orders CASCADE"), /append-only|immutable|restrict/);
+    });
+
+    await t.test("S9 reconcile cursor: one lease at a time, forward-only under the lease, released or expired leases are reclaimable", async () => {
+      const first = await claimReconcileCursor(pool, "s9_main", 60);
+      assert.ok(first); assert.equal(first.after, null, "a new stream starts at the beginning of the listing");
+      assert.equal(await claimReconcileCursor(pool, "s9_main", 60), null, "a second run is refused while the lease is live");
+      const racing = await Promise.all(Array.from({ length: 10 }, () => claimReconcileCursor(pool, "s9_race", 60)));
+      assert.equal(racing.filter(Boolean).length, 1, "ten racing claims: exactly one lease");
+      assert.equal(await advanceReconcileCursor(pool, first, { updatedAt: "2026-12-06T10:00:00.123Z", orderId: "order_b" }), true);
+      assert.equal(await advanceReconcileCursor(pool, { ...first, token: randomUUID() }, { updatedAt: "2026-12-06T11:00:00.000Z", orderId: "order_c" }), false, "a foreign token cannot move it");
+      await assert.rejects(advanceReconcileCursor(pool, first, { updatedAt: "2026-12-06T09:00:00.000Z", orderId: "order_z" }), /never moves backward/);
+      await releaseReconcileCursor(pool, first);
+      assert.equal(await advanceReconcileCursor(pool, first, { updatedAt: "2026-12-06T12:00:00.000Z", orderId: "order_d" }), false, "a released lease cannot move it");
+      const second = await claimReconcileCursor(pool, "s9_main", 1);
+      assert.deepEqual(second?.after, { updatedAt: "2026-12-06T10:00:00.123Z", orderId: "order_b" }, "the position survives at millisecond precision");
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      assert.equal(await advanceReconcileCursor(pool, second!, { updatedAt: "2026-12-06T12:00:00.000Z", orderId: "order_d" }), false, "an expired lease cannot move it");
+      assert.ok(await claimReconcileCursor(pool, "s9_main", 60), "an expired lease is reclaimable (a crashed run never blocks forever)");
+      await assert.rejects(claimReconcileCursor(pool, "S9-bad", 60), code("INVALID_ARGUMENT"));
+      await assert.rejects(claimReconcileCursor(pool, "s9_main", 0), code("INVALID_ARGUMENT"), "no default lease length");
+    });
+
+    await t.test("S9 recheck pages by inbox id: only waiting events, and a long-parked one never starves newer ones", async () => {
+      const ids: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        const event = eventFor(`evt_wait_${i}`);
+        await recordParked(pool, event, { code: i % 2 ? "NOT_CAPTURED" : "MEDUSA_UNAVAILABLE", medusaOrderId: `order_wait${i}`, detail: {}, withFinding: false });
+        ids.push(event.eventId);
+      }
+      await recordParked(pool, eventFor("evt_with_finding"), { code: "UNSUPPORTED_LINE", medusaOrderId: "order_wf", detail: {}, withFinding: true });
+      await recordParked(pool, eventFor("evt_s10"), { code: "NOT_HANDLED_YET", medusaOrderId: "order_s10", detail: {}, withFinding: false });
+      const seen: string[] = []; let after: string | null = null;
+      for (let page = 0; page < 10; page++) {
+        const batch = await eventsToRecheck(pool, 2, after);
+        seen.push(...batch.map(b => b.event.eventId));
+        if (batch.length < 2) break;
+        after = batch.at(-1)!.inboxId;
+      }
+      for (const id of ids) assert.ok(seen.includes(id), `${id} is reached by paging`);
+      assert.ok(!seen.includes("evt_with_finding") && !seen.includes("evt_s10"), "parked with a finding, or for S10, is not re-checked");
+      assert.ok(!seen.includes("evt_unavail"), "an event that was ingested later is not re-checked");
+      assert.equal(new Set(seen).size, seen.length, "no event twice in one pass");
+      await assert.rejects(eventsToRecheck(pool, 0, null), code("INVALID_ARGUMENT"));
+      await assert.rejects(eventsToRecheck(pool, 2, "0; select"), code("INVALID_ARGUMENT"));
     });
 
     await t.test("owner mapping is by (project, customer) in ready state only; the frozen version scene is read back", async () => {
