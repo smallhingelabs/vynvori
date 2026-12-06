@@ -67,8 +67,9 @@ try {
     else await route.continue();
   });
   const page = await context.newPage();
-  page.on("pageerror", error => result.errors.push(error.message));
-  page.on("console", message => { if (message.type() === "error") result.errors.push(message.text()); });
+  // Diagnostic only (CI log): where and when an error came from. Every error is still collected below exactly as before.
+  page.on("pageerror", error => { console.log(`[web-page-error] ${new Date().toISOString()} page=${page.url()} text=${String(error.message).slice(0, 200)}`); result.errors.push(error.message); });
+  page.on("console", message => { if (message.type() === "error") { console.log(`[web-console-error] ${new Date().toISOString()} page=${page.url()} text=${message.text().slice(0, 200)}`); result.errors.push(message.text()); } });
   page.on("response", response => { if (response.status() >= 400 && /\/_next\/|\/assets\//.test(response.url())) result.failedAssets.push(response.url()); });
   // Next.js prefetches visible <Link> targets as same-origin `?_rsc=` fetches. When the harness starts a hard navigation
   // while one is in flight, WebKit cancels it and logs "Fetch API cannot load <url> due to access control checks." as a

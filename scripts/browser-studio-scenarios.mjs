@@ -117,7 +117,7 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
         // `api` counts the studio API requests this page made: a test that says "no request was made" compares `started` before and after.
         const api = { started: 0, inflight: 0, log: [] };
         page.api = api;
-        page.on("pageerror", error => result.errors.push(error.message));
+        page.on("pageerror", error => { console.log(`[studio-page-error] ${new Date().toISOString()} page=${page.url()} text=${String(error.message).slice(0, 200)}`); result.errors.push(error.message); });
         page.on("console", message => {
           if (message.type() !== "error") return;
           // Where an error came from, for the CI log only: the error itself is collected below exactly as before.
