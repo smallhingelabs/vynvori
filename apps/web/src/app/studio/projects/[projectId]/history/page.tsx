@@ -10,6 +10,7 @@ import { actionContextFor, screenEntryFor } from "@/studio/screens/registry";
 import { SimControls } from "@/studio/screens/sim-controls";
 import { studioMockSettings } from "@/studio/settings";
 import "@/studio/screens/finish.css";
+import "@/studio/screens/sim-controls.css";
 
 // M6a mock Studio, ST-17 history and next action (SM8). Closed unless M6A_STUDIO_MOCK is exactly "true" on a non-hosted, non-launch-approved deploy:
 // a closed deploy, an absent or foreign project, a project with no saved version yet and a request with no session all answer the same 404. The switch is

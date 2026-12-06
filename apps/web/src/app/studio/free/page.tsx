@@ -7,6 +7,7 @@ import { SimulationFrame } from "@/studio/frame";
 import { EntryScreen } from "@/studio/screens/entry";
 import { SimControls } from "@/studio/screens/sim-controls";
 import "@/studio/screens/entry.css";
+import "@/studio/screens/sim-controls.css";
 import { studioMockSettings } from "@/studio/settings";
 
 // M6a mock Studio, ST-02 Create Freely (SM4). Closed unless M6A_STUDIO_MOCK is exactly "true" on a non-hosted, non-launch-approved deploy: a closed

@@ -221,7 +221,7 @@ export type SimControlsProps =
 export function SimControls(props: SimControlsProps) {
   const router = useRouter();
   const [busy, setBusy] = useState(false), [status, setStatus] = useState(""), [problem, setProblem] = useState("");
-  const [scenario, setScenario] = useState("");
+  const [scenario, setScenario] = useState(""), [ready, setReady] = useState(false);
   const context = props.mode === "project" ? props.context : null;
   const latest = useRef({ context, busy });
   latest.current = { context, busy };
@@ -266,7 +266,11 @@ export function SimControls(props: SimControlsProps) {
         }
         if (typeof reply.json.revision === "number") revision = reply.json.revision;
       }
-      setStatus(plan.done); pending.current = true; router.refresh();
+      // A command on a read-only earlier view (`?view=`) that moves the project on (the final quote or the final authorize) shows the project's current step;
+      // every other command keeps the view it was pressed on and asks for it again.
+      const movesProject = ctx !== null && plan.steps.some(step => step.kind === "post" && /^\/projects\/[^/]+\/finals\//.test(step.path)) && new URLSearchParams(window.location.search).has("view");
+      setStatus(plan.done); pending.current = true;
+      if (movesProject) router.push(`/studio/projects/${ctx.projectId}`); else router.refresh();
     } catch {
       setProblem("The simulation could not be reached. Nothing is retried for you; press the control again to repeat the same request."); setStatus("");
     } finally { setBusy(false); }
@@ -325,10 +329,11 @@ export function SimControls(props: SimControlsProps) {
       void runPlan(planFor(action, ctx, dom, target.getAttribute("data-st-subject")));
     }
     document.addEventListener("click", onClick);
+    setReady(true);
     return () => document.removeEventListener("click", onClick);
   });
 
-  return <div className="st-sim-bar" data-st-sim-controls={props.mode}>
+  return <div className="st-sim-bar" data-st-sim-controls={props.mode} data-st-ready={ready ? "true" : "false"}>
     {props.mode === "start" ? <>
       <label>Scenario <select value={scenario} onChange={event => setScenario(event.target.value)} disabled={busy}>
         <option value="">Default path</option>

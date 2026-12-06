@@ -10,6 +10,7 @@ import { SimulationFrame } from "@/studio/frame";
 import { EntryScreen } from "@/studio/screens/entry";
 import { SimControls } from "@/studio/screens/sim-controls";
 import "@/studio/screens/entry.css";
+import "@/studio/screens/sim-controls.css";
 import { studioMockSettings } from "@/studio/settings";
 export const metadata: Metadata = publicPageMetadata("/studio");
 // The M6a mock switch is read per request, so a build never freezes it open or closed. With the switch closed (every deployment) the page below is

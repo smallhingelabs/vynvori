@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { launchEngine, resolveEngine } from "./browser-engine.mjs";
 import { runEditorScenarios } from "./browser-editor-scenarios.mjs";
 import { runVisualScenarios } from "./browser-editor-visual.mjs";
+import { runStudioScenarios } from "./browser-studio-scenarios.mjs";
 import { loadLazyImages } from "./browser-settle.mjs";
 // Fail before anything is started: an unknown M0_BROWSER must never fall through to another engine.
 const engine = resolveEngine(process.env.M0_BROWSER);
@@ -201,6 +202,9 @@ try {
   });
   await runEditorScenarios({ page, base, check, output, result, axe });
   await runVisualScenarios({ page, base, check, result, axe });
+  // M6a SM8: the mock Studio runs against a SECOND server of the same build with M6A_STUDIO_MOCK=true on that process only (Q3). The server above
+  // stays closed and keeps proving that /studio is the closed preview.
+  await runStudioScenarios({ browser, engine, root, check, result, axe });
   await check("Missing route, unknown product and unknown skin return real 404 states", async () => {
     // A raw fetch, with no JavaScript: the branded page must be in the server HTML, not swapped in after hydration. The heading
     // text alone proves nothing, because Next's bare error shell also carries it inside the RSC payload.

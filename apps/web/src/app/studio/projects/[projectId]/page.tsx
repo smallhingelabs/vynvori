@@ -13,6 +13,7 @@ import "@/studio/screens/entry.css";
 import "@/studio/screens/planning.css";
 import "@/studio/screens/concepts.css";
 import "@/studio/screens/finish.css";
+import "@/studio/screens/sim-controls.css";
 
 // M6a mock Studio, one project at its current stage (SM8). Closed unless M6A_STUDIO_MOCK is exactly "true" on a non-hosted, non-launch-approved deploy:
 // a closed deploy answers the same 404 as any unknown page, and so does a project that is absent, foreign (another owner or another brand) or has no
