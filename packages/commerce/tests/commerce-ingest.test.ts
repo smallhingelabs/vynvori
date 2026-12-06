@@ -122,7 +122,6 @@ test("every verification failure quarantines and records nothing", async () => {
     ["ORDER_CANCELED", w => { w.payment = { ...w.payment, orderCanceled: true }; }],
     ["ORDER_REFUNDED", w => { w.payment = { ...w.payment, refundedMinor: 1, refunds: [{ medusaPaymentId: "pay_syn", medusaRefundId: "ref_syn", amountMinor: 1, createdAt: "2026-12-06T11:00:00.000Z" }] }; }],
     ["DISPUTE_OPEN", w => { w.payment = { ...w.payment, disputeStatus: "open" }; }],
-    ["CAPTURE_MISMATCH", w => { w.payment = { ...w.payment, capturedMinor: 4000, captures: [{ ...w.payment.captures[0]!, amountMinor: 4000 }] }; }],
     ["CAPTURE_NOT_FOUND", () => undefined, "capt_unknown"],
     ["CHANNEL_MISMATCH", w => { w.channel = "sc_other_brand"; }],
     ["NO_SHIPPING_METHOD", w => { w.order = { ...w.order, shippingOptionIds: [] }; }],
@@ -179,9 +178,18 @@ test("an unknown or credit-package line parks the whole order WITH a finding and
   }
 });
 
+test("less than the total captured parks WITHOUT a finding (a placed hint before capture); no capture at all parks too", async () => {
+  for (const captured of [4000, 0]) {
+    const w = world();
+    w.payment = { ...w.payment, capturedMinor: captured, captures: captured ? [{ ...w.payment.captures[0]!, amountMinor: captured }] : [] };
+    const held = await expectHold(w, "park", "NOT_CAPTURED", null);
+    assert.equal(held.withFinding, false);
+  }
+});
+
 test("hold detail is coarse: ids, codes and amounts only", async () => {
   const w = world(); w.payment = { ...w.payment, capturedMinor: 4000, captures: [{ ...w.payment.captures[0]!, amountMinor: 4000 }] };
-  const held = await expectHold(w, "quarantine", "CAPTURE_MISMATCH");
+  const held = await expectHold(w, "park", "NOT_CAPTURED");
   for (const value of Object.values(held.detail)) assert.ok(value === null || typeof value === "number" || typeof value === "boolean" || /^[A-Za-z0-9._:@-]{0,160}$/.test(String(value)));
 });
 

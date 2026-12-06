@@ -246,3 +246,65 @@ export async function recordParked(pool: CommercePool, event: IntakeEvent, input
     return { kind: "parked", inboxId: inbox.event.id, findingRaised: raised };
   });
 }
+
+// ---- M4 S9 reconciler state (commerce 0004; ADR-0030 D8) ----------------------------------------------------------------
+
+export type ReconcilePosition = Readonly<{ updatedAt: string; orderId: string }>;
+export type ReconcileLease = Readonly<{ stream: string; token: string; after: ReconcilePosition | null }>;
+const STREAM = /^[a-z][a-z0-9_]{1,40}$/;
+const ORDER_ID = /^order_[A-Za-z0-9]{1,64}$/;
+
+async function withConnection<T>(pool: CommercePool, work: (db: CommerceDb) => Promise<T>): Promise<T> {
+  if (!pool || typeof pool.connect !== "function") invalid();
+  const conn = await pool.connect();
+  try { return await work(conn); } finally { conn.release(); }
+}
+
+/**
+ * Takes the stream's lease for `leaseSeconds` (the operator's argument; no default) unless another run holds a live one, in
+ * which case it returns null and the caller stops. The row is created on first use with no position (start of the listing).
+ */
+export async function claimReconcileCursor(pool: CommercePool, stream: string, leaseSeconds: number): Promise<ReconcileLease | null> {
+  check(typeof stream === "string" && STREAM.test(stream) && Number.isSafeInteger(leaseSeconds) && leaseSeconds >= 1 && leaseSeconds <= 86400);
+  return withConnection(pool, async db => {
+    await db.query(`INSERT INTO vynvori_commerce.reconcile_cursors(stream) VALUES($1) ON CONFLICT (stream) DO NOTHING`, [stream]);
+    const row = (await db.query<{ token: string; after_updated_at: string | null; after_id: string | null }>(
+      `UPDATE vynvori_commerce.reconcile_cursors SET lease_token = gen_random_uuid(), lease_until = now() + make_interval(secs => $2)
+        WHERE stream = $1 AND (lease_until IS NULL OR lease_until <= now())
+        RETURNING lease_token::text AS token, to_char(after_updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS after_updated_at, after_id`,
+      [stream, leaseSeconds])).rows[0];
+    if (!row) return null;
+    return { stream, token: row.token, after: row.after_updated_at && row.after_id ? { updatedAt: row.after_updated_at, orderId: row.after_id } : null };
+  });
+}
+
+/** Moves the position forward under a live lease. False when the lease was lost (expired or taken): the caller stops. */
+export async function advanceReconcileCursor(pool: CommercePool, lease: ReconcileLease, to: ReconcilePosition): Promise<boolean> {
+  check(isRecord(lease) && STREAM.test(lease.stream) && UUID.test(lease.token) && isRecord(to) && ISO.test(to.updatedAt) && ORDER_ID.test(to.orderId));
+  return withConnection(pool, async db => (await db.query(
+    `UPDATE vynvori_commerce.reconcile_cursors SET after_updated_at = $3::timestamptz, after_id = $4
+      WHERE stream = $1 AND lease_token = $2::uuid AND lease_until > now()`, [lease.stream, lease.token, to.updatedAt, to.orderId])).rowCount === 1);
+}
+
+/** Ends the run's lease (a crashed run's lease simply expires). */
+export async function releaseReconcileCursor(pool: CommercePool, lease: ReconcileLease): Promise<void> {
+  check(isRecord(lease) && STREAM.test(lease.stream) && UUID.test(lease.token));
+  await withConnection(pool, db => db.query(
+    `UPDATE vynvori_commerce.reconcile_cursors SET lease_token = NULL, lease_until = NULL WHERE stream = $1 AND lease_token = $2::uuid`, [lease.stream, lease.token]));
+}
+
+export type RecheckEvent = Readonly<{ inboxId: string; event: IntakeEvent }>;
+/**
+ * Inbox events that are waiting to be looked at again: `received` (a receiver that crashed after recording, before ingesting)
+ * and `parked` WITHOUT a finding (Medusa unavailable, or not captured yet). Keyset pages by inbox id, strictly after `afterInboxId`
+ * (null: from the start), at most `limit` (the caller's page size). Paging, not "the oldest N", so that events which stay parked
+ * (an order authorized but never captured) cannot starve newer ones.
+ */
+export async function eventsToRecheck(pool: CommercePool, limit: number, afterInboxId: string | null): Promise<RecheckEvent[]> {
+  check(Number.isSafeInteger(limit) && limit >= 1 && limit <= 500 && (afterInboxId === null || (typeof afterInboxId === "string" && /^[1-9][0-9]{0,18}$/.test(afterInboxId))));
+  return withConnection(pool, async db => (await db.query<{ id: string; producer: string; event_id: string; nonce: string; event_type: string; envelope: Record<string, unknown> }>(
+    `SELECT id::text AS id, producer, event_id, nonce, event_type, envelope FROM vynvori_commerce.integration_inbox
+      WHERE (status = 'received' OR (status = 'parked' AND status_reason IN ('MEDUSA_UNAVAILABLE', 'NOT_CAPTURED'))) AND id > $2::bigint
+      ORDER BY id LIMIT $1`, [limit, afterInboxId ?? "0"])).rows
+    .map(row => Object.freeze({ inboxId: row.id, event: Object.freeze({ producer: row.producer, eventId: row.event_id, nonce: row.nonce, eventType: row.event_type, envelope: row.envelope }) })));
+}

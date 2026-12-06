@@ -17,17 +17,20 @@ const UP2 = () => readFileSync(join(planDir, "0002_bff_limits.sql"), "utf8");
 const DOWN2 = () => readFileSync(join(planDir, "rollback/0002_bff_limits.down.sql"), "utf8");
 const UP3 = () => readFileSync(join(planDir, "0003_order_intake.sql"), "utf8");
 const DOWN3 = () => readFileSync(join(planDir, "rollback/0003_order_intake.down.sql"), "utf8");
+const UP4 = () => readFileSync(join(planDir, "0004_reconcile_cursor.sql"), "utf8");
+const DOWN4 = () => readFileSync(join(planDir, "rollback/0004_reconcile_cursor.down.sql"), "utf8");
 const strip = (sql: string) => sql.replace(/--.*$/gm, "");
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here (the planSha256 argument alone is circular).
-const GOLDEN_PLAN_JSON_SHA256 = "99765fd1a54db63eae4be5a9a0960177eb6cd5c4e4898ac3e4e671f4b49fad1a";
+const GOLDEN_PLAN_JSON_SHA256 = "cfedbd97e92420832d6dd444e65d4172808878e4ea4de4db4e80b78e3a125fe0";
 const GOLDEN_0001_SQL_SHA256 = "9f939d55d4c22b8e180d12d5f043d86540aa8db0d473b1f864a02dbb04ea5b72";
 const GOLDEN_0002_SQL_SHA256 = "bb5c49d7d8d0832161c32585c41185d43cc29dc5f261be447ea6862428677a21";
 const GOLDEN_0003_SQL_SHA256 = "7873b0619e9819f7150d2af0907e66227a78344ed06588790cf7f84cd9946716";
+const GOLDEN_0004_SQL_SHA256 = "f5f1a6ba550e47213ffd17fab111d87bb4c0b682fe21709689e9655ed1de6582";
 
-test("commerce plan loads, pins the reviewed SQL and lists 0001 (S3), 0002 (S7; Root swap 2026-12-06) then 0003 (S8 order intake)", () => {
+test("commerce plan loads, pins the reviewed SQL and lists 0001 (S3), 0002 (S7; Root swap 2026-12-06), 0003 (S8 order intake) then 0004 (S9 cursor)", () => {
   const plan = commerceMigrationPlan();
-  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_commerce_core.sql", "0002_bff_limits.sql", "0003_order_intake.sql"]);
+  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_commerce_core.sql", "0002_bff_limits.sql", "0003_order_intake.sql", "0004_reconcile_cursor.sql"]);
   assert.deepEqual(plan.plan.requires, ["vynvori_identity", "vynvori_composition"]);
   assert.equal(plan.plan.purpose, "vynvori-commerce"); assert.equal(plan.plan.journalSchema, "vynvori_commerce_migrations");
   assert.equal(sha(join(planDir, "plan.json")), GOLDEN_PLAN_JSON_SHA256);
@@ -38,6 +41,30 @@ test("commerce plan loads, pins the reviewed SQL and lists 0001 (S3), 0002 (S7; 
   assert.equal(plan.migrations[1]!.sha256, GOLDEN_0002_SQL_SHA256);
   assert.equal(sha(join(planDir, "0003_order_intake.sql")), GOLDEN_0003_SQL_SHA256);
   assert.equal(plan.migrations[2]!.sha256, GOLDEN_0003_SQL_SHA256);
+  assert.equal(sha(join(planDir, "0004_reconcile_cursor.sql")), GOLDEN_0004_SQL_SHA256);
+  assert.equal(plan.migrations[3]!.sha256, GOLDEN_0004_SQL_SHA256);
+});
+
+test("0004 is additive: one cursor table and its guard in vynvori_commerce; no grants, alters, drops, data or lease default", () => {
+  const sql = strip(UP4());
+  assert.doesNotMatch(sql, /\b(GRANT|REVOKE|DROP|TRUNCATE\s+(TABLE\s+)?vynvori|ALTER|INSERT\s+INTO|DELETE\s+FROM|CREATE\s+(SCHEMA|ROLE|USER|EXTENSION)|SECURITY\s+DEFINER|medusa\w*\.)/i);
+  for (const match of sql.matchAll(/CREATE\s+(?:TABLE|FUNCTION|INDEX\s+\w+\s+ON|TRIGGER\s+\w+\s+[\s\S]*?\bON)\s+(\w+)\./gi)) assert.equal(match[1], "vynvori_commerce", match[0]);
+  assert.deepEqual([...sql.matchAll(/CREATE TABLE vynvori_commerce\.(\w+)/g)].map(m => m[1]), ["reconcile_cursors"]);
+  assert.doesNotMatch(sql, /DEFAULT\s+(now\(\)\s*\+|interval|'\d|\d)/i, "no lease length default");
+  assert.match(sql, /never moves backward/);
+  assert.match(sql, /reconcile_cursors_no_delete BEFORE DELETE/);
+  assert.match(sql, /reconcile_cursors_no_truncate BEFORE TRUNCATE/);
+});
+
+test("0004 rollback takes the runner's lock, refuses a later migration or a live lease, and touches only 0004", () => {
+  const down = DOWN4();
+  assert.match(down, /pg_advisory_xact_lock\(742110, ?5\)/);
+  assert.match(down, /refusing rollback: a later commerce migration/);
+  assert.match(down, /refusing rollback: a reconciler run holds a live lease/);
+  assert.match(down, /DELETE FROM vynvori_commerce_migrations\.applied WHERE file = '0004_reconcile_cursor\.sql'/);
+  const drops = [...strip(down).matchAll(/DROP\s+(TABLE|FUNCTION)\s+([\w.]+)/g)].map(m => m[2]);
+  assert.deepEqual(drops, ["vynvori_commerce.reconcile_cursors", "vynvori_commerce.check_cursor_update"]);
+  assert.doesNotMatch(strip(down), /\bCASCADE\b/);
 });
 
 test("0002 is additive: two new vynvori_commerce tables, no grants, alters, drops, data or defaults for any limit", () => {
@@ -183,10 +210,10 @@ test("commerce journal: prerequisites, apply, replay, drift, rollback guards and
       assert.equal(await exists("vynvori_commerce"), false); assert.equal(await exists("vynvori_commerce_migrations"), false);
     });
     await t.test("apply creates the schema and journal once; replay applies nothing", async () => {
-      assert.deepEqual(await apply(), { applied: 3, total: 3, planSha256: commerceMigrationPlan().digest });
+      assert.deepEqual(await apply(), { applied: 4, total: 4, planSha256: commerceMigrationPlan().digest });
       assert.equal((await apply()).applied, 0);
       const tables = (await q("SELECT table_name FROM information_schema.tables WHERE table_schema='vynvori_commerce' ORDER BY 1")).rows.map(r => r.table_name);
-      assert.deepEqual(tables, ["bff_idempotency", "commerce_order_events", "commerce_orders", "commerce_quotes", "digital_entitlements", "integration_inbox", "integration_outbox", "rate_limit_buckets", "reconciliation_findings"]);
+      assert.deepEqual(tables, ["bff_idempotency", "commerce_order_events", "commerce_orders", "commerce_quotes", "digital_entitlements", "integration_inbox", "integration_outbox", "rate_limit_buckets", "reconcile_cursors", "reconciliation_findings"]);
     });
     await t.test("a tampered journal or a journal without its schema is HISTORY_OR_SCHEMA_DRIFT", async () => {
       await q("UPDATE vynvori_commerce_migrations.applied SET sha256=$1 WHERE file='0001_commerce_core.sql'", ["0".repeat(64)]);
@@ -200,28 +227,57 @@ test("commerce journal: prerequisites, apply, replay, drift, rollback guards and
     await t.test("rollback on an empty schema removes it and its journal; up again passes the drift check", async () => {
       await assert.rejects(q(DOWN()), /later commerce migration/, "0001 down refuses while 0002 is applied");
       await assert.rejects(q(DOWN2()), /later commerce migration/, "0002 down refuses while 0003 is applied");
+      await assert.rejects(q(DOWN3()), /later commerce migration/, "0003 down refuses while 0004 is applied");
+      await q(DOWN4());
+      assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_commerce_migrations.applied")).rows[0].n, 3, "0004 down removes only its own journal row");
+      assert.equal((await q("SELECT to_regclass('vynvori_commerce.reconcile_cursors') AS t")).rows[0].t, null);
+      assert.equal((await apply()).applied, 1, "0004 re-applies after its own rollback");
+      await q(DOWN4());
       await q(DOWN3());
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_commerce_migrations.applied")).rows[0].n, 2, "0003 down removes only its own journal row");
       assert.equal((await q("SELECT to_regclass('vynvori_commerce.commerce_orders') AS t")).rows[0].t, null);
-      assert.equal((await apply()).applied, 1, "0003 re-applies after its own rollback");
+      assert.equal((await apply()).applied, 2, "0003 and 0004 re-apply after their rollbacks");
+      await q(DOWN4());
       await q(DOWN3());
       await q(DOWN2());
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_commerce_migrations.applied")).rows[0].n, 1, "0002 down removes only its own journal row");
       assert.equal((await q("SELECT to_regclass('vynvori_commerce.bff_idempotency') AS t")).rows[0].t, null);
-      assert.equal((await apply()).applied, 2, "0002 and 0003 re-apply after their rollbacks");
+      assert.equal((await apply()).applied, 3, "0002, 0003 and 0004 re-apply after their rollbacks");
+      await q(DOWN4());
       await q(DOWN3());
       await q(DOWN2());
       await q(DOWN());
       assert.equal(await exists("vynvori_commerce"), false); assert.equal(await exists("vynvori_commerce_migrations"), false);
       assert.ok(await exists("vynvori_composition") && await exists("vynvori_identity"), "prerequisites untouched");
-      assert.equal((await apply()).applied, 3);
+      assert.equal((await apply()).applied, 4);
+    });
+    await t.test("the cursor only moves forward, is never removed, and a live lease blocks the 0004 rollback", async () => {
+      await q("INSERT INTO vynvori_commerce.reconcile_cursors(stream) VALUES('main')");
+      await q("UPDATE vynvori_commerce.reconcile_cursors SET after_updated_at='2026-12-06T10:00:00Z', after_id='order_b' WHERE stream='main'");
+      await assert.rejects(q("UPDATE vynvori_commerce.reconcile_cursors SET after_updated_at='2026-12-06T09:00:00Z', after_id='order_z' WHERE stream='main'"), /never moves backward/);
+      await assert.rejects(q("UPDATE vynvori_commerce.reconcile_cursors SET after_updated_at='2026-12-06T10:00:00Z', after_id='order_a' WHERE stream='main'"), /never moves backward/, "same time, smaller id");
+      await assert.rejects(q("UPDATE vynvori_commerce.reconcile_cursors SET after_updated_at=NULL, after_id=NULL WHERE stream='main'"), /never moves backward/);
+      await assert.rejects(q("UPDATE vynvori_commerce.reconcile_cursors SET stream='other' WHERE stream='main'"), /stream never changes/);
+      await q("UPDATE vynvori_commerce.reconcile_cursors SET after_updated_at='2026-12-06T10:00:00Z', after_id='order_c' WHERE stream='main'");
+      await assert.rejects(q("DELETE FROM vynvori_commerce.reconcile_cursors WHERE stream='main'"));
+      await assert.rejects(q("TRUNCATE vynvori_commerce.reconcile_cursors"));
+      await assert.rejects(q("INSERT INTO vynvori_commerce.reconcile_cursors(stream, after_updated_at) VALUES('half', now())"), /reconcile_cursors_position/);
+      await assert.rejects(q("INSERT INTO vynvori_commerce.reconcile_cursors(stream, lease_token) VALUES('half', gen_random_uuid())"), /reconcile_cursors_lease/);
+      await q("UPDATE vynvori_commerce.reconcile_cursors SET lease_token=gen_random_uuid(), lease_until=now() + make_interval(secs => 60) WHERE stream='main'");
+      await assert.rejects(q(DOWN4()), /live lease/);
+      assert.ok((await q("SELECT to_regclass('vynvori_commerce.reconcile_cursors') AS t")).rows[0].t, "a refused rollback keeps the table");
+      await q("UPDATE vynvori_commerce.reconcile_cursors SET lease_token=NULL, lease_until=NULL WHERE stream='main'");
+      await q(DOWN4());
+      assert.equal((await apply()).applied, 1);
     });
     await t.test("rollback refuses while a later migration is journaled or any commerce row exists", async () => {
-      await q("INSERT INTO vynvori_commerce_migrations.applied(file,sha256) VALUES('0004_later.sql',$1)", ["1".repeat(64)]);
+      await q("INSERT INTO vynvori_commerce_migrations.applied(file,sha256) VALUES('0005_later.sql',$1)", ["1".repeat(64)]);
+      await assert.rejects(q(DOWN4()), /later commerce migration/);
       await assert.rejects(q(DOWN3()), /later commerce migration/);
       await assert.rejects(q(DOWN2()), /later commerce migration/);
       await assert.rejects(q(DOWN()), /later commerce migration/);
-      await q("DELETE FROM vynvori_commerce_migrations.applied WHERE file='0004_later.sql'");
+      await q("DELETE FROM vynvori_commerce_migrations.applied WHERE file='0005_later.sql'");
+      await q(DOWN4());
       const owner = (await q("INSERT INTO vynvori_identity.profiles(id,issuer,subject) VALUES(gen_random_uuid(),'https://synthetic.invalid','s-rollback') RETURNING id")).rows[0].id;
       await q("BEGIN");
       try {

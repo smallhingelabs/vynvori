@@ -386,6 +386,44 @@ When something fails, nothing is created and nothing corrects itself:
   - **L6:** a sandbox deployment accepts an `approved` quote, but no approved profile exists today.
   - **Test databases:** local Postgres results are feedback only, and the database suites count only in CI `db-integration`.
 
+## S9 addendum (signed events and pull reconciler, 2026-12-06)
+
+**Go and grants.** S9 runs under the founder's overnight go of 2026-12-06 12:54Z. The coordinator (Root, delegated) granted the following, all recorded here and in the S9 pull request:
+- **13:29Z:** commented `.env.example` names `M4_EVENT_SIGNING_KEYS_JSON`, `M4_EVENT_TIMESTAMP_SKEW_SECONDS`, `M4_EVENT_MAX_BYTES`, `M4_EVENT_RECEIVER_URL`, `M4_RECONCILE_PAGE_SIZE`; option A (a bridge-proofed Medusa internal read route, its proof allowlist entries in `apps/medusa/src/auth/medusa-proof.ts` and `packages/commerce/src/medusa-proof-core.ts`, and the `medusa-private.ts` RPC); commerce journal `0004_reconcile_cursor`, lock `742110/5`.
+- **13:30Z:** the service-read proof (below), with conditions: this addendum, a fresh-context security review that covers cross-domain replay and minimal fields, tests that a service proof fails on every user route and a user proof fails on the service routes, env names commented only, and the service key read only in the receiver and reconciler paths.
+- **13:42Z:** an append-only section in `scripts/test-medusa-commerce.mjs` and the probe `apps/medusa/tests/commerce-surface/probes/p8-s9-events.cjs`. The payments P4/P5a section merged first as section 7, so S9 runs as section 8 (renumbered on merge, content unchanged).
+
+Root re-pins the M1b fingerprints of `medusa-proof.ts`, `medusa-proof-core.ts`, `medusa-private.ts` and `packages/commerce/package.json` in its own pull request after review. This step does not touch the policy file.
+
+**New trust path, for the founder's review.** A server-to-server proof that binds no user: domain `vynvori-private-medusa-service-v1`, prefix `s1.`, its own key ring `M4_MEDUSA_SERVICE_PROOF_KEYS_JSON` and `M4_MEDUSA_SERVICE_PROOF_KEY_ID`, and exactly two paths:
+- `POST /vynvori/internal/orders/read` `{orderId}`: one order's ids, amounts, line metadata keys, captures and refunds (the S2 `MedusaOrderSnapshotV1` and `MedusaPaymentStateV1` fields). No email, name, address, phone or provider data. Dispute is always `unknown` (no dispute source yet).
+- `POST /vynvori/internal/orders/changed` `{afterUpdatedAt, afterId, limit, salesChannelId}`: order ids and activity times only, strictly after the cursor, for the deploy's own sales channel.
+
+The user-bridge proof (`v1.`) and the service proof never cross: tests sign with the same key bytes under both domains and every crossing is refused. A service key that equals a bridge key or an event-signing key, compared as decoded bytes, refuses the configuration. On the website the service ring is read only by `apps/web/src/server/commerce-events-runtime.ts` (receiver and reconciler), never by the customer routes.
+
+**Coordinator decision 2026-12-06 13:31Z (delegated), for the founder's review: hint-only subscribers.** Medusa subscribes to `order.placed`, `payment.capture.created`, `payment.captured`, `payment.refund.created` and `order.canceled`, and posts an HMAC-signed, ids-only hint (`medusa-hint.v1`, producer `vynvori-medusa`, header `x-vynvori-event-signature: e1.<keyId>.<unix seconds>.<base64url>`, domain `vynvori.commerce-event.v1\n`). The receiver never trusts a hint's content: it always re-fetches the order through the service read. Refund and cancel hints park as `NOT_HANDLED_YET` until S10. The pull reconciler is the delivery guarantee (D8): a lost hint costs only latency. Publishing is off while both hint settings are unset.
+
+**Executed facts (local probe, feedback only until CI runs section 8):**
+- `s9.capture_moves_order_updated_at` = false: a capture after placement does not move `order.updated_at` in Medusa 2.23.1. A pull keyed on the order row would never see a late capture whose hint was lost.
+- So the changed listing is keyed on an order's **activity**: the latest of the order row, its live payments, and their captures and refunds, truncated to milliseconds, with the id as tie-break (`s9.capture_moves_order_activity`, `s9.refund_returns_order_to_pull`, `s9.changed_orders_cursor_exact`). These table names are Medusa 2.23.1 internals: recheck at every Medusa upgrade.
+- `s9.changed_orders_channel_scoped`, `s9.changed_orders_horizon_holds`, `s9.service_read_route`, `s9.hint_events_on_place_and_capture`, `s9.subscriber_hints_resolve_order`, `s9.cancel_refund_hints_and_read`, `s9.subscriber_off_when_unset`.
+
+**Commerce 0004** adds `reconcile_cursors` (stream, position, lease). The position only moves forward, rows are never deleted, and the lease stops two runs paging one stream at once. Rollback drops only that table and its functions; losing it only makes the next run re-read orders, because every ingestion is idempotent. `scripts/commerce-reconcile.mjs` takes `--stream`, `--lease-seconds` and `--max-pages` as required arguments; the page size comes only from `M4_RECONCILE_PAGE_SIZE`. Each run first rechecks parked `MEDUSA_UNAVAILABLE` and `NOT_CAPTURED` events in keyset pages, then pages the changed listing.
+
+**Security review (fresh context).** No critical or high findings.
+- **Fixed and tested:**
+  - **MEDIUM-1, the changed listing crossed brands:** it now filters on the deploy's sales channel, which is in the proof-bound body.
+  - **MEDIUM-2, a keyset cursor could skip a late commit:** a row's time is taken when its transaction starts but it is visible only at commit. The listing now stops before the start of the oldest transaction still open on the database (`pg_stat_activity`), so such a row waits for a later page.
+  - **MEDIUM-3, key separation compared raw strings:** keys are now compared as bytes, against both the bridge ring and the event ring, in Medusa and on the website.
+- **Recorded:**
+  - **Horizon residuals:** timestamps written from the application clock rather than the database clock are only as safe as the skew between them; and a role without `pg_read_all_stats` cannot see other roles' transactions, so the horizon assumes Medusa writes with the same role that reads. Both are rollout checks.
+  - **LOW-1:** replaying a valid hint inside the skew window costs one Medusa fetch before the inbox absorbs it. Keep the skew small.
+  - **LOW-2:** the hint receiver URL has no host allowlist; it is operator configuration.
+  - **Exposure:** the `/vynvori/internal/*` routes sit outside the foundation boundary; they are protected by the service proof and, in staging, by Cloud Run IAM.
+  - **INFO:** the activity query scans the channel's orders; parked `NOT_CAPTURED` events accumulate until S10 handles them.
+
+**NOT_RUN in this step:** the database suites and section 8 of the harness count only in CI; every local Postgres result is feedback.
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.
