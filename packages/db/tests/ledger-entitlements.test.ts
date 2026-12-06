@@ -149,7 +149,7 @@ test("ledger entitlements: package transitions, refinement slots and closure in 
     const forceSettled = async (reservationId: string) => {
       await client.query("ALTER TABLE vynvori_ledger.credit_reservations DISABLE TRIGGER credit_reservations_update_guard");
       try { await client.query("UPDATE vynvori_ledger.credit_reservations SET state = 'settled' WHERE reservation_id = $1", [reservationId]); }
-      finally { await client.query("ALTER TABLE vynvori_ledger.credit_reservations ENABLE TRIGGER credit_reservations_update_guard"); }
+      finally { await client.query("ALTER TABLE vynvori_ledger.credit_reservations ENABLE ALWAYS TRIGGER credit_reservations_update_guard"); }
     };
     const states = (r: BundleRecord) => r.slots.map(s => s.view.state);
 

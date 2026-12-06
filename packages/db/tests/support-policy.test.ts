@@ -21,7 +21,7 @@ const here = (relative: string) => fileURLToPath(new URL(relative, import.meta.u
 const migrationSql = () => readFileSync(here("../support-migrations/0004_policy_versions.sql"), "utf8");
 const rollbackSql = () => readFileSync(here("../support-migrations/rollback/0004_policy_versions.down.sql"), "utf8");
 const rollback5Sql = () => readFileSync(here("../support-migrations/rollback/0005_notifications.down.sql"), "utf8"); // 0005 (SA5) sits above 0004: it goes first
-const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8"); // 0008 (SA9) sits above 0005: it goes before it
+const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0007_remedies.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0006_reconciliation.down.sql"), "utf8"); // 0008 (SA9) and 0006 (SA7, rolled back right after it) sit above 0005: it goes before it
 const strip = (sql: string) => sql.split("\n").filter(line => !line.trim().startsWith("--")).join("\n");
 type Row = Record<string, unknown>;
 const sqlMessage = (pattern: RegExp) => (error: unknown) => pattern.test((error as Error).message);
@@ -429,7 +429,19 @@ test("0004 policy: journal, empty tables, definer set, privileges, approval stat
       assert.equal(metB[0]!.caseState, "under_review");
       assert.ok((await move(h, "under_review", 1, staff.support)).ok);
       assert.deepEqual((await deadlines(h, soon(3 * 3_600_000))).map(row => [row.deadlineKind, row.status]), [["first_response", "met"], ["hold_resolution", "overdue"]], "an open hold case is overdue until it closes");
-      assert.ok((await move(h, "resolved_no_action", 2, staff.decider)).ok);
+      // support 0007: a provider_unknown case no longer closes through the plain command (it closes through the reconciliation approve, which needs the ledger).
+      assert.deepEqual(await move(h, "resolved_no_action", 2, staff.decider), { ok: false, code: "USE_RECONCILIATION" });
+      assert.deepEqual((await deadlines(h, soon(3 * 3_600_000))).map(row => [row.deadlineKind, row.status]), [["first_response", "met"], ["hold_resolution", "overdue"]], "a refused close leaves the hold clock running");
+      // Stand-in for the approve path, which closes the case through the same event function: this database has no ledger journal.
+      const owner = (await admin.query("SELECT pg_catalog.pg_get_userbyid(proowner) AS o FROM pg_proc WHERE oid = 'vynvori_support.support_case_transition(uuid,uuid,text,text,integer,text,text,text)'::regprocedure")).rows[0].o as string;
+      await admin.query("BEGIN");
+      try {
+        await admin.query(`SET LOCAL ROLE ${JSON.stringify(owner)}`); // the case functions' owner, as the definer body runs
+        const gate = (await admin.query("SELECT * FROM vynvori_support.staff_authorize($1, 'case:decide', $2, 'case', $3, NULL, NULL, NULL, NULL)", [staff.decider, STORE, h])).rows[0] as Row;
+        assert.equal(gate.r_allowed, true);
+        await admin.query("SELECT * FROM vynvori_support.support_case_apply_event($1, 'state_changed', 'resolved_no_action', 'staff', $2, 'reconciled', 'close-hold-1', repeat('c', 64), $3, false, NULL)", [h, String(gate.r_grant_id), gate.r_audit_id]);
+        await admin.query("COMMIT");
+      } catch (error) { await admin.query("ROLLBACK").catch(() => undefined); throw error; }
       assert.deepEqual((await deadlines(h, soon(3 * 3_600_000))).map(row => [row.deadlineKind, row.status]), [["first_response", "met"], ["hold_resolution", "met"]], "closing the case stops the hold clock");
       const later = await findOverdueCases(monitor!, { asOf: soon(3 * 3_600_000), limit: 10 });
       assert.ok(later.ok && !later.overdue.some(row => row.caseId === b || row.caseId === h), "met clocks are not overdue");
@@ -527,7 +539,7 @@ test("0004 policy: journal, empty tables, definer set, privileges, approval stat
       assert.notEqual(await scalar("SELECT to_regclass('vynvori_support.support_cases')"), null, "the case tables remain");
       await assert.rejects(admin.query(rollbackSql()), sqlMessage(/is not applied/), "a second rollback refuses");
       const result = await applySupportMigrations(admin, { database: databaseFor("policy"), role: "synthetic", planSha256: supportMigrationPlan().digest });
-      assert.equal(result.applied, 3, "0004, 0005 and 0008 apply again");
+      assert.equal(result.applied, 5, "0004, 0005, 0006, 0007 and 0008 apply again");
       assert.equal(await scalar("SELECT count(*)::int FROM vynvori_support.support_policy_versions"), 0);
       assert.equal(await scalar("SELECT count(*)::int FROM vynvori_support.policy_approvals"), 0);
     });

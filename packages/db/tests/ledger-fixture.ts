@@ -159,3 +159,26 @@ export function grantSyntheticCredits(db: LedgerDb, input: { userId: string; gra
     idempotencyKey: input.idempotencyKey ?? "grant-synthetic-" + input.sourceRef, payload: { grantSourceId: input.grantSourceId, sourceRef: input.sourceRef, units: input.units },
   }, tx => appendGrantEntry(tx, { grantSourceId: input.grantSourceId, sourceRef: input.sourceRef, units: input.units }).then(() => undefined));
 }
+
+/**
+ * Test-only corruption helpers for the S8 checker tests. Since migration 0013 every ledger trigger is ENABLE ALWAYS, so a superuser's
+ * `SET LOCAL session_replication_role = replica` no longer bypasses the guards (that is the point of 0013). A fixture that must commit a
+ * deliberately inconsistent row now disables every trigger of the ledger tables (internal foreign-key triggers included, as replica mode did)
+ * inside ITS OWN transaction and restores them ALWAYS before it commits. Disposable synthetic databases only.
+ */
+export async function disableLedgerTriggers(client: { query(text: string): Promise<unknown> }) {
+  await client.query(`DO $f$ DECLARE r record; BEGIN
+    FOR r IN SELECT c.oid::regclass::text AS t FROM pg_class c WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND c.relkind = 'r' LOOP
+      EXECUTE format('ALTER TABLE %s DISABLE TRIGGER ALL', r.t);
+    END LOOP; END $f$`);
+}
+export async function restoreLedgerTriggers(client: { query(text: string): Promise<unknown> }) {
+  await client.query(`DO $f$ DECLARE r record; BEGIN
+    FOR r IN SELECT c.oid::regclass::text AS t FROM pg_class c WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND c.relkind = 'r' LOOP
+      EXECUTE format('ALTER TABLE %s ENABLE TRIGGER ALL', r.t);
+    END LOOP;
+    FOR r IN SELECT c.oid::regclass::text AS t, g.tgname::text AS n FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid
+             WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND NOT g.tgisinternal LOOP
+      EXECUTE format('ALTER TABLE %s ENABLE ALWAYS TRIGGER %I', r.t, r.n);
+    END LOOP; END $f$`);
+}
