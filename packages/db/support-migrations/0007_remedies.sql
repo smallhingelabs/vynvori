@@ -363,8 +363,9 @@ BEGIN
 END
 $fn$;
 
--- Records one approval or withdrawal and returns its sequence number; idempotent on approval_id. Serialised by a table lock on the
--- approvals table (a loser of a collision fails loudly and the operator retries; nothing is silently reordered). Run in autocommit.
+-- Records one approval or withdrawal and returns its sequence number; idempotent on approval_id. No lock is taken: the unique sequence
+-- number and the chain check serialise concurrent decisions, and a loser fails loudly (unique_violation or check_violation) so the
+-- operator retries; nothing is silently reordered. Run in autocommit.
 CREATE FUNCTION vynvori_support.support_remedy_terms_decide(p_approval_id uuid, p_terms_version text, p_action text, p_actor_ref text, p_reason_code text)
 RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
@@ -374,7 +375,6 @@ BEGIN
   IF p_approval_id IS NULL OR p_terms_version IS NULL OR p_action IS NULL OR p_actor_ref IS NULL OR p_reason_code IS NULL OR p_action NOT IN ('approve','withdraw') THEN
     RAISE EXCEPTION 'every argument is required and the action is approve or withdraw' USING ERRCODE = 'invalid_parameter_value';
   END IF;
-  LOCK TABLE vynvori_support.remedy_terms_approvals IN SHARE ROW EXCLUSIVE MODE;
   SELECT * INTO v_existing FROM vynvori_support.remedy_terms_approvals a WHERE a.approval_id = p_approval_id;
   IF FOUND THEN
     IF v_existing.terms_version = p_terms_version AND v_existing.action = p_action AND v_existing.approved_by = p_actor_ref AND v_existing.reason_code = p_reason_code THEN

@@ -368,7 +368,7 @@ const AmountsSchema = z.object({ heldUnits: z.number().int().min(0).max(Number.M
  * Owner-scoped. Shows ONLY the case id, a two-value status, and the held, settled and released credit amounts of the owner's reservations for the case's
  * operation. No staff id, grant, evidence reference, proposal, outcome name, vendor cost or other customer's data can appear: the object is
  * built from named fields, never from a row spread. An absent case, another owner's case and a non-hold case are the same NOT_FOUND. A closed case whose
- * hold is still held is shown as `open` (a case can be closed by one person through the plain transition command without resolving the hold).
+ * hold is still held is shown as `open` (defensive: since support 0007 the plain transition command refuses to close a provider_unknown case).
  */
 export async function customerHoldView(db: Pool, amounts: OwnerHoldAmountsPort, ownerProfileId: string, caseId: string): Promise<{ readonly ok: true; readonly view: CustomerHoldView } | ReconciliationFailure> {
   const owner = UuidSchema.safeParse(ownerProfileId), id = UuidSchema.safeParse(caseId);
