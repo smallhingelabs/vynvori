@@ -254,3 +254,16 @@ if (failure) throw failure;
   if (s6Failure) throw s6Failure;
   assert.ok(facts.filter(f => f.name.startsWith("s6.")).length >= 14, "every S6 fact ran");
 }
+
+// 7. M4 S9 (ADR-0030 D8). Append-only section granted by Root on 2026-12-06 under the founder's delegated go. Signed hints and
+//    the service-read routes in-process on the same disposable database: real events through the real subscriber to a loopback
+//    stub, the read and changed-orders routes on the real container, and the exact cursor. Test-only keys; every fact is asserted.
+{
+  let s9Failure;
+  try { await exec("p8-s9-events.cjs"); } catch (error) { s9Failure = error; }
+  await fs.writeFile(path.join(evidence, "runtime.log"), log);
+  await fs.writeFile(path.join(evidence, "facts.json"), JSON.stringify(facts, null, 1));
+  console.log(`S9 facts recorded: ${facts.filter(f => f.name.startsWith("s9.")).length}`);
+  if (s9Failure) throw s9Failure;
+  assert.ok(facts.filter(f => f.name.startsWith("s9.")).length >= 9, "every S9 fact ran");
+}

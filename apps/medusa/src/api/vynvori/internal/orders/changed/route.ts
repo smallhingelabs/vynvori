@@ -1,7 +1,7 @@
 /**
  * M4 S9 changed-orders route (ADR-0030 S9): POST /vynvori/internal/orders/changed with body
  * {"afterUpdatedAt": ISO or "", "afterId": "order_..." or "", "limit": "1".."500"}. Returns only order ids and their update
- * times, ordered by (updated_at, id), strictly after the cursor. Same service proof and refusals as the read route.
+ * last-activity times, ordered by (activity millisecond, id), strictly after the cursor. Same service proof and refusals as the read route.
  * The page size is the caller's configured value (M4_RECONCILE_PAGE_SIZE); this route only bounds it.
  */
 import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http";
@@ -25,11 +25,25 @@ type Knex = { raw(sql: string, bindings: readonly unknown[]): Promise<{ rows: un
  * truncated to milliseconds, with the id as the tie-break, makes the page order and the cursor exact: no row is skipped and no
  * row is returned again (a microsecond comparison would re-return the cursor's own row and stall the reconciler).
  */
-const PAGE_ORDER = `ORDER BY date_trunc('milliseconds', updated_at) ASC, id ASC LIMIT ?`;
-/** Knex positional bindings (`?`). First page: no cursor. Later pages: strictly after (millisecond, id). */
-export const CHANGED_FIRST_SQL = `SELECT id, date_trunc('milliseconds', updated_at) AS updated_ms FROM "order" WHERE deleted_at IS NULL ${PAGE_ORDER}`;
-export const CHANGED_AFTER_SQL = `SELECT id, date_trunc('milliseconds', updated_at) AS updated_ms FROM "order"
-  WHERE deleted_at IS NULL AND (date_trunc('milliseconds', updated_at), id) > (?::timestamptz, ?::text) ${PAGE_ORDER}`;
+/**
+ * An order's last ACTIVITY, not just its row's updated_at: harness fact s9.capture_moves_order_updated_at showed that a capture
+ * after placement leaves order.updated_at unchanged, so a pull keyed on the order row alone would never see a late capture whose
+ * push hint was lost. Activity is the latest of the order row, its live payments' rows, and their captures and refunds (Medusa
+ * 2.23.1 tables, pinned by the S9 harness probe; recheck at every Medusa upgrade, ADR-0030 S9 addendum).
+ */
+const ACTIVITY = `WITH activity AS (
+  SELECT o.id, date_trunc('milliseconds', GREATEST(o.updated_at, COALESCE((
+    SELECT max(GREATEST(p.updated_at, COALESCE(c.last_at, p.updated_at), COALESCE(r.last_at, p.updated_at)))
+    FROM order_payment_collection opc
+    JOIN payment p ON p.payment_collection_id = opc.payment_collection_id AND p.deleted_at IS NULL
+    LEFT JOIN LATERAL (SELECT max(created_at) AS last_at FROM capture WHERE payment_id = p.id AND deleted_at IS NULL) c ON true
+    LEFT JOIN LATERAL (SELECT max(created_at) AS last_at FROM refund WHERE payment_id = p.id AND deleted_at IS NULL) r ON true
+    WHERE opc.order_id = o.id AND opc.deleted_at IS NULL), o.updated_at))) AS updated_ms
+  FROM "order" o WHERE o.deleted_at IS NULL)`;
+const PAGE_ORDER = "ORDER BY updated_ms ASC, id ASC LIMIT ?";
+/** Knex positional bindings (`?`). First page: no cursor. Later pages: strictly after (activity millisecond, id). */
+export const CHANGED_FIRST_SQL = `${ACTIVITY} SELECT id, updated_ms FROM activity ${PAGE_ORDER}`;
+export const CHANGED_AFTER_SQL = `${ACTIVITY} SELECT id, updated_ms FROM activity WHERE (updated_ms, id) > (?::timestamptz, ?::text) ${PAGE_ORDER}`;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 export async function POST(req: MedusaRequest, res: MedusaResponse) {

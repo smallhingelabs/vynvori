@@ -169,15 +169,17 @@ test("changed route: proof-bound cursor and page size, ids and times only, exact
     assert.equal(ok.status, 200);
     assert.deepEqual(ok.body, { orders: [{ orderId: "order_1", updatedAt: "2026-12-06T10:00:00.001Z" }, { orderId: "order_2", updatedAt: "2026-12-06T10:00:00.002Z" }], hasMore: true });
     assert.deepEqual(calls[0]!.bindings, ["2026-12-06T09:00:00.000Z", "order_0", 3], "take + 1 to learn hasMore");
-    assert.match(calls[0]!.sql, /\(date_trunc\('milliseconds', updated_at\), id\) > \(\?::timestamptz, \?::text\)/);
+    assert.match(calls[0]!.sql, /\(updated_ms, id\) > \(\?::timestamptz, \?::text\)/);
+    assert.match(calls[0]!.sql, /date_trunc\('milliseconds', GREATEST\(o\.updated_at/, "activity includes payments, captures and refunds");
+    for (const table of ["order_payment_collection", "payment", "capture", "refund"]) assert.match(calls[0]!.sql, new RegExp(`\\b${table}\\b`));
     assert.doesNotMatch(calls[0]!.sql, /\$\d/, "knex raw binds with ?, never $n");
-    assert.match(calls[0]!.sql, /ORDER BY date_trunc\('milliseconds', updated_at\) ASC, id ASC/);
-    assert.match(calls[0]!.sql, /deleted_at IS NULL/);
+    assert.match(calls[0]!.sql, /ORDER BY updated_ms ASC, id ASC LIMIT \?$/);
+    assert.match(calls[0]!.sql, /o\.deleted_at IS NULL/);
     assert.doesNotMatch(calls[0]!.sql, /\b(INSERT|UPDATE|DELETE|TRUNCATE)\b/i, "read-only");
     const first = { afterUpdatedAt: "", afterId: "", limit: "2" };
     assert.equal((await call(changedOrders, { url, body: first, headers: { "x-vynvori-service": service.sign(url, first) }, scope })).status, 200);
     assert.deepEqual(calls[1]!.bindings, [3], "the first page has no cursor");
-    assert.doesNotMatch(calls[1]!.sql, /::timestamptz/);
+    assert.doesNotMatch(calls[1]!.sql, /\?::timestamptz/);
     const before = calls.length;
     for (const bad of [{ ...body, limit: "0" }, { ...body, limit: "501" }, { ...body, afterId: "" }, { afterUpdatedAt: "", afterId: "order_1", limit: "2" }, { ...body, afterUpdatedAt: "2026-12-06" }, { ...body, extra: "x" }]) {
       let status = 404;
