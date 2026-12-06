@@ -4,7 +4,7 @@
  * exactly the expected shape is unavailable, never repaired. The total the customer confirms at checkout is the summary's own
  * `totalMinor` after delivery is set (S11c), so nothing on the page can confirm a total Medusa did not give.
  */
-import type { Bag } from "./cart-model";
+import type { Bag, Tender } from "./cart-model";
 
 export type CartSummary = Readonly<{
   currencyCode: string; itemTotalMinor: number; shippingTotalMinor: number; taxTotalMinor: number; totalMinor: number;
@@ -21,7 +21,7 @@ const CART_ID = /^cart_[A-Za-z0-9]{1,64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const OPTION_ID = /^so_[A-Za-z0-9]{1,64}$/;
 /** C0, DEL and C1 controls, zero-width and bidi-override characters, and the BOM (the server refuses them too). */
-const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁠-⁤⁦-⁩﻿]/;
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
 
 /** `{ cart: { cartId } }` from creating a cart. */
 export function createdCartId(answer: Readonly<{ status: number; body: unknown }> | null): string | null {
@@ -115,13 +115,29 @@ export function paymentBody(form: DeliveryForm, shippingOptionId: string, tender
 export type FlowPhase =
   | Readonly<{ kind: "idle" }>
   | Readonly<{ kind: "syncing" }>
-  | Readonly<{ kind: "delivery"; options: readonly DeliveryOption[]; currencyCode: string; summary: CartSummary }>
-  | Readonly<{ kind: "saving_delivery"; options: readonly DeliveryOption[]; currencyCode: string; summary: CartSummary }>
-  | Readonly<{ kind: "confirm"; summary: CartSummary; optionId: string }>
+  | Readonly<{ kind: "delivery"; signature: string; options: readonly DeliveryOption[]; currencyCode: string; summary: CartSummary }>
+  | Readonly<{ kind: "saving_delivery"; signature: string; options: readonly DeliveryOption[]; currencyCode: string; summary: CartSummary }>
+  /** `tender` is the one the payment session was opened for; payment uses it, and a different choice goes back to delivery. */
+  | Readonly<{ kind: "confirm"; signature: string; options: readonly DeliveryOption[]; currencyCode: string; summary: CartSummary; optionId: string; tender: string }>
   | Readonly<{ kind: "failed"; code: string }>;
+
+/**
+ * What a server phase was made for: the cart and exactly these quotes. A phase whose signature no longer matches the bag (another
+ * tab changed it, a line was added) is stale and is never shown or paid from (react review HIGH-1).
+ */
+export const bagSignature = (bag: Bag) => `${bag.cartId ?? ""}|${bag.lines.map(line => line.quote.quoteId).sort().join(",")}`;
 
 /** `COMMERCE_X` from an error body, else UNAVAILABLE. No answer at all is UNAVAILABLE too (nothing is assumed to have happened). */
 export function failureCode(answer: Readonly<{ status: number; body: unknown }> | null): string {
   const code = record(record(answer?.body)?.error)?.code;
   return typeof code === "string" && /^COMMERCE_[A-Z_]{1,64}$/.test(code) ? code.slice("COMMERCE_".length) : "UNAVAILABLE";
+}
+
+/** The phase as it may be used now: stale server phases fall back (bag changed -> idle; tender changed after confirm -> delivery). */
+export function effectivePhase(phase: FlowPhase, bag: Bag, tender: Tender | null): FlowPhase {
+  if (phase.kind !== "delivery" && phase.kind !== "saving_delivery" && phase.kind !== "confirm") return phase;
+  if (phase.signature !== bagSignature(bag)) return { kind: "idle" };
+  if (phase.kind === "confirm" && phase.tender !== tender)
+    return { kind: "delivery", signature: phase.signature, options: phase.options, currencyCode: phase.currencyCode, summary: phase.summary };
+  return phase;
 }

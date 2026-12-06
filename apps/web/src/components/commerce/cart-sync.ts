@@ -4,7 +4,7 @@
  */
 import { addItem, createCart, newKey, preparePayment, readCart, readCartOrder, readShippingOptions } from "../../lib/commerce/cart-client";
 import {
-  addedLineId, cartAgainstBag, createdCartId, deliveryOptionsFrom, failureCode, summaryFrom, summaryMatchesBag, type FlowPhase,
+  addedLineId, bagSignature, cartAgainstBag, createdCartId, deliveryOptionsFrom, failureCode, summaryFrom, summaryMatchesBag, type FlowPhase,
 } from "./cart-flow";
 import type { Bag } from "./cart-model";
 
@@ -31,9 +31,10 @@ export async function syncCart(start: Bag, calls: CartCalls, keys: Keys, onBag: 
     let cartId = current.cartId;
     if (!cartId) {
       const answer = await calls.createCart(keyFor(keys, calls, "create"));
+      // The key is kept only while there was no answer at all; any answer is definite for this key (review M3).
+      if (answer !== null) keys.delete("create");
       cartId = createdCartId(answer);
       if (!cartId) return { phase: failed(answer) };
-      keys.delete("create");
       current = { ...current, cartId, lines: current.lines.map(line => ({ ...line, lineId: null })) };
       onBag(current);
     }
@@ -52,9 +53,9 @@ export async function syncCart(start: Bag, calls: CartCalls, keys: Keys, onBag: 
     for (const quoteId of add) {
       const action = `add:${cartId}:${quoteId}`;
       const answer = await calls.addItem(cartId, quoteId, keyFor(keys, calls, action));
+      if (answer !== null) keys.delete(action);
       const lineId = addedLineId(answer, cartId, quoteId);
       if (!lineId) return { phase: failed(answer) };
-      keys.delete(action);
       current = { ...current, lines: current.lines.map(line => (line.quote.quoteId === quoteId ? { ...line, lineId } : line)) };
       onBag(current);
     }
@@ -68,7 +69,7 @@ export async function syncCart(start: Bag, calls: CartCalls, keys: Keys, onBag: 
     const options = deliveryOptionsFrom(listed);
     if (!options) return { phase: failed(listed) };
     if (options.currencyCode !== summary.currencyCode) return { phase: { kind: "failed", code: "UNAVAILABLE" } };
-    return { phase: { kind: "delivery", options: options.options, currencyCode: options.currencyCode, summary } };
+    return { phase: { kind: "delivery", signature: bagSignature(current), options: options.options, currencyCode: options.currencyCode, summary } };
   }
   return { phase: { kind: "failed", code: "UNAVAILABLE" } };
 }
@@ -77,16 +78,22 @@ export async function syncCart(start: Bag, calls: CartCalls, keys: Keys, onBag: 
  * Sets delivery and opens the payment session (one server step), then reads the totals back. Only a summary that is still exactly
  * the bag reaches `confirm`; its total is what the customer then confirms (S11c re-checks it under the completion lock).
  */
-export async function saveDelivery(bag: Bag, body: Readonly<Record<string, string>>, calls: CartCalls): Promise<FlowPhase> {
+export async function saveDelivery(
+  bag: Bag, body: Readonly<Record<string, string>>, calls: CartCalls, keys: Keys,
+  from: Readonly<{ options: readonly import("./cart-flow").DeliveryOption[]; currencyCode: string }>,
+): Promise<FlowPhase> {
   const cartId = bag.cartId;
   if (!cartId) return { kind: "failed", code: "UNAVAILABLE" };
-  // A new key per press: each press sets delivery and replaces the payment session for this choice.
-  const answer = await calls.preparePayment(cartId, body, calls.newKey());
+  // One key per exact choice, kept while there was no answer, so a retry after a lost answer replays instead of opening a second
+  // payment session (security review M1). A different choice, or a retry after a definite answer, gets a new key.
+  const action = `pay:${cartId}:${JSON.stringify(Object.entries(body).sort())}`;
+  const answer = await calls.preparePayment(cartId, body, keyFor(keys, calls, action));
+  if (answer !== null) keys.delete(action);
   if (answer?.status !== 200) return failed(answer);
   const read = await calls.readCart(cartId);
   const summary = summaryFrom(read, cartId);
   if (!summary) return failed(read);
   if (!summaryMatchesBag(bag, summary)) return { kind: "failed", code: "UNAVAILABLE" };
-  return { kind: "confirm", summary, optionId: body.shippingOptionId! };
+  return { kind: "confirm", signature: bagSignature(bag), options: from.options, currencyCode: from.currencyCode, summary, optionId: body.shippingOptionId!, tender: body.tender! };
 }
 

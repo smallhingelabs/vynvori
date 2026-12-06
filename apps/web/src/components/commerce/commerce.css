@@ -12,8 +12,10 @@
 .bag-sum .button[aria-disabled="true"] { opacity:.55; cursor:not-allowed; }
 /* M4 S11b-2 delivery step. */
 .bag-delivery { display:grid; gap:12px; margin-top:8px; }
-.bag-delivery fieldset { margin:0; padding:0; border:0; display:grid; gap:10px; } .bag-delivery legend { padding:0; margin-bottom:6px; }
+.bag-delivery fieldset { margin:0; padding:0; border:0; display:grid; gap:10px; min-width:0; } .bag-delivery legend { padding:0; margin-bottom:6px; }
 .bag-field { display:grid; gap:4px; } .bag-field input { min-height:44px; padding:8px 10px; border:1px solid currentColor; background:transparent; color:inherit; font:inherit; }
-.bag-field input[aria-invalid="true"] { outline:2px solid currentColor; outline-offset:1px; }
+.bag-field input[aria-invalid="true"] { border-width:3px; }
+.bag-field input:focus-visible { outline:3px solid currentColor; outline-offset:2px; }
+.bag-delivery [tabindex="-1"]:focus { outline:none; }
 .bag-option { display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-height:44px; }
-.bag-delivery .button[aria-disabled="true"] { opacity:.55; cursor:not-allowed; }
+.bag-delivery .button[aria-disabled="true"] { opacity:.6; cursor:not-allowed; }

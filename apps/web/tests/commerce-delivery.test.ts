@@ -8,6 +8,7 @@ import {
   addedLineId, cartAgainstBag, createdCartId, deliveryOptionsFrom, EMPTY_FORM, failureCode, formProblems, paymentBody, summaryFrom, summaryMatchesBag, type CartSummary,
 } from "../src/components/commerce/cart-flow";
 import { saveDelivery, syncCart, type CartCalls } from "../src/components/commerce/cart-sync";
+import { bagSignature } from "../src/components/commerce/cart-flow";
 
 // M4 S11b-2 (ADR-0030 D15). The bag becomes the owner's server cart and its delivery is set; every figure shown is the server's.
 // SYNTHETIC ids and amounts only.
@@ -185,12 +186,40 @@ test("save delivery: the total to confirm is the summary read after delivery was
   await syncCart(bagOf(null, line(Q1)), server.calls, new Map(), bag => bags.push(bag));
   const bag = bags.at(-1)!;
   const body = { tender: "card", shippingOptionId: "so_SYNFLAT" };
-  const phase = await saveDelivery(bag, body, server.calls);
+  const from = { options: OPTIONS.shipping.options, currencyCode: "usd" };
+  const phase = await saveDelivery(bag, body, server.calls, new Map(), from);
   assert.equal(phase.kind, "confirm");
   assert.equal(phase.kind === "confirm" && phase.summary.totalMinor, 3600, "2900 + 700 from the server");
-  assert.deepEqual((await saveDelivery(bag, body, { ...server.calls, preparePayment: () => ok(422, { error: { code: "COMMERCE_STEP_REFUSED" } }) })), { kind: "failed", code: "STEP_REFUSED" });
+  assert.equal(phase.kind === "confirm" && phase.tender, "card", "the tender the session was opened for");
+  assert.equal(phase.kind === "confirm" && phase.signature, bagSignature(bag));
+  assert.deepEqual((await saveDelivery(bag, body, { ...server.calls, preparePayment: () => ok(422, { error: { code: "COMMERCE_STEP_REFUSED" } }) }, new Map(), from)), { kind: "failed", code: "STEP_REFUSED" });
   server.carts.get(bag.cartId!)!.lines.push({ lineId: "cali_X", quoteId: null });
-  assert.deepEqual(await saveDelivery(bag, body, server.calls), { kind: "failed", code: "UNAVAILABLE" }, "a cart that stopped matching the bag is never confirmed");
+  assert.deepEqual(await saveDelivery(bag, body, server.calls, new Map(), from), { kind: "failed", code: "UNAVAILABLE" }, "a cart that stopped matching the bag is never confirmed");
+});
+
+test("save delivery: no answer keeps the key for that exact choice; a retry replays it; any answer frees it (security review M1)", async () => {
+  const server = fakeServer(), bags: Bag[] = [], used: string[] = [];
+  await syncCart(bagOf(null, line(Q1)), server.calls, new Map(), bag => bags.push(bag));
+  let drop = true;
+  const calls: CartCalls = { ...server.calls, async preparePayment(cartId, body, key) { used.push(key); if (drop) { drop = false; return null; } return server.calls.preparePayment(cartId, body, key); } };
+  const keys = new Map<string, string>(), from = { options: OPTIONS.shipping.options, currencyCode: "usd" };
+  const body = { tender: "card", shippingOptionId: "so_SYNFLAT" };
+  assert.deepEqual(await saveDelivery(bags.at(-1)!, body, calls, keys, from), { kind: "failed", code: "UNAVAILABLE" });
+  assert.equal((await saveDelivery(bags.at(-1)!, body, calls, keys, from)).kind, "confirm");
+  assert.equal(used[0], used[1], "the lost answer's key is reused");
+  assert.equal(keys.size, 0, "a definite answer frees it");
+  await saveDelivery(bags.at(-1)!, body, calls, keys, from);
+  assert.notEqual(used[2], used[1], "a new press after a definite answer gets a new key");
+});
+
+test("effective phase: a server phase is used only for its bag and tender (react review HIGH-1)", async () => {
+  const { effectivePhase } = await import("../src/components/commerce/cart-flow");
+  const bag = bagOf("cart_SYN1", line(Q1)), summary = summaryFrom({ status: 200, body: summaryBody("cart_SYN1", [{ lineId: "cali_1", quoteId: Q1 }]) }, "cart_SYN1")!;
+  const confirm = { kind: "confirm" as const, signature: bagSignature(bag), options: [], currencyCode: "usd", summary, optionId: "so_SYNFLAT", tender: "card" };
+  assert.equal(effectivePhase(confirm, bag, "card"), confirm);
+  assert.equal(effectivePhase(confirm, bag, "ctokens").kind, "delivery", "another tender goes back to delivery");
+  assert.deepEqual(effectivePhase(confirm, bagOf("cart_SYN1", line(Q1), line(Q2)), "card"), { kind: "idle" }, "another bag starts over");
+  assert.deepEqual(effectivePhase(confirm, bagOf("cart_SYN2", line(Q1)), "card"), { kind: "idle" }, "another cart starts over");
 });
 
 // ---- rendering ----------------------------------------------------------------------------------------------------------------
@@ -203,9 +232,9 @@ const { CartStateView } = await import(${JSON.stringify(path.join(web, "src/comp
 const { EMPTY_FORM } = await import(${JSON.stringify(path.join(web, "src/components/commerce/cart-flow.ts"))});
 const { panels, view } = JSON.parse(process.argv[1]);
 const noop = () => {};
-const flowOf = ([phase, showProblems, optionId]) => ({ phase, form: EMPTY_FORM, optionId, showProblems, start: noop, setField: noop, setOption: noop, saveDelivery: noop, changeDelivery: noop });
+const flowOf = ([phase, showProblems, optionId, tenderMissing = false]) => ({ phase, form: EMPTY_FORM, optionId, showProblems, tenderMissing, start: noop, setField: noop, setOption: noop, saveDelivery: noop, changeDelivery: noop });
 process.stdout.write(JSON.stringify({
-  panels: panels.map(([flow, tenderChosen]) => renderToStaticMarkup(createElement(DeliveryPanel, { flow: flowOf(flow), tenderChosen }))),
+  panels: panels.map(([flow, locked]) => renderToStaticMarkup(createElement(DeliveryPanel, { flow: flowOf(flow), locked }))),
   view: renderToStaticMarkup(createElement(CartStateView, { state: view.state, tender: "card", flow: flowOf(view.flow) })),
 }));
 `;
@@ -213,23 +242,34 @@ const text = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/&#x27;/g, 
 
 test("DeliveryPanel and Summary: each phase says what happens; problems are announced; figures come from the server summary", () => {
   const summary = { currencyCode: "usd", itemTotalMinor: 2900, shippingTotalMinor: 700, taxTotalMinor: 0, totalMinor: 3600, lines: [{ lineId: "cali_1", quoteId: Q1 }] };
-  const delivery = { kind: "delivery", options: OPTIONS.shipping.options, currencyCode: "usd", summary };
+  const delivery = { kind: "delivery", signature: `cart_SYN1|${Q1}`, options: OPTIONS.shipping.options, currencyCode: "usd", summary };
+  const confirmed = { ...delivery, kind: "confirm", optionId: "so_SYNFLAT", tender: "card" };
   const ready = { kind: "ready", lines: [line(Q1)], subtotal: { amountMinor: 2900, currency: "usd" }, sandbox: true, tenders: ["card"], checkout: "allowed" };
   const out = JSON.parse(execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", RENDER, JSON.stringify({
-    panels: [[[{ kind: "idle" }, false, null], true], [[{ kind: "syncing" }, false, null], true], [[{ kind: "failed", code: "QUOTE_EXPIRED" }, false, null], true],
-      [[delivery, true, null], false], [[{ ...delivery, options: [] }, false, null], true], [[{ kind: "confirm", summary, optionId: "so_SYNFLAT" }, false, "so_SYNFLAT"], true]],
-    view: { state: ready, flow: [{ kind: "confirm", summary, optionId: "so_SYNFLAT" }, false, "so_SYNFLAT"] },
+    panels: [[[{ kind: "idle" }, false, null], false], [[{ kind: "syncing" }, false, null], false], [[{ kind: "failed", code: "QUOTE_EXPIRED" }, false, null], false],
+      [[delivery, true, null, true], false], [[{ ...delivery, options: [] }, false, null], false], [[confirmed, false, "so_SYNFLAT"], false],
+      [[confirmed, false, "so_SYNFLAT"], true], [[{ kind: "failed", code: "AUTH_REQUIRED" }, false, null], false]],
+    view: { state: ready, flow: [confirmed, false, "so_SYNFLAT"] },
   })], { cwd: web, env: { ...process.env, NODE_OPTIONS: "" }, encoding: "utf8" })) as { panels: string[]; view: string };
-  const [idle, syncing, failed, problems, none, confirm] = out.panels as [string, string, string, string, string, string];
+  const [idle, syncing, failed, problems, none, confirm, lockedConfirm, signIn] = out.panels as string[] as [string, string, string, string, string, string, string, string];
   assert.match(text(idle), /Continue to delivery/);
-  assert.match(syncing, /aria-busy="true"/); assert.match(syncing, /role="status"/);
+  assert.match(syncing, /<p class="sr-only" role="status">Preparing your order\.<\/p>/, "one status region announces progress");
+  assert.match(idle, /<p class="sr-only" role="status"><\/p>/, "the status region is present (empty) before anything happens");
   assert.match(failed, /role="alert"/); assert.match(text(failed), /price in your bag has expired/); assert.match(text(failed), /Try again/);
   assert.match(problems, /<label for="delivery-firstName">First name<\/label>/, "every input has its label");
   assert.match(problems, /aria-invalid="true" aria-describedby="delivery-firstName-problem"/);
+  assert.match(text(problems), /Enter your first name\./); assert.match(text(problems), /Enter your two-letter country code\./);
+  assert.match(problems, /aria-describedby="delivery-countryCode-problem delivery-country-hint"/);
   assert.match(text(problems), /Choose a delivery option\./); assert.match(text(problems), /SYNTHETIC flat, \$7\.00/);
-  assert.match(text(problems), /Choose how to pay above/); assert.match(problems, /type="submit" class="[^"]*" aria-disabled="true"/);
+  assert.match(problems, /<label for="delivery-option-so_SYNFLAT">/, "each option is labelled");
+  assert.match(text(problems), /A payment method is needed before delivery can be saved/, "a blocked submit says why");
+  assert.match(problems, /type="tel"/); assert.match(problems, /maxLength="2"/);
+  assert.match(problems, /aria-describedby="delivery-tender-note">Save delivery<\/button>/);
   assert.match(text(none), /No delivery option is available/); assert.match(none, /aria-disabled="true"/);
-  assert.match(text(confirm), /Delivery is set/); assert.match(text(confirm), /Change delivery/);
+  assert.match(text(confirm), /Delivery is set\. Total \$36\.00\. Check it, then pay\./); assert.match(text(confirm), /Change delivery/);
+  assert.match(confirm, /tabindex="-1"/i, "the confirmation can take focus");
+  assert.doesNotMatch(text(lockedConfirm), /Change delivery/, "no change while a payment is in progress (react review HIGH-2)");
+  assert.match(signIn, /href="\/account"/, "sign-in failures link to the account page");
   const view = text(out.view);
   assert.match(view, /Subtotal \$29\.00 Delivery \$7\.00 Duties and taxes \$0\.00 Total \$36\.00/, "every row is the server summary's");
   assert.doesNotMatch(view, /not set yet/, "no slot once delivery is set");

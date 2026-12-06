@@ -1,6 +1,6 @@
 "use client";
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Tee } from "@/components/home/tee";
 import { Button } from "@/components/ui/button";
 import {
@@ -77,7 +77,7 @@ function Summary({ state, onTender, tender, payment, flow = null }: { state: Car
         {ready.tenders.map(option => <label key={option}><input type="radio" name="tender" value={option} checked={chosen === option} onChange={() => onTender(option)} /> {TENDER_LABEL[option]}</label>)}
       </fieldset>
       : <p className="meta bag-note">Pay with: <Slot>payment methods</Slot></p>}
-    {ready && ready.checkout === "allowed" && flow && <DeliveryPanel flow={flow} tenderChosen={chosen !== null} />}
+    {ready && ready.checkout === "allowed" && flow && <DeliveryPanel flow={flow} locked={pending} />}
     {payment && <PaymentPanel phase={payment.phase} onCheckAgain={payment.checkAgain} />}
     {/* aria-disabled, not disabled: the button stays in the tab order and announces why it does nothing. */}
     {live && payment.phase.kind === "ctokens_ready"
@@ -143,13 +143,14 @@ export function CartView({ capabilities, storefrontId }: { capabilities: CartCap
   const [tender, setTender] = useState<Tender | null>(null);
   const [now, setNow] = useState(0);
   useEffect(() => {
-    const load = () => {
+    const load = (again: boolean) => {
       let stored: string | null = null;
-      try { stored = window.sessionStorage.getItem(BAG_STORAGE_KEY); } catch { /* storage blocked: an empty bag */ }
+      try { stored = window.sessionStorage.getItem(BAG_STORAGE_KEY); }
+      catch { if (again) { setNow(Date.now()); return; } /* storage blocked: an empty bag, and a later re-read keeps the bag in hand (react review M4) */ }
       setBag(parseBag(stored, storefrontId)); setNow(Date.now());
     };
-    const onVisible = () => { if (document.visibilityState === "visible") load(); };
-    load();
+    const onVisible = () => { if (document.visibilityState === "visible") load(true); };
+    load(false);
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, [storefrontId]);
@@ -171,15 +172,20 @@ export function CartView({ capabilities, storefrontId }: { capabilities: CartCap
   // M4 S11b-2: the server cart, its lines and its delivery come from the flow; a placed order only from the server's own answer.
   const [placed, setPlaced] = useState<string | null>(null);
   const onBag = useCallback((next: Bag) => setBag(next), []);
-  const flow = useCheckoutFlow({ bag: bag ?? EMPTY_BAG, tender: chosenTender, onBag, onPlaced: setPlaced });
+  // While a payment is in progress the delivery step cannot restart (react review HIGH-2); read through a ref, set after usePayment.
+  const paying = useRef(false);
+  const locked = useCallback(() => paying.current, []);
+  const flow = useCheckoutFlow({ bag: bag ?? EMPTY_BAG, tender: chosenTender, onBag, onPlaced: setPlaced, locked });
   // Payments P5b-1: payment starts only once delivery is set and the server's totals are read back (flow phase "confirm").
   const payment = usePayment({
     cartId: ready && flow.phase.kind === "confirm" ? bag!.cartId : null,
     quoteIds: ready ? ready.lines.map(line => line.quote.quoteId) : [],
     // M4 S11c: the confirmed total is the server cart summary's own total, read after delivery was set (S11b-2).
     total: ready && flow.phase.kind === "confirm" ? { amountMinor: flow.phase.summary.totalMinor, currency: flow.phase.summary.currencyCode } : null,
-    tender: ready && tender !== null && ready.tenders.includes(tender) ? tender : null,
+    // The tender the payment session was opened for (the flow falls back to delivery if the choice changes).
+    tender: ready && flow.phase.kind === "confirm" && ready.tenders.includes(flow.phase.tender as Tender) ? flow.phase.tender as Tender : null,
   });
+  paying.current = payment?.phase.kind === "paying" || payment?.phase.kind === "checking";
   if (!bag) return <section className="bag-page" aria-labelledby="bag-h" aria-busy="true">
     <div className="bag-head"><p className="meta">Bag</p><h1 className="display d2" id="bag-h">YOUR BAG.</h1><p className="lede">Reading your bag.</p></div>
   </section>;

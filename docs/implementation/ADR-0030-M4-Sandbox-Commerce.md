@@ -557,6 +557,10 @@ Second half of S11b (Root, 2026-12-06 18:35Z), plus the cart summary step Root a
   - The country is a two-letter code input, because no client-side country list is approved. Medusa refuses a country outside the region (STEP_REFUSED).
   - An orphan empty cart can remain if the create answer is lost and the page is reloaded, because the create key lives only in memory.
   - Delivery estimates stay unset (D15).
+- **Reviews (fresh context, 2026-12-06).**
+  - Security: M1, a payment key could be reused for a different address after an answer, was fixed (the key is the cart plus the sorted body, and is dropped once any answer arrives). L1, a confirm phase outliving a tender change, was fixed (the phase falls back to delivery). L2, `readCart` answers `summary: null` for any `CART_NOT_OPEN`, is accepted: the summary is display data and S11c re-checks the total. L3, an unescaped text-guard regex, was fixed.
+  - React: HIGH-1 (a phase used for another bag or tender) and HIGH-2 (stale closures in start and save) were fixed with a bag signature on every server phase and refs for the latest values. Unmounted updates, double submits and a lost bag on blocked storage were fixed. LOW notes left as they are.
+  - Accessibility: focus now moves to each new phase's heading and to the first problem on a blocked submit, a status region is always present, every field and radio has a label and its error or note by `aria-describedby`, and invalid fields get a thicker border, not colour alone.
 - **Root re-pins after merge:** `medusa-proof.ts`, `medusa-proof-core.ts`, `medusa-private.ts`, `customer-access.ts` (entry `summary`), and `scripts/security-smoke.mjs` if it is pinned.
 
 ## Resources
