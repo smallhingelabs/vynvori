@@ -26,6 +26,8 @@ const routes = [
   "../src/app/api/v1/commerce/carts/[id]/route.ts",
   "../src/app/api/v1/commerce/carts/[id]/items/route.ts",
   "../src/app/api/v1/commerce/carts/[id]/checkout/route.ts",
+  "../src/app/api/v1/commerce/carts/[id]/payment/route.ts",
+  "../src/app/api/v1/commerce/carts/[id]/ctokens-balance/route.ts",
   "../src/app/api/v1/commerce/orders/[id]/route.ts",
 ];
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -41,9 +43,9 @@ test("D14: closed by default, closed without the identity canary, closed in prod
 
 test("a closed runtime answers 503 COMMERCE_DISABLED on every route before reading any session", async () => {
   const handlers = createCommerceRuntime({}, defaultFlagDeps);
-  const ops = ["quote", "createCart", "readCart", "addItem", "checkout", "readOrder"] as const;
+  const ops = ["quote", "createCart", "readCart", "addItem", "preparePayment", "readCtokensBalance", "checkout", "readOrder"] as const;
   for (const op of ops) {
-    const method = op === "readCart" || op === "readOrder" ? "GET" : "POST";
+    const method = op === "readCart" || op === "readOrder" || op === "readCtokensBalance" ? "GET" : "POST";
     const response = await handlers[op](new Request("http://localhost/x", { method, headers: { cookie: "anything=1" }, ...(method === "POST" ? { body: "{}" } : {}) }), { id: "x" });
     assert.equal(response.status, 503, op);
     assert.equal(((await response.json()) as { error: { code: string } }).error.code, "COMMERCE_DISABLED", op);
@@ -112,11 +114,16 @@ test("quote config: null until every value is set and valid", () => {
 });
 
 type StepCall = { secret: string; userId: string; request: { step: string; publishableKey: string; cartId?: string; input?: Record<string, unknown> } };
-function fakeSessions(overrides: Partial<{ step: (call: StepCall) => Promise<Record<string, string>>; customer: (secret: string, req: { action: string; resourceId?: string }) => Promise<unknown> }> = {}) {
+function fakeSessions(overrides: Partial<{ step: (call: StepCall) => Promise<Record<string, unknown>>; customer: (secret: string, req: { action: string; resourceId?: string }) => Promise<unknown> }> = {}) {
   const calls: StepCall[] = [];
   const sessions = {
     async verify(secret: string) { if (secret !== "s1") throw new AuthSessionError("reauth_required"); return { userId: "00000000-0000-4000-8000-000000000001" }; },
-    async commerceStep(secret: string, userId: string, request: StepCall["request"]) { const call = { secret, userId, request }; calls.push(call); return (overrides.step ?? (async () => ({ cartId: "cart_1", lineId: "cali_1", orderId: "order_1" })))(call); },
+    async commerceStep(secret: string, userId: string, request: StepCall["request"]) {
+      const call = { secret, userId, request }; calls.push(call);
+      const fallback = async () => (request.step === "payment-session" ? { tender: request.input?.tender } : request.step === "ctokens-balance"
+        ? { ctokens: { totalCtokens: 100, balanceCtokens: 150, afterCtokens: 50, sufficient: true, withinCaps: true } } : { cartId: "cart_1", lineId: "cali_1", orderId: "order_1" });
+      return (overrides.step ?? fallback)(call);
+    },
     async customer(secret: string, req: { action: string; resourceId?: string }) {
       if (overrides.customer) return overrides.customer(secret, req);
       if (req.action === "read_cart") return { kind: "cart", cart: { id: req.resourceId } };
@@ -132,11 +139,13 @@ test("sessionBridge: steps carry the deploy brand's publishable key and the sess
   assert.deepEqual(await bridge.createCart("s1", { storefrontId: "vynvori", regionId: "reg_1" }, SIG), { cartId: "cart_1" });
   const address = { shippingOptionId: "so_1", firstName: "Syn", lastName: "Thetic", address1: "1 Synthetic St", city: "Synthetic", postalCode: "0000", countryCode: "au" };
   await bridge.setShipping("s1", "cart_1", { ...address, ...({ province: undefined } as object) }, SIG);
-  await bridge.createPaymentSession("s1", "cart_1", "pp_system_default", SIG);
+  assert.deepEqual(await bridge.createPaymentSession("s1", "cart_1", "sandbox", SIG), { tender: "sandbox" });
+  assert.deepEqual(await bridge.readCtokensBalance("s1", "cart_1", SIG), { totalCtokens: 100, balanceCtokens: 150, afterCtokens: 50, sufficient: true, withinCaps: true });
   assert.deepEqual(await bridge.complete("s1", "cart_1", { ownerUserId: "00000000-0000-4000-8000-000000000001", quotes: "[]" }, SIG), { orderId: "order_1" });
   assert.ok(calls.every(call => call.request.publishableKey === "pk_synthetic" && call.userId === "00000000-0000-4000-8000-000000000001"));
   assert.deepEqual(calls[1]?.request.input, address, "undefined optional fields are dropped");
-  assert.deepEqual(calls.map(call => call.request.step), ["create-cart", "shipping", "payment-session", "complete"]);
+  assert.deepEqual(calls[2]?.request.input, { tender: "sandbox" }, "only the tender goes to Medusa");
+  assert.deepEqual(calls.map(call => call.request.step), ["create-cart", "shipping", "payment-session", "ctokens-balance", "complete"]);
 });
 
 test("sessionBridge: failures map to the fixed bridge codes and nothing else leaves", async () => {

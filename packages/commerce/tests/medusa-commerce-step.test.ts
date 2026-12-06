@@ -78,3 +78,32 @@ test("a disabled client refuses every step without a request", async () => {
   const client = privateMedusaClient({ enabled: false, deployment: "local", origin: "http://127.0.0.1:1", projectId: "p", proofKeyId: "synthetic", proofKeys: keys }, async () => "x");
   await assert.rejects(client.commerceStep!({ identity, mapping, accessToken: "a", customerToken: "c", step: { step: "create-cart", publishableKey: PK, input: { storefrontId: "vynvori", regionId: "reg_SYN" } } }), refuses("UNAVAILABLE"));
 });
+
+test("Payments P5a: the payment-session answer must echo the tender, card alone carries a well-formed client secret, balance figures must add up", async () => {
+  const session = (tender: "card" | "ctokens" | "sandbox"): CommerceStepRequest => ({ step: "payment-session", publishableKey: PK, cartId: "cart_SYN1", input: { tender } });
+  const balance: CommerceStepRequest = { step: "ctokens-balance", publishableKey: PK, cartId: "cart_SYN1", input: {} };
+  const good = { totalCtokens: 3699, balanceCtokens: 5000, afterCtokens: 1301, sufficient: true, withinCaps: false };
+  const cases: [CommerceStepRequest, unknown, unknown][] = [
+    [session("card"), { cartId: "cart_SYN1", tender: "card", cardClientSecret: "pi_SYN1_secret_SYN2" }, { cartId: "cart_SYN1", tender: "card", cardClientSecret: "pi_SYN1_secret_SYN2" }],
+    [session("ctokens"), { cartId: "cart_SYN1", tender: "ctokens" }, { cartId: "cart_SYN1", tender: "ctokens" }],
+    [session("card"), { tender: "card" }, "UNAVAILABLE"],
+    [session("card"), { tender: "card", cardClientSecret: "sk_test_SYN" }, "UNAVAILABLE"],
+    [session("ctokens"), { tender: "ctokens", cardClientSecret: "pi_SYN1_secret_SYN2" }, "UNAVAILABLE"],
+    [session("ctokens"), { tender: "card", cardClientSecret: "pi_SYN1_secret_SYN2" }, "UNAVAILABLE"],
+    [balance, { ...good, balanceSecret: "dropped" }, { ctokens: good }],
+    [balance, { ...good, afterCtokens: 9 }, "UNAVAILABLE"],
+    [balance, { ...good, sufficient: false }, "UNAVAILABLE"],
+    [balance, { ...good, totalCtokens: 1.5 }, "UNAVAILABLE"],
+    [balance, { totalCtokens: 1 }, "UNAVAILABLE"],
+  ];
+  for (const [request, reply, expected] of cases) {
+    const f = await fixture((_req, res) => send(res, 200, reply));
+    try {
+      if (typeof expected === "string") await assert.rejects(f.run(request), refuses(expected), JSON.stringify(reply));
+      else assert.deepEqual(JSON.parse(JSON.stringify(await f.run(request))), expected, JSON.stringify(reply));
+      assert.deepEqual(Object.keys(f.seen[0]!.body).sort(), [...Object.keys(request.input), "authIdentityId", "customerId"].sort(), "the tender is the only step input");
+    } finally { await f.close(); }
+  }
+  const refused = await fixture((_req, res) => send(res, 422, { error: { code: "TENDER_UNAVAILABLE" } }));
+  try { await assert.rejects(refused.run(balance), refuses("TENDER_UNAVAILABLE")); } finally { await refused.close(); }
+});
