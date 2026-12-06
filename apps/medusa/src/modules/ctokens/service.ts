@@ -26,6 +26,12 @@ import type { RelicsClientError } from "./relics-errors";
 
 export const CTOKENS_IDENTIFIER = "ctokens";
 export const PAYMENT_DATA_KEY = "vynvori";
+/**
+ * The request key of the server-built session input. It is NOT the stored key: Medusa 2.23.1 deep-merges the request data
+ * with the provider's answer (P1 fact pay.session_data_deep_merge), so input under `vynvori` would leave its keys inside the
+ * stored payment data and break its strict parse at authorize (P5a harness fact). Under its own key it stays beside it.
+ */
+export const PAYMENT_INPUT_KEY = "vynvori_input";
 /** relics' current fixed rate: 100 ctokens per USD (D6). Any other rate closes the tender. */
 export const CTOKENS_PER_USD = 100;
 
@@ -80,10 +86,10 @@ export function toCtokens(amount: unknown): number | undefined {
 
 export function parseCtokensSessionInput(data: unknown): { sessionId: string; input: CtokensSessionInput } {
   if (!isRecord(data)) refuse("ctokens payment needs the server-built session input");
-  if (Object.keys(data).some(key => key !== "session_id" && key !== PAYMENT_DATA_KEY)) refuse("ctokens payment refuses request data it did not build");
+  if (Object.keys(data).some(key => key !== "session_id" && key !== PAYMENT_INPUT_KEY)) refuse("ctokens payment refuses request data it did not build");
   const sessionId = data.session_id;
   if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId)) refuse("ctokens payment needs a payment session id");
-  const input = data[PAYMENT_DATA_KEY];
+  const input = data[PAYMENT_INPUT_KEY];
   if (!isRecord(input) || Object.keys(input).sort().join(",") !== INPUT_KEYS || input.schemaVersion !== "payments-ctokens-input.v1") refuse("ctokens payment input has an unexpected shape");
   if (typeof input.brand !== "string" || !(PAYMENT_BRAND_IDS as readonly string[]).includes(input.brand)) refuse("ctokens payment refuses an unknown brand");
   if (typeof input.issuer !== "string" || typeof input.subject !== "string") refuse("ctokens payment input has an unexpected shape");

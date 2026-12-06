@@ -28,7 +28,7 @@ const input = (overrides: Params = {}) => ({ schemaVersion: "payments-ctokens-in
 // biome-ignore lint/suspicious/noExplicitAny: Medusa's provider return type is loose
 async function initiate(provider: CtokensProvider, overrides: Params = {}, amount: unknown = 36, currency = "usd", extra: Params = {}): Promise<any> {
   const sessionId = nextSession();
-  return provider.initiatePayment({ amount, currency_code: currency, data: { session_id: sessionId, vynvori: input(overrides), ...extra }, context: { idempotency_key: sessionId } });
+  return provider.initiatePayment({ amount, currency_code: currency, data: { session_id: sessionId, vynvori_input: input(overrides), ...extra }, context: { idempotency_key: sessionId } });
 }
 /** Places a hold directly on the fake relics, as another request with the same reference would. */
 async function placeHold(relics: FakeRelics, accountId: string, merchantReference: string, amount = 3600): Promise<string> {
@@ -50,6 +50,31 @@ test("initiate makes no money call, snapshots the rate, and stores the contract'
     assert.equal(session.status, "pending");
     assert.deepEqual(relics.requests.map(r => r.operation), ["currencies"], "only the public rate is read");
     assert.equal(relics.debits, 0);
+  } finally { await relics.stop(); }
+});
+
+/** Medusa 2.23.1 deep-merges the request data with the provider's answer (P1 fact pay.session_data_deep_merge). */
+function deepMerge(base: Record<string, unknown>, over: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(over)) {
+    const prior = out[key];
+    out[key] = value && typeof value === "object" && !Array.isArray(value) && prior && typeof prior === "object" && !Array.isArray(prior)
+      ? deepMerge(prior as Record<string, unknown>, value as Record<string, unknown>) : value;
+  }
+  return out;
+}
+
+test("the stored session data, deep-merged with the request input as Medusa stores it, still parses and authorizes", async () => {
+  const { relics, provider } = await setup();
+  try {
+    const sessionId = nextSession();
+    const request = { session_id: sessionId, vynvori_input: input() };
+    const session = await provider.initiatePayment({ amount: 36, currency_code: "usd", data: request, context: { idempotency_key: sessionId } });
+    const stored = deepMerge(request, session.data as Record<string, unknown>);
+    assert.ok(CtokensPaymentDataV1Schema.safeParse(stored[PAYMENT_DATA_KEY]).success, "the input never lands inside the stored payment data");
+    const authorized = await provider.authorizePayment({ data: stored, context: {} });
+    assert.equal(authorized.status, "captured");
+    assert.equal(relics.debits, 1);
   } finally { await relics.stop(); }
 });
 
@@ -233,7 +258,7 @@ test("no secret or balance in data, findings or an inspected provider; contract 
     assert.equal(toCtokens(36), 3600);
     assert.equal(toCtokens({ value: "5", precision: 20 }), 500);
     assert.equal(toCtokens(0.105), undefined);
-    assert.throws(() => parseCtokensSessionInput({ session_id: "payses_x", vynvori: input(), extra: 1 }));
+    assert.throws(() => parseCtokensSessionInput({ session_id: "payses_x", vynvori_input: input(), extra: 1 }));
   } finally { await relics.stop(); }
 });
 
