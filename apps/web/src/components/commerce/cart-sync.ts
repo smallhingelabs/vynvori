@@ -4,9 +4,10 @@
  */
 import { addItem, createCart, newKey, preparePayment, readCart, readCartOrder, readShippingOptions } from "../../lib/commerce/cart-client";
 import {
-  addedLineId, bagSignature, cartAgainstBag, createdCartId, deliveryOptionsFrom, failureCode, summaryFrom, summaryMatchesBag, type FlowPhase,
+  addedLineId, bagSignature, cardSecretFrom, cartAgainstBag, createdCartId, deliveryOptionsFrom, failureCode, summaryFrom, summaryMatchesBag, type FlowPhase,
 } from "./cart-flow";
 import type { Bag } from "./cart-model";
+import { keptAttempt } from "../../lib/commerce/checkout-client";
 
 type Answer = Readonly<{ status: number; body: unknown }> | null;
 /** The server calls the flow makes (cart-client in the page, a fake in tests). */
@@ -14,8 +15,12 @@ export type CartCalls = Readonly<{
   createCart: (key: string) => Promise<Answer>; addItem: (cartId: string, quoteId: string, key: string) => Promise<Answer>;
   readCart: (cartId: string) => Promise<Answer>; readShippingOptions: (cartId: string) => Promise<Answer>; readCartOrder: (cartId: string) => Promise<Answer>;
   preparePayment: (cartId: string, body: Readonly<Record<string, string>>, key: string) => Promise<Answer>; newKey: () => string;
+  /** True while a sent checkout attempt is kept for this cart (payments P5b-1): the payment step must not run again then. */
+  attemptKept: (cartId: string) => boolean;
 }>;
-export const PAGE_CALLS: CartCalls = { createCart, addItem, readCart, readShippingOptions, readCartOrder, preparePayment, newKey };
+export const PAGE_CALLS: CartCalls = {
+  createCart, addItem, readCart, readShippingOptions, readCartOrder, preparePayment, newKey, attemptKept: cartId => keptAttempt(cartId) !== null,
+};
 export type Keys = Map<string, string>;
 const keyFor = (keys: Keys, calls: CartCalls, action: string) => { let key = keys.get(action); if (!key) { key = calls.newKey(); keys.set(action, key); } return key; };
 const failed = (answer: Answer): FlowPhase => ({ kind: "failed", code: failureCode(answer) });
@@ -84,6 +89,9 @@ export async function saveDelivery(
 ): Promise<FlowPhase> {
   const cartId = bag.cartId;
   if (!cartId) return { kind: "failed", code: "UNAVAILABLE" };
+  // A sent checkout is kept for this cart: opening the payment session again would replace it (a new card PaymentIntent) while the
+  // first may already be authorized. The page resumes that checkout instead (payments thread, 2026-12-06).
+  if (calls.attemptKept(cartId)) return { kind: "failed", code: "PAYMENT_IN_PROGRESS" };
   // One key per exact choice, kept while there was no answer, so a retry after a lost answer replays instead of opening a second
   // payment session (security review M1). A different choice, or a retry after a definite answer, gets a new key.
   const action = `pay:${cartId}:${JSON.stringify(Object.entries(body).sort())}`;
@@ -94,6 +102,6 @@ export async function saveDelivery(
   const summary = summaryFrom(read, cartId);
   if (!summary) return failed(read);
   if (!summaryMatchesBag(bag, summary)) return { kind: "failed", code: "UNAVAILABLE" };
-  return { kind: "confirm", signature: bagSignature(bag), options: from.options, currencyCode: from.currencyCode, summary, optionId: body.shippingOptionId!, tender: body.tender! };
+  return { kind: "confirm", signature: bagSignature(bag), options: from.options, currencyCode: from.currencyCode, summary, optionId: body.shippingOptionId!, tender: body.tender!, cardClientSecret: cardSecretFrom(answer, body.tender!) };
 }
 

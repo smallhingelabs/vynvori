@@ -90,6 +90,7 @@ const FAILURE: Readonly<Record<string, string>> = {
   QUOTE_STALE: "Your design changed since it was priced. Open your proof again.", RATE_LIMITED: "Too many tries. Wait a moment, then try again.",
   STEP_REFUSED: "That address or delivery option was not accepted. Check it and try again.", TENDER_UNAVAILABLE: "That payment method is not available for this order.",
   INVALID_REQUEST: "Check your address details and try again.",
+  PAYMENT_IN_PROGRESS: "A payment for this cart is already being checked. Reload the page to see where it stands.",
 };
 const SIGN_IN = new Set(["AUTH_REQUIRED", "REAUTH_REQUIRED", "COMMERCE_SETUP_REQUIRED"]);
 const STATUS: Partial<Record<FlowPhase["kind"], string>> = { syncing: "Preparing your order.", saving_delivery: "Saving delivery.", confirm: "Delivery is set." };
@@ -121,7 +122,8 @@ export function DeliveryPanel({ flow, locked = false }: { flow: CheckoutFlow; lo
   const status = <p className="sr-only" role="status">{STATUS[phase.kind] ?? ""}</p>;
   const heading = (text: string) => <h3 className="meta" tabIndex={-1} ref={node => { target.current = node; }}>{text}</h3>;
 
-  if (phase.kind === "idle") return <div className="bag-delivery">{status}<Button onClick={flow.start}>Continue to delivery</Button></div>;
+  // While a payment is in progress (or a sent checkout is being resumed) the delivery step does not start: no button to offer.
+  if (phase.kind === "idle") return <div className="bag-delivery">{status}{!locked && <Button onClick={flow.start}>Continue to delivery</Button>}</div>;
   if (phase.kind === "syncing") return <div className="bag-delivery">{status}<p className="meta" aria-hidden="true">Preparing your order.</p></div>;
   if (phase.kind === "failed") return <div className="bag-delivery">{status}
     <p className="meta" role="alert" tabIndex={-1} ref={node => { target.current = node; }}>{FAILURE[phase.code] ?? "Delivery is unavailable right now."}</p>

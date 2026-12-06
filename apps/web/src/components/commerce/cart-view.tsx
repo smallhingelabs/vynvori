@@ -10,6 +10,7 @@ import {
 import { PaymentPanel, usePayment, type PaymentControl } from "./payment-panel";
 import type { CartSummary } from "./cart-flow";
 import { DeliveryPanel, summaryMoney, useCheckoutFlow, type CheckoutFlow } from "./delivery-panel";
+import { PAGE_CALLS } from "./cart-sync";
 
 /**
  * M4 S11 open-gate cart (plan S11). Rendered only when the D14 gate is open (the page decides on the server); with the gate closed
@@ -176,9 +177,12 @@ export function CartView({ capabilities, storefrontId }: { capabilities: CartCap
   const paying = useRef(false);
   const locked = useCallback(() => paying.current, []);
   const flow = useCheckoutFlow({ bag: bag ?? EMPTY_BAG, tender: chosenTender, onBag, onPlaced: setPlaced, locked });
+  // A sent checkout kept for this bag's cart (after a reload) resumes as "checking" with its own key and total; the delivery step must
+  // not open a new payment session first, which would replace the one that may already be authorized (payments thread, 2026-12-06).
+  const resumable = ready !== null && !!bag?.cartId && PAGE_CALLS.attemptKept(bag.cartId);
   // Payments P5b-1: payment starts only once delivery is set and the server's totals are read back (flow phase "confirm").
   const payment = usePayment({
-    cartId: ready && flow.phase.kind === "confirm" ? bag!.cartId : null,
+    cartId: ready && (flow.phase.kind === "confirm" || resumable) ? bag!.cartId : null,
     quoteIds: ready ? ready.lines.map(line => line.quote.quoteId) : [],
     // M4 S11c: the confirmed total is the server cart summary's own total, read after delivery was set (S11b-2).
     total: ready && flow.phase.kind === "confirm" ? { amountMinor: flow.phase.summary.totalMinor, currency: flow.phase.summary.currencyCode } : null,

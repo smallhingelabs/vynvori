@@ -118,7 +118,7 @@ export type FlowPhase =
   | Readonly<{ kind: "delivery"; signature: string; options: readonly DeliveryOption[]; currencyCode: string; summary: CartSummary }>
   | Readonly<{ kind: "saving_delivery"; signature: string; options: readonly DeliveryOption[]; currencyCode: string; summary: CartSummary }>
   /** `tender` is the one the payment session was opened for; payment uses it, and a different choice goes back to delivery. */
-  | Readonly<{ kind: "confirm"; signature: string; options: readonly DeliveryOption[]; currencyCode: string; summary: CartSummary; optionId: string; tender: string }>
+  | Readonly<{ kind: "confirm"; signature: string; options: readonly DeliveryOption[]; currencyCode: string; summary: CartSummary; optionId: string; tender: string; cardClientSecret: string | null }>
   | Readonly<{ kind: "failed"; code: string }>;
 
 /**
@@ -128,6 +128,16 @@ export type FlowPhase =
 export const bagSignature = (bag: Bag) => `${bag.cartId ?? ""}|${bag.lines.map(line => line.quote.quoteId).sort().join(",")}`;
 
 /** `COMMERCE_X` from an error body, else UNAVAILABLE. No answer at all is UNAVAILABLE too (nothing is assumed to have happened). */
+/**
+ * The card client secret from the payment step's answer, for the card form only: kept in page state, never stored (payments P5b-2).
+ * Null for any tender but card, or when the answer does not carry exactly one non-empty string.
+ */
+export function cardSecretFrom(answer: Readonly<{ status: number; body: unknown }> | null, tender: string): string | null {
+  if (tender !== "card" || answer?.status !== 200) return null;
+  const secret = record(record(answer.body)?.payment)?.cardClientSecret;
+  return typeof secret === "string" && secret.length > 0 && secret.length <= 512 ? secret : null;
+}
+
 export function failureCode(answer: Readonly<{ status: number; body: unknown }> | null): string {
   const code = record(record(answer?.body)?.error)?.code;
   return typeof code === "string" && /^COMMERCE_[A-Z_]{1,64}$/.test(code) ? code.slice("COMMERCE_".length) : "UNAVAILABLE";
