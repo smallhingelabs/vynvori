@@ -58,13 +58,16 @@ export type SessionInputContext = Readonly<{
   spentTodayCtokens: number;
 }>;
 
-/** The `data` the payment-session route passes to Medusa: only the provider's own server-built input (`vynvori` key). */
+/**
+ * The `data` the payment-session route passes to Medusa: only the provider's own server-built input, under `vynvori_input`.
+ * It is not the stored `vynvori` key, because Medusa deep-merges request data into the stored session data.
+ */
 export function sessionData(context: SessionInputContext): Record<string, unknown> {
   if (context.tender === "card") {
-    return { vynvori: { schemaVersion: "payments-card-input.v1", brand: context.brand, cartId: context.cartId, paymentCollectionId: context.paymentCollectionId } };
+    return { vynvori_input: { schemaVersion: "payments-card-input.v1", brand: context.brand, cartId: context.cartId, paymentCollectionId: context.paymentCollectionId } };
   }
   return {
-    vynvori: {
+    vynvori_input: {
       schemaVersion: "payments-ctokens-input.v1", brand: context.brand, issuer: context.identity.issuer, subject: context.identity.subject,
       spentTodayCtokens: context.spentTodayCtokens,
     },
