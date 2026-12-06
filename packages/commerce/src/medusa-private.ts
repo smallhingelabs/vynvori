@@ -3,7 +3,7 @@ import Medusa, { FetchError } from "@medusajs/js-sdk";
 import { bridgeRequestProof, type BridgePayload } from "./medusa-proof-core";
 import { centralEntityId } from "./central-identity";
 import { CommerceIdentityError, type NativeCustomerProvisioner, type ProvisioningResult } from "./commerce-identity";
-import { CustomerAccessError, type PrivateCustomerTransport, type CustomerMappingRef, type OwnedCustomerResult, type CustomerCredential } from "./customer-access";
+import { CommerceStepError, CustomerAccessError, type CommerceStepErrorCode, type CommerceStepResult, type PrivateCustomerTransport, type CustomerMappingRef, type OwnedCustomerResult, type CustomerCredential } from "./customer-access";
 
 export type PrivateMedusaConfig = Readonly<{ enabled: boolean; deployment: "local" | "staging"; origin: string; projectId: string; proofKeyId: string; proofKeys: Readonly<Record<string, Uint8Array>> }>;
 export type PrivateServiceIdentity = (audience: string) => Promise<string>;
@@ -45,6 +45,17 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
       return value as Record<string, unknown>;
     } catch (error) { throw customerFailure(error); }
   }
+  /** S6 refusal codes the website may see (ADR-0030 S6 `stepError`). BRIDGE_* and anything else are not passed through. */
+  const STEP_CODES: Readonly<Record<string, CommerceStepErrorCode>> = Object.freeze({ NOT_FOUND: "NOT_FOUND", QUOTE_REJECTED: "QUOTE_REJECTED", LINE_CONFLICT: "LINE_CONFLICT",
+    CART_NOT_OPEN: "CART_NOT_OPEN", CART_NOT_COMPLETABLE: "CART_NOT_COMPLETABLE", COMMERCE_STEP_REFUSED: "STEP_REFUSED", BRIDGE_REAUTH_REQUIRED: "REAUTH_REQUIRED" });
+  const STEP_ID = /^[A-Za-z0-9_]{1,128}$/;
+  async function boundedJson(response: Response, limit: number): Promise<unknown> {
+    if (!response.body) return null;
+    const reader = response.body.getReader(), chunks: Uint8Array[] = []; let size = 0;
+    try { while (true) { const part = await reader.read(); if (part.done) break; size += part.value.length; if (size > limit) throw new Error(); chunks.push(part.value); } }
+    finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    try { return JSON.parse(Buffer.concat(chunks).toString()); } catch { return null; }
+  }
   const contactText = (value: unknown, max: number): value is string | null => value === null || (typeof value === "string" && value.length <= max && !/[\x00-\x1f\x7f]/.test(value));
   return Object.freeze({
     async exchange(value: Parameters<PrivateCustomerTransport["exchange"]>[0]): Promise<CustomerCredential> {
@@ -79,6 +90,42 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
         }
         throw new Error();
       } catch (error) { throw customerFailure(error); }
+    },
+    /**
+     * M4 S6 step as this customer (ADR-0030 S7; founder grant 2026-12-06). Native fetch rather than the SDK, because the SDK drops the
+     * S6 error code. Same headers as the M1b RPCs plus the brand's publishable key; no redirect, 10 s timeout, 32 KiB response cap.
+     * A step that may have acted and whose answer is unreadable surfaces as UNAVAILABLE and is never retried here.
+     */
+    async commerceStep(value: Parameters<NonNullable<PrivateCustomerTransport["commerceStep"]>>[0]): Promise<CommerceStepResult> {
+      if (!config.enabled || !proof) throw new CommerceStepError("UNAVAILABLE");
+      try { mapping(value.mapping); } catch { throw new CommerceStepError("NOT_FOUND"); }
+      const request = value.step;
+      if (!/^pk_[A-Za-z0-9]{1,128}$/.test(request.publishableKey)) throw new CommerceStepError("UNAVAILABLE");
+      if (request.step !== "create-cart" && !/^[A-Za-z0-9_-]{1,128}$/.test(request.cartId)) throw new CommerceStepError("NOT_FOUND");
+      const path = request.step === "create-cart" ? "/store/vynvori/carts" : `/store/vynvori/carts/${request.cartId}/${request.step}`;
+      const body: Record<string, string> = { ...request.input, authIdentityId: value.mapping.authIdentityId, customerId: value.mapping.customerId };
+      if (Object.values(body).some(item => typeof item !== "string")) throw new CommerceStepError("UNAVAILABLE");
+      let response: Response;
+      try {
+        const iam = await serviceIdentity(config.origin);
+        if (!iam || iam.length > 16384 || /[\x00-\x20\x7f]/.test(iam)) throw new Error();
+        response = await fetch(new URL(path, config.origin), { method: "POST", body: JSON.stringify(body), cache: "no-store", redirect: "error", signal: AbortSignal.timeout(10000),
+          headers: { "content-type": "application/json", accept: "application/json", authorization: `Bearer ${value.accessToken}`, "x-serverless-authorization": `Bearer ${iam}`,
+            "x-vynvori-bridge": proof.sign(path, body, value.accessToken), "x-vynvori-customer-bearer": `Bearer ${value.customerToken}`, "x-publishable-api-key": request.publishableKey } });
+      } catch { throw new CommerceStepError("UNAVAILABLE"); }
+      const data = await boundedJson(response, 32768).catch(() => null) as Record<string, unknown> | null;
+      if (response.status !== 200) {
+        const code = (data?.error as Record<string, unknown> | undefined)?.code;
+        throw new CommerceStepError(typeof code === "string" && Object.hasOwn(STEP_CODES, code) ? STEP_CODES[code]! : response.status === 404 ? "NOT_FOUND" : "UNAVAILABLE");
+      }
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new CommerceStepError("UNAVAILABLE");
+      const out: Record<string, string> = {};
+      for (const key of ["cartId", "lineId", "paymentCollectionId", "orderId"] as const) {
+        if (data[key] === undefined) continue;
+        if (typeof data[key] !== "string" || !STEP_ID.test(data[key] as string)) throw new CommerceStepError("UNAVAILABLE");
+        out[key] = data[key] as string;
+      }
+      return Object.freeze(out);
     },
     async ensure(value: Parameters<NativeCustomerProvisioner["ensure"]>[0]): Promise<ProvisioningResult> {
       if (!config.enabled || !sdk || !proof) throw new CommerceIdentityError("disabled");
