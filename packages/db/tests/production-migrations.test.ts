@@ -16,8 +16,8 @@ const DOWN = () => readFileSync(join(planDir, "rollback/0001_production_jobs_int
 const strip = (sql: string) => sql.replace(/--.*$/gm, "");
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here.
-const GOLDEN_PLAN_JSON_SHA256 = "0afaa0c480b54151cd3493843ab11f7a94892ecb62bcd485eebcacf31a664ca9";
-const GOLDEN_0001_SQL_SHA256 = "89a7ba5b5298c3675a1fced237b7db8e3784cbeef51a024f936f041199b3ecca";
+const GOLDEN_PLAN_JSON_SHA256 = "de079836202e73509a38f6c4bbded2674fe6adb0d68be7d292a3115b1cdd6044";
+const GOLDEN_0001_SQL_SHA256 = "088b94a6981d5b9ae0ffa9fba44b88417b3a1a7f38b54460b3c6c97177abcc73";
 const INTAKE_FN = "vynvori_production.intake_production_job";
 const STATES = ["pending_asset_verification", "cancelled_before_release", "production_exception"];
 
@@ -107,9 +107,10 @@ test("production journal and the job guards in disposable PostgreSQL", { skip: c
 
     const seed = await seedFrozenVersion(client);
     const quote = randomUUID();
-    const intake = (job: string, order: string, line: string, scene = seed.scene) =>
+    const intake = (job: string, order: string, line: string, over: { scene?: string; quote?: string; owner?: string; storefront?: string } = {}) =>
       q(`SELECT * FROM ${INTAKE_FN}($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-        [job, order, line, seed.owner, seed.storefront, quote, seed.composition, seed.version, scene, seed.profileId, seed.profileVersion]);
+        [job, order, line, over.owner ?? seed.owner, over.storefront ?? seed.storefront, over.quote ?? quotes[line] ?? quote, seed.composition, seed.version, over.scene ?? seed.scene, seed.profileId, seed.profileVersion]);
+    const quotes: Record<string, string> = { line_1: quote, line_2: randomUUID() };
     const directRow = (state: string, reason: string | null) => q(
       "INSERT INTO vynvori_production.production_jobs(id,medusa_order_id,medusa_line_item_id,owner_user_id,storefront_id,quote_id,composition_id,composition_version_id,scene_sha256,print_profile_id,print_profile_version,state,state_reason) VALUES(gen_random_uuid(),'order_x',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
       [randomUUID().replace(/-/g, ""), seed.owner, seed.storefront, quote, seed.composition, seed.version, seed.scene, seed.profileId, seed.profileVersion, state, reason]);
@@ -123,7 +124,13 @@ test("production journal and the job guards in disposable PostgreSQL", { skip: c
       assert.equal(first.created, true);
       const again = (await intake(randomUUID(), "order_1", "line_1")).rows[0];
       assert.deepEqual(again, { job_id: first.job_id, created: false });
-      await assert.rejects(intake(randomUUID(), "order_1", "line_1", "c".repeat(64)), (e: { code?: string }) => e.code === "23505");
+      await assert.rejects(intake(randomUUID(), "order_1", "line_1", { quote: randomUUID() }), (e: { code?: string }) => e.code === "23505", "same line, different quote");
+      // The definer does not trust its caller: scene, owner and brand must be the frozen version's own.
+      await assert.rejects(intake(randomUUID(), "order_9", "line_9", { scene: "c".repeat(64), quote: randomUUID() }), /does not match/);
+      await assert.rejects(intake(randomUUID(), "order_9", "line_9", { owner: (await q("INSERT INTO vynvori_identity.profiles(id,issuer,subject) VALUES(gen_random_uuid(),'https://synthetic.invalid','s-other') RETURNING id::text AS id")).rows[0].id, quote: randomUUID() }), /does not match/);
+      await assert.rejects(intake(randomUUID(), "order_9", "line_9", { storefront: "memeskins", quote: randomUUID() }), /does not match/);
+      // One signed quote backs one job only: reusing it on another order is refused by the production_jobs_quote_once index.
+      await assert.rejects(intake(randomUUID(), "order_2", "line_1", { quote }), (e: { code?: string; constraint?: string }) => e.code === "23505" && e.constraint === "production_jobs_quote_once");
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production.production_jobs")).rows[0].n, 1);
       const history = (await q("SELECT from_state, to_state FROM vynvori_production.production_job_transitions WHERE production_job_id=$1", [first.job_id])).rows;
       assert.deepEqual(history, [{ from_state: null, to_state: "pending_asset_verification" }]);
@@ -145,7 +152,7 @@ test("production journal and the job guards in disposable PostgreSQL", { skip: c
       await asOutsider(async () => { await assert.rejects(directRow("pending_asset_verification", null), /only intake_production_job may create a job/); });
       await asOutsider(async () => { await assert.rejects(q("UPDATE vynvori_production.production_jobs SET state='cancelled_before_release', state_reason='X_Y'"), /only cancel_production_jobs_before_release may change a job/); });
       await asOutsider(async () => { await assert.rejects(q("INSERT INTO vynvori_production.production_job_transitions(production_job_id,from_state,to_state) SELECT id,NULL,'pending_asset_verification' FROM vynvori_production.production_jobs LIMIT 1"), /only the production functions record history/); });
-      await asOutsider(async () => { await assert.rejects(intake(randomUUID(), "order_2", "line_1"), /permission denied for function/); });
+      await asOutsider(async () => { await assert.rejects(intake(randomUUID(), "order_2", "line_1", { quote: randomUUID() }), /permission denied for function/); });
       // Direct changes by the owner role still obey the only legal transition, the immutable columns and append-only history.
       await assert.rejects(q("UPDATE vynvori_production.production_jobs SET state='production_exception', state_reason='X_Y'"), /illegal transition/);
       await assert.rejects(q("UPDATE vynvori_production.production_jobs SET scene_sha256=$1", ["d".repeat(64)]), /only the state may change/);

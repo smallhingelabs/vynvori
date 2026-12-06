@@ -38,6 +38,8 @@ CREATE TABLE vynvori_production.production_jobs (
   created_at timestamptz NOT NULL DEFAULT now(),
   state_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT production_jobs_order_line UNIQUE (medusa_order_id, medusa_line_item_id),
+  -- A signed quote prices ONE garment: it can never back a second job on another order or line (security review M4).
+  CONSTRAINT production_jobs_quote_once UNIQUE (quote_id),
   CONSTRAINT production_jobs_reason CHECK ((state = 'pending_asset_verification') = (state_reason IS NULL)),
   CONSTRAINT production_jobs_version FOREIGN KEY (composition_id, composition_version_id)
     REFERENCES vynvori_composition.composition_versions(composition_id, id) ON DELETE RESTRICT,
@@ -94,8 +96,10 @@ END
 $fn$;
 CREATE FUNCTION vynvori_production.check_transition_insert() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
 BEGIN
-  IF current_user::text IS DISTINCT FROM vynvori_production.function_owner('vynvori_production.intake_production_job(uuid,text,text,uuid,text,uuid,uuid,uuid,text,text,text)')
-     AND current_user::text IS DISTINCT FROM vynvori_production.function_owner('vynvori_production.cancel_production_jobs_before_release(text,text)') THEN
+  -- Birth rows (from_state NULL) only from intake; every other row only from cancel (security review L3: two owners never forge
+  -- each other's history). A NULL owner (function missing) never matches, so the guard fails closed.
+  IF (NEW.from_state IS NULL AND current_user::text IS DISTINCT FROM vynvori_production.function_owner('vynvori_production.intake_production_job(uuid,text,text,uuid,text,uuid,uuid,uuid,text,text,text)'))
+     OR (NEW.from_state IS NOT NULL AND current_user::text IS DISTINCT FROM vynvori_production.function_owner('vynvori_production.cancel_production_jobs_before_release(text,text)')) THEN
     RAISE EXCEPTION 'production_job_transitions: only the production functions record history' USING ERRCODE = 'insufficient_privilege';
   END IF;
   RETURN NEW;
@@ -125,6 +129,15 @@ RETURNS TABLE (job_id uuid, created boolean)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE inserted uuid; existing vynvori_production.production_jobs%ROWTYPE;
 BEGIN
+  -- The definer does not trust its caller (security review M1): the frozen version must belong to this owner and brand, and the
+  -- scene hash must be the version's own. A mismatch is a caller bug or forgery, never a job.
+  IF NOT EXISTS (
+    SELECT 1 FROM vynvori_composition.composition_versions v JOIN vynvori_composition.compositions c ON c.id = v.composition_id
+     WHERE v.id = p_composition_version_id AND v.composition_id = p_composition_id AND v.scene_sha256 = p_scene_sha256
+       AND c.owner_user_id = p_owner_user_id AND c.storefront_id = p_storefront_id
+       AND v.print_profile_id = p_print_profile_id AND v.print_profile_version = p_print_profile_version) THEN
+    RAISE EXCEPTION 'intake_production_job: version, owner, brand, scene or profile does not match' USING ERRCODE = 'check_violation';
+  END IF;
   INSERT INTO vynvori_production.production_jobs (id, medusa_order_id, medusa_line_item_id, owner_user_id, storefront_id, quote_id,
     composition_id, composition_version_id, scene_sha256, print_profile_id, print_profile_version, state)
   VALUES (p_job_id, p_medusa_order_id, p_medusa_line_item_id, p_owner_user_id, p_storefront_id, p_quote_id, p_composition_id,

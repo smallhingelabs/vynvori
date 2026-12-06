@@ -4,6 +4,6 @@
   "requires": ["vynvori_identity", "vynvori_composition"],
   "journalSchema": "vynvori_production_migrations",
   "migrations": [
-    { "file": "0001_production_jobs_intake.sql", "sha256": "89a7ba5b5298c3675a1fced237b7db8e3784cbeef51a024f936f041199b3ecca" }
+    { "file": "0001_production_jobs_intake.sql", "sha256": "088b94a6981d5b9ae0ffa9fba44b88417b3a1a7f38b54460b3c6c97177abcc73" }
   ]
 }

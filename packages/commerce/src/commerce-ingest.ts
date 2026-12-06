@@ -51,7 +51,7 @@ export type IngestCode =
   | "MEDUSA_UNAVAILABLE" | "ORDER_NOT_FOUND" | "ORDER_MISMATCH" | "PAYMENT_MISMATCH" | "CAPTURE_MISMATCH" | "CAPTURE_NOT_FOUND"
   | "ORDER_CANCELED" | "ORDER_REFUNDED" | "DISPUTE_OPEN" | "CHANNEL_MISMATCH" | "OWNER_UNMAPPED" | "UNSUPPORTED_LINE"
   | "LINE_METADATA_INVALID" | "LINE_QUANTITY" | "STOREFRONT_MISMATCH" | "QUOTE_NOT_FOUND" | "QUOTE_INVALID" | "QUOTE_MISMATCH"
-  | "QUOTE_REUSED" | "VERSION_MISMATCH" | "SANDBOX_QUOTE_OUTSIDE_SANDBOX" | "NO_SHIPPING_METHOD";
+  | "QUOTE_REUSED" | "QUOTE_EXPIRED" | "VERSION_MISMATCH" | "SANDBOX_QUOTE_OUTSIDE_SANDBOX" | "NO_SHIPPING_METHOD" | "ORDER_DRIFT";
 export type IngestResult =
   | { outcome: "ingested" | "already_ingested" | "duplicate" | "event_conflict" }
   | { outcome: "quarantined" | "parked"; code: IngestCode };
@@ -76,7 +76,9 @@ function verifyPayment(order: MedusaOrderSnapshotV1, payment: MedusaPaymentState
   if (payment.disputeStatus === "open") throw quarantine("DISPUTE_OPEN");
   // D9 as amended (fact 8): paid is captured == total, read from the payment collection; the order status is not read.
   if (payment.capturedMinor !== payment.orderTotalMinor) throw quarantine("CAPTURE_MISMATCH", { capturedMinor: payment.capturedMinor, totalMinor: payment.orderTotalMinor });
-  const capture = captureId === null ? payment.captures.at(-1) : payment.captures.find(row => row.medusaCaptureId === captureId);
+  // Latest by time, not by array order (security review L2).
+  const latest = [...payment.captures].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)).at(-1);
+  const capture = captureId === null ? latest : payment.captures.find(row => row.medusaCaptureId === captureId);
   if (!capture) throw quarantine("CAPTURE_NOT_FOUND");
   return capture.medusaCaptureId;
 }
@@ -103,6 +105,10 @@ async function verifyLines(deps: IngestDeps, order: MedusaOrderSnapshotV1, owner
     // Hash and HMAC under an accepted key. Checked at issue time: expiry was enforced at completion (S6) and a paid order is not
     // refused because its quote expired after the customer paid.
     if (!verifyQuote(quote, deps.config.keyRing, new Date(quote.issuedAt)).ok) throw quarantine("QUOTE_INVALID", { line: line.medusaLineItemId, quoteId: quote.quoteId });
+    // Expiry against the ORDER's placement time, not intake time (security review M3): a cart completed after the quote expired
+    // is quarantined, while a paid order whose quote expired only after the customer paid is not refused.
+    const placed = Date.parse(order.placedAt);
+    if (!(placed >= Date.parse(quote.issuedAt) && placed < Date.parse(quote.expiresAt))) throw quarantine("QUOTE_EXPIRED", { line: line.medusaLineItemId, quoteId: quote.quoteId });
     if (quote.storefrontId !== deps.config.storefrontId || quote.medusaSalesChannelId !== order.medusaSalesChannelId || quote.medusaRegionId !== order.medusaRegionId
       || quote.medusaVariantId !== line.medusaVariantId || quote.currency !== order.currency || quote.unitPriceMinor !== line.unitPriceMinor
       || quote.compositionVersionId !== meta.compositionVersionId || quote.sceneSha256 !== meta.sceneSha256 || personalizationKey(quote.quoteId) !== meta.personalizationKey)
@@ -128,17 +134,18 @@ export async function ingestCapturedPayment(deps: IngestDeps, input: { medusaOrd
   const orderId = input.medusaOrderId;
   try {
     const fetchedOrder = await read(() => deps.medusa.fetchOrder(orderId, input.signal));
-    if (fetchedOrder.kind === "unavailable") throw new Hold("park", "MEDUSA_UNAVAILABLE", { reason: fetchedOrder.reason }, false);
+    if (fetchedOrder.kind === "unavailable") throw new Hold("park", "MEDUSA_UNAVAILABLE", { reason: fetchedOrder.reason }, fetchedOrder.reason === "invalid_response");
     if (fetchedOrder.kind === "not_found") throw quarantine("ORDER_NOT_FOUND");
     const orderParsed = MedusaOrderSnapshotV1Schema.safeParse(fetchedOrder.value);
-    if (!orderParsed.success) throw new Hold("park", "MEDUSA_UNAVAILABLE", { reason: "invalid_response" }, false);
+    // A response that does not parse is schema drift, not an outage: parked WITH a finding so it never waits silently (review L1).
+    if (!orderParsed.success) throw new Hold("park", "MEDUSA_UNAVAILABLE", { reason: "invalid_response" }, true);
     const order = orderParsed.data;
     if (order.medusaOrderId !== orderId) throw quarantine("ORDER_MISMATCH");
     const fetchedPayment = await read(() => deps.medusa.fetchPaymentState(orderId, input.signal));
-    if (fetchedPayment.kind === "unavailable") throw new Hold("park", "MEDUSA_UNAVAILABLE", { reason: fetchedPayment.reason }, false);
+    if (fetchedPayment.kind === "unavailable") throw new Hold("park", "MEDUSA_UNAVAILABLE", { reason: fetchedPayment.reason }, fetchedPayment.reason === "invalid_response");
     if (fetchedPayment.kind === "not_found") throw quarantine("ORDER_NOT_FOUND");
     const paymentParsed = MedusaPaymentStateV1Schema.safeParse(fetchedPayment.value);
-    if (!paymentParsed.success) throw new Hold("park", "MEDUSA_UNAVAILABLE", { reason: "invalid_response" }, false);
+    if (!paymentParsed.success) throw new Hold("park", "MEDUSA_UNAVAILABLE", { reason: "invalid_response" }, true);
     const payment = paymentParsed.data;
     const captureId = verifyPayment(order, payment, input.medusaCaptureId);
     if (order.medusaSalesChannelId !== deps.config.medusaSalesChannelId) throw quarantine("CHANNEL_MISMATCH");
@@ -146,6 +153,8 @@ export async function ingestCapturedPayment(deps: IngestDeps, input: { medusaOrd
     const ownerUserId = await deps.store.ownerForCustomer(order.medusaCustomerId);
     if (!ownerUserId) throw quarantine("OWNER_UNMAPPED");
     const lines = await verifyLines(deps, order, ownerUserId);
+    // The personalized lines alone can never cost more than the order (shipping and tax only add): review L5.
+    if (order.lines.reduce((sum, line) => sum + line.unitPriceMinor * line.quantity, 0) > order.totalMinor) throw quarantine("ORDER_MISMATCH", { reason: "lines_exceed_total" });
     const outcome = await deps.store.recordVerified(input.event, {
       medusaOrderId: order.medusaOrderId, ownerUserId, medusaCustomerId: order.medusaCustomerId, storefrontId: deps.config.storefrontId,
       medusaSalesChannelId: order.medusaSalesChannelId, medusaRegionId: order.medusaRegionId, shippingOptionIds: order.shippingOptionIds,
@@ -154,6 +163,8 @@ export async function ingestCapturedPayment(deps: IngestDeps, input: { medusaOrd
       verifiedAt: deps.now().toISOString(),
     }, lines);
     if (outcome.kind === "ingested" || outcome.kind === "already_ingested" || outcome.kind === "duplicate" || outcome.kind === "event_conflict") return { outcome: outcome.kind };
+    if (outcome.kind === "order_drift") return { outcome: "quarantined", code: "ORDER_DRIFT" };
+    if (outcome.kind === "quote_reused") throw quarantine("QUOTE_REUSED", { reason: "used_on_another_order" });
     throw new Error("unexpected intake outcome");
   } catch (error) {
     if (!(error instanceof Hold)) throw error;

@@ -32,7 +32,11 @@ export type IntakeOutcome =
   | { kind: "ingested"; inboxId: string; jobs: { medusaLineItemId: string; jobId: string; created: boolean }[]; outboxId: string }
   | { kind: "already_ingested"; inboxId: string }
   | { kind: "duplicate"; inboxId: string; status: InboxEvent["status"] }
-  | { kind: "event_conflict"; inboxId: string };
+  | { kind: "event_conflict"; inboxId: string }
+  /** The order is already mirrored but this event's verified facts differ (total, owner, brand or line/quote set): quarantined. */
+  | { kind: "order_drift"; inboxId: string }
+  /** A quote on this order already backs a job on another order or line: NOTHING was committed; the caller quarantines. */
+  | { kind: "quote_reused" };
 export type HeldOutcome = { kind: "quarantined" | "parked"; inboxId: string; findingRaised: boolean } | { kind: "duplicate"; inboxId: string; status: InboxEvent["status"] } | { kind: "event_conflict"; inboxId: string };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -139,6 +143,17 @@ function checkIntake(order: VerifiedOrder, lines: readonly VerifiedLine[]) {
  */
 export async function recordVerifiedIntake(pool: CommercePool, event: IntakeEvent, order: VerifiedOrder, lines: readonly VerifiedLine[]): Promise<IntakeOutcome> {
   checkEvent(event); checkIntake(order, lines);
+  try {
+    return await intakeTransaction(pool, event, order, lines);
+  } catch (error) {
+    // The whole transaction rolled back: nothing (not even the inbox row) was committed. The caller quarantines in its own one.
+    const pg = error as { code?: unknown; constraint?: unknown };
+    if (pg && pg.code === "23505" && pg.constraint === "production_jobs_quote_once") return { kind: "quote_reused" };
+    throw error;
+  }
+}
+
+async function intakeTransaction(pool: CommercePool, event: IntakeEvent, order: VerifiedOrder, lines: readonly VerifiedLine[]): Promise<IntakeOutcome> {
   return inTransaction(pool, async tx => {
     const inbox = await lockedInbox(tx, event);
     if (inbox.conflict) return { kind: "event_conflict", inboxId: inbox.event.id };
@@ -151,7 +166,23 @@ export async function recordVerifiedIntake(pool: CommercePool, event: IntakeEven
         [...order.shippingOptionIds], order.currency, order.totalMinor, order.capturedMinor, order.medusaCaptureId, order.disputeStatus, order.sandbox,
         inbox.event.id, order.placedAt, order.verifiedAt])).rowCount === 1;
     if (!mirrored) {
-      // Another event (the push or the pull) already ingested this order: nothing new is created; this event is done.
+      // Another event (the push or the pull) already ingested this order. Nothing new is created; but if THIS event's verified
+      // facts differ from the mirror (Medusa changed the order, or a line was added), it is quarantined with a finding rather
+      // than silently marked done (security review M2). The capture id may differ legitimately (push names one capture, the
+      // pull records the latest), so it is not compared.
+      const mirror = (await tx.query<{ owner_user_id: string; storefront_id: string; currency: string; total_minor: string }>(
+        `SELECT owner_user_id::text AS owner_user_id, storefront_id, currency, total_minor::text AS total_minor FROM vynvori_commerce.commerce_orders WHERE medusa_order_id = $1`,
+        [order.medusaOrderId])).rows[0];
+      const jobs = (await tx.query<{ line: string; quote: string }>(
+        `SELECT medusa_line_item_id AS line, quote_id::text AS quote FROM vynvori_production.production_jobs WHERE medusa_order_id = $1`, [order.medusaOrderId])).rows;
+      const mirroredLines = jobs.map(job => `${job.line}:${job.quote}`).sort().join(","), eventLines = lines.map(line => `${line.medusaLineItemId}:${line.quoteId}`).sort().join(",");
+      if (!mirror || mirror.owner_user_id !== order.ownerUserId || mirror.storefront_id !== order.storefrontId || mirror.currency !== order.currency
+        || mirror.total_minor !== String(order.totalMinor) || mirroredLines !== eventLines) {
+        await markInboxEvent(tx, inbox.event.id, "quarantined", "ORDER_DRIFT");
+        await raiseFinding(tx, { key: `inbox:${inbox.event.id}:quarantine`, code: "ORDER_DRIFT", medusaOrderId: order.medusaOrderId, inboxId: inbox.event.id,
+          detail: { mirroredLines: jobs.length, eventLines: lines.length } });
+        return { kind: "order_drift", inboxId: inbox.event.id };
+      }
       await markInboxEvent(tx, inbox.event.id, "processed", null);
       return { kind: "already_ingested", inboxId: inbox.event.id };
     }

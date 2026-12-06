@@ -104,8 +104,12 @@ test("a fully verified capture is handed to the store once, with server-side own
   assert.equal(call.order.verifiedAt, NOW.toISOString());
   assert.deepEqual(call.lines.map(l => [l.medusaLineItemId, l.quoteId]), [["line_1", w.quotes[0]!.quoteId], ["line_2", w.quotes[1]!.quoteId]]);
   // A null capture id (Medusa's payment.captured names only the payment) records the latest fetched capture.
-  const h2 = harness(world()); await h2.run(null);
-  assert.equal((h2.calls[0] as Extract<Call, { kind: "verified" }>).order.medusaCaptureId, "capt_syn");
+  const w2 = world();
+  w2.payment = { ...w2.payment, captures: [
+    { medusaPaymentId: "pay_syn", medusaCaptureId: "capt_late", amountMinor: 2000, createdAt: "2026-12-06T10:09:00.000Z" },
+    { medusaPaymentId: "pay_syn", medusaCaptureId: "capt_early", amountMinor: 2722, createdAt: "2026-12-06T10:06:00.000Z" }] };
+  const h2 = harness(w2); await h2.run(null);
+  assert.equal((h2.calls[0] as Extract<Call, { kind: "verified" }>).order.medusaCaptureId, "capt_late", "latest by time, not array order");
 });
 
 test("every verification failure quarantines and records nothing", async () => {
@@ -138,6 +142,9 @@ test("every verification failure quarantines and records nothing", async () => {
     ["QUOTE_MISMATCH", w => { w.order = { ...w.order, medusaRegionId: "reg_other" }; }],
     ["SANDBOX_QUOTE_OUTSIDE_SANDBOX", w => { w.sandbox = false; }],
     ["VERSION_MISMATCH", w => { w.scene = "d".repeat(64); }],
+    ["QUOTE_EXPIRED", w => { w.order = { ...w.order, placedAt: "2026-12-06T10:15:00.000Z" }; }], // completed at the expiry instant
+    ["QUOTE_EXPIRED", w => { w.order = { ...w.order, placedAt: "2026-12-06T09:59:59.999Z" }; }], // placed before the quote existed
+    ["ORDER_MISMATCH", w => { w.order = { ...w.order, totalMinor: 2000 }; w.payment = { ...w.payment, orderTotalMinor: 2000, authorizedMinor: 2000, capturedMinor: 2000, captures: [{ ...w.payment.captures[0]!, amountMinor: 2000 }] }; }],
   ];
   for (const [code, mutate, captureId] of cases) {
     const w = world(); mutate(w);
@@ -154,10 +161,11 @@ test("Medusa unavailable, throwing or answering garbage parks WITHOUT a finding 
     w => { w.orderRead = async () => ({ kind: "found", value: { medusaOrderId: "order_syn" } as unknown as MedusaOrderSnapshotV1 }); },
     w => { w.paymentRead = async () => ({ kind: "found", value: { ...w.payment, capturedMinor: 1 } }); }, // captures do not sum
   ];
-  for (const mutate of cases) {
+  for (const [index, mutate] of cases.entries()) {
     const w = world(); mutate(w);
     const held = await expectHold(w, "park", "MEDUSA_UNAVAILABLE");
-    assert.equal(held.withFinding, false);
+    // An outage waits for the reconciler; a response that does not parse is schema drift and gets a finding for a human.
+    assert.equal(held.withFinding, index >= 4, String(index));
   }
 });
 
@@ -187,6 +195,11 @@ test("store outcomes pass through; a store failure propagates (nothing committed
   h.store.recordVerified = async () => { throw new Error("connection terminated"); };
   await assert.rejects(h.run(), /connection terminated/);
   assert.equal(h.calls.length, 0, "no quarantine or park after a failed transaction");
+  const hd = harness(world()); hd.store.recordVerified = async () => ({ kind: "order_drift" });
+  assert.deepEqual(await hd.run(), { outcome: "quarantined", code: "ORDER_DRIFT" });
+  const hr = harness(world()); hr.store.recordVerified = async () => ({ kind: "quote_reused" });
+  assert.deepEqual(await hr.run(), { outcome: "quarantined", code: "QUOTE_REUSED" });
+  assert.equal(hr.calls.at(-1)!.kind, "quarantine", "a reused quote is quarantined in its own transaction");
   const w2 = world(); w2.payment = { ...w2.payment, orderCanceled: true };
   const h2 = harness(w2);
   h2.store.quarantine = async () => ({ kind: "duplicate" });

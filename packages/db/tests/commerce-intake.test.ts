@@ -154,9 +154,26 @@ test("order intake against disposable PostgreSQL: idempotent under races, quaran
       assert.equal(await count("vynvori_commerce.reconciliation_findings", "code='UNSUPPORTED_LINE'"), 2);
     });
 
-    await t.test("a new event for a mirrored order is already_ingested before any job call, even with different line content", async () => {
-      assert.equal((await recordVerifiedIntake(pool, eventFor("evt_other"), orderFor(seed, "order_par"), [lineFor(seed, "line_a")])).kind, "already_ingested");
+    await t.test("a new event for a mirrored order whose facts differ is order_drift: quarantined with a finding, nothing created", async () => {
+      for (const [id, order, lines] of [
+        ["evt_drift_lines", orderFor(seed, "order_par"), [lineFor(seed, "line_a")]],
+        ["evt_drift_total", orderFor(seed, "order_race", { totalMinor: 2000, capturedMinor: 2000 }), null],
+      ] as const) {
+        const raced = id === "evt_drift_total" ? (await q("SELECT medusa_line_item_id AS l, quote_id::text AS q FROM vynvori_production.production_jobs WHERE medusa_order_id='order_race'")).rows.map(r => ({ ...lineFor(seed, r.l), quoteId: r.q })) : null;
+        assert.equal((await recordVerifiedIntake(pool, eventFor(id), order, lines ?? raced!)).kind, "order_drift", id);
+        assert.equal((await q("SELECT status FROM vynvori_commerce.integration_inbox WHERE event_id=$1", [id])).rows[0].status, "quarantined");
+        assert.equal(await count("vynvori_commerce.reconciliation_findings", "code='ORDER_DRIFT' AND inbox_id=(SELECT id FROM vynvori_commerce.integration_inbox WHERE event_id=$1)", [id]), 1);
+      }
       assert.deepEqual(await totals("order_par"), { orders: 1, captures: 1, jobs: 2, outbox: 1, entitlements: 0 });
+      assert.deepEqual(await totals("order_race"), { orders: 1, captures: 1, jobs: 1, outbox: 1, entitlements: 0 });
+    });
+
+    await t.test("a quote that already backs a job on another order is quote_reused and commits nothing, not even the inbox row", async () => {
+      const used = (await q("SELECT quote_id::text AS q FROM vynvori_production.production_jobs WHERE medusa_order_id='order_u'")).rows[0].q;
+      const results = await Promise.all(Array.from({ length: 5 }, () => recordVerifiedIntake(pool, eventFor("evt_reuse"), orderFor(seed, "order_reuse"), [{ ...lineFor(seed, "line_x"), quoteId: used }])));
+      assert.ok(results.every(r => r.kind === "quote_reused"), JSON.stringify(results));
+      assert.deepEqual(await totals("order_reuse"), none);
+      assert.equal(await count("vynvori_commerce.integration_inbox", "event_id='evt_reuse'"), 0);
     });
 
     await t.test("digital_entitlements: 50 racing inserts of one key give one row, born paid_pending_artifact, forward-only, never deleted", async () => {
