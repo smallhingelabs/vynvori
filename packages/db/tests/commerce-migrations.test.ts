@@ -15,16 +15,19 @@ const UP = () => readFileSync(join(planDir, "0001_commerce_core.sql"), "utf8");
 const DOWN = () => readFileSync(join(planDir, "rollback/0001_commerce_core.down.sql"), "utf8");
 const UP2 = () => readFileSync(join(planDir, "0002_bff_limits.sql"), "utf8");
 const DOWN2 = () => readFileSync(join(planDir, "rollback/0002_bff_limits.down.sql"), "utf8");
+const UP3 = () => readFileSync(join(planDir, "0003_order_intake.sql"), "utf8");
+const DOWN3 = () => readFileSync(join(planDir, "rollback/0003_order_intake.down.sql"), "utf8");
 const strip = (sql: string) => sql.replace(/--.*$/gm, "");
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here (the planSha256 argument alone is circular).
-const GOLDEN_PLAN_JSON_SHA256 = "c2f1d685d3723280a5f107a17f5ade695e70d533c6f12608a381fd74b3f991d4";
+const GOLDEN_PLAN_JSON_SHA256 = "da17962f68559f5136ffb5791ce84b49468f462c714f06b4c07ac920a14015be";
 const GOLDEN_0001_SQL_SHA256 = "9f939d55d4c22b8e180d12d5f043d86540aa8db0d473b1f864a02dbb04ea5b72";
 const GOLDEN_0002_SQL_SHA256 = "bb5c49d7d8d0832161c32585c41185d43cc29dc5f261be447ea6862428677a21";
+const GOLDEN_0003_SQL_SHA256 = "9d30231eb0799f97211adfe55952ac71a058368841308c60427e0b73556e5c83";
 
-test("commerce plan loads, pins the reviewed SQL and lists 0001 (S3) then 0002 (S7; Root swap 2026-12-06)", () => {
+test("commerce plan loads, pins the reviewed SQL and lists 0001 (S3), 0002 (S7; Root swap 2026-12-06) then 0003 (S8 order intake)", () => {
   const plan = commerceMigrationPlan();
-  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_commerce_core.sql", "0002_bff_limits.sql"]);
+  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_commerce_core.sql", "0002_bff_limits.sql", "0003_order_intake.sql"]);
   assert.deepEqual(plan.plan.requires, ["vynvori_identity", "vynvori_composition"]);
   assert.equal(plan.plan.purpose, "vynvori-commerce"); assert.equal(plan.plan.journalSchema, "vynvori_commerce_migrations");
   assert.equal(sha(join(planDir, "plan.json")), GOLDEN_PLAN_JSON_SHA256);
@@ -33,6 +36,8 @@ test("commerce plan loads, pins the reviewed SQL and lists 0001 (S3) then 0002 (
   assert.equal(plan.migrations[0]!.sha256, GOLDEN_0001_SQL_SHA256);
   assert.equal(sha(join(planDir, "0002_bff_limits.sql")), GOLDEN_0002_SQL_SHA256);
   assert.equal(plan.migrations[1]!.sha256, GOLDEN_0002_SQL_SHA256);
+  assert.equal(sha(join(planDir, "0003_order_intake.sql")), GOLDEN_0003_SQL_SHA256);
+  assert.equal(plan.migrations[2]!.sha256, GOLDEN_0003_SQL_SHA256);
 });
 
 test("0002 is additive: two new vynvori_commerce tables, no grants, alters, drops, data or defaults for any limit", () => {
@@ -54,6 +59,31 @@ test("0002 rollback takes the runner's lock, refuses while a later migration or 
   assert.doesNotMatch(down, /\b(TRUNCATE|GRANT|UPDATE|CASCADE|DROP\s+SCHEMA)\b/i);
   assert.deepEqual([...down.matchAll(/DELETE\s+FROM\s+([\w.]+)/gi)].map(m => m[1]), ["vynvori_commerce_migrations.applied"], "only its own journal row");
   assert.doesNotMatch(down, /vynvori_(identity|composition|ledger|support)\b/);
+  assert.equal((down.match(/\bDO \$rollback\$/g) ?? []).length, 1);
+});
+
+test("0003 is additive: four new vynvori_commerce tables, no grants, alters, drops, data, definers, Medusa or ledger", () => {
+  const sql = strip(UP3());
+  assert.doesNotMatch(sql, /\b(GRANT|REVOKE|DROP|TRUNCATE\s+(TABLE\s+)?vynvori|ALTER|INSERT\s+INTO|DELETE\s+FROM|CREATE\s+(SCHEMA|ROLE|USER|EXTENSION)|SECURITY\s+DEFINER|medusa\w*\.|vynvori_ledger)\b/i, "keywords as whole words: the contract status 'revoked' is data");
+  for (const match of sql.matchAll(/CREATE\s+(?:TABLE|FUNCTION|INDEX\s+\w+\s+ON|TRIGGER\s+\w+\s+[\s\S]*?\bON)\s+(\w+)\./gi)) assert.equal(match[1], "vynvori_commerce", match[0]);
+  assert.deepEqual([...sql.matchAll(/CREATE TABLE vynvori_commerce\.(\w+)/g)].map(m => m[1]), ["commerce_orders", "commerce_order_events", "digital_entitlements", "reconciliation_findings"]);
+  assert.doesNotMatch(sql, /DEFAULT\s+(now\(\)\s*\+|interval|'\d|\d)/i, "no price, amount, lifetime or count default");
+  for (const table of ["commerce_orders", "commerce_order_events", "digital_entitlements", "reconciliation_findings"]) assert.match(sql, new RegExp(`BEFORE TRUNCATE ON vynvori_commerce\\.${table}`), table + " truncate");
+  assert.match(sql, /commerce_orders_immutable BEFORE UPDATE OR DELETE/);
+  assert.match(sql, /commerce_order_events_immutable BEFORE UPDATE OR DELETE/);
+  assert.match(sql, /digital_entitlements_no_delete BEFORE DELETE/);
+  assert.match(sql, /reconciliation_findings_no_delete BEFORE DELETE/);
+});
+
+test("0003 rollback takes the runner's lock, refuses while a later migration or any intake row exists, and touches only 0003", () => {
+  const down = strip(DOWN3());
+  assert.match(down, /pg_advisory_xact_lock\(742110, 5\)/);
+  assert.match(down, /refusing rollback: a later commerce migration/);
+  assert.match(down, /refusing rollback: intake rows exist/);
+  assert.doesNotMatch(down, /\b(TRUNCATE|GRANT|UPDATE|CASCADE|DROP\s+SCHEMA)\b/i);
+  assert.deepEqual([...down.matchAll(/DELETE\s+FROM\s+([\w.]+)/gi)].map(m => m[1]), ["vynvori_commerce_migrations.applied"], "only its own journal row");
+  assert.deepEqual([...down.matchAll(/DROP\s+TABLE\s+([\w.]+)/gi)].map(m => m[1]).sort(), ["vynvori_commerce.commerce_order_events", "vynvori_commerce.commerce_orders", "vynvori_commerce.digital_entitlements", "vynvori_commerce.reconciliation_findings"]);
+  assert.doesNotMatch(down, /vynvori_(identity|composition|ledger|support|production)\b/);
   assert.equal((down.match(/\bDO \$rollback\$/g) ?? []).length, 1);
 });
 
@@ -153,10 +183,10 @@ test("commerce journal: prerequisites, apply, replay, drift, rollback guards and
       assert.equal(await exists("vynvori_commerce"), false); assert.equal(await exists("vynvori_commerce_migrations"), false);
     });
     await t.test("apply creates the schema and journal once; replay applies nothing", async () => {
-      assert.deepEqual(await apply(), { applied: 2, total: 2, planSha256: commerceMigrationPlan().digest });
+      assert.deepEqual(await apply(), { applied: 3, total: 3, planSha256: commerceMigrationPlan().digest });
       assert.equal((await apply()).applied, 0);
       const tables = (await q("SELECT table_name FROM information_schema.tables WHERE table_schema='vynvori_commerce' ORDER BY 1")).rows.map(r => r.table_name);
-      assert.deepEqual(tables, ["bff_idempotency", "commerce_quotes", "integration_inbox", "integration_outbox", "rate_limit_buckets"]);
+      assert.deepEqual(tables, ["bff_idempotency", "commerce_order_events", "commerce_orders", "commerce_quotes", "digital_entitlements", "integration_inbox", "integration_outbox", "rate_limit_buckets", "reconciliation_findings"]);
     });
     await t.test("a tampered journal or a journal without its schema is HISTORY_OR_SCHEMA_DRIFT", async () => {
       await q("UPDATE vynvori_commerce_migrations.applied SET sha256=$1 WHERE file='0001_commerce_core.sql'", ["0".repeat(64)]);
@@ -169,22 +199,36 @@ test("commerce journal: prerequisites, apply, replay, drift, rollback guards and
     });
     await t.test("rollback on an empty schema removes it and its journal; up again passes the drift check", async () => {
       await assert.rejects(q(DOWN()), /later commerce migration/, "0001 down refuses while 0002 is applied");
+      await assert.rejects(q(DOWN2()), /later commerce migration/, "0002 down refuses while 0003 is applied");
+      await q(DOWN3());
+      assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_commerce_migrations.applied")).rows[0].n, 2, "0003 down removes only its own journal row");
+      assert.equal((await q("SELECT to_regclass('vynvori_commerce.commerce_orders') AS t")).rows[0].t, null);
+      assert.equal((await apply()).applied, 1, "0003 re-applies after its own rollback");
+      await q(DOWN3());
       await q(DOWN2());
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_commerce_migrations.applied")).rows[0].n, 1, "0002 down removes only its own journal row");
       assert.equal((await q("SELECT to_regclass('vynvori_commerce.bff_idempotency') AS t")).rows[0].t, null);
-      assert.equal((await apply()).applied, 1, "0002 re-applies after its own rollback");
+      assert.equal((await apply()).applied, 2, "0002 and 0003 re-apply after their rollbacks");
+      await q(DOWN3());
       await q(DOWN2());
       await q(DOWN());
       assert.equal(await exists("vynvori_commerce"), false); assert.equal(await exists("vynvori_commerce_migrations"), false);
       assert.ok(await exists("vynvori_composition") && await exists("vynvori_identity"), "prerequisites untouched");
-      assert.equal((await apply()).applied, 2);
+      assert.equal((await apply()).applied, 3);
     });
     await t.test("rollback refuses while a later migration is journaled or any commerce row exists", async () => {
-      await q("INSERT INTO vynvori_commerce_migrations.applied(file,sha256) VALUES('0003_later.sql',$1)", ["1".repeat(64)]);
+      await q("INSERT INTO vynvori_commerce_migrations.applied(file,sha256) VALUES('0004_later.sql',$1)", ["1".repeat(64)]);
+      await assert.rejects(q(DOWN3()), /later commerce migration/);
       await assert.rejects(q(DOWN2()), /later commerce migration/);
       await assert.rejects(q(DOWN()), /later commerce migration/);
-      await q("DELETE FROM vynvori_commerce_migrations.applied WHERE file='0003_later.sql'");
+      await q("DELETE FROM vynvori_commerce_migrations.applied WHERE file='0004_later.sql'");
       const owner = (await q("INSERT INTO vynvori_identity.profiles(id,issuer,subject) VALUES(gen_random_uuid(),'https://synthetic.invalid','s-rollback') RETURNING id")).rows[0].id;
+      await q("BEGIN");
+      try {
+        await q("INSERT INTO vynvori_commerce.reconciliation_findings(id,finding_key,code,medusa_order_id,detail,state) VALUES(gen_random_uuid(),'inbox:x:quarantine','ORDER_MISMATCH','order_x','{}','open')");
+        await assert.rejects(q(DOWN3()), /intake rows exist/);
+      } finally { await q("ROLLBACK"); }
+      await q(DOWN3());
       await q("INSERT INTO vynvori_commerce.bff_idempotency(owner_user_id,operation,idempotency_key,request_sha256,state,claim_token) VALUES($1,'CHECKOUT','key-00000001',$2,'pending',gen_random_uuid())", [owner, "3".repeat(64)]);
       await assert.rejects(q(DOWN2()), /idempotency rows exist/);
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_commerce.bff_idempotency")).rows[0].n, 1, "a refused 0002 rollback drops nothing");
