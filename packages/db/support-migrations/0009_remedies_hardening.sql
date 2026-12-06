@@ -13,6 +13,9 @@
 --      Approvals and withdrawals now take the exclusive half of the runner's advisory lock (742110, 8) to their commit, and authorize takes the shared
 --      half first of all (before the staff gate and the case lock, so the order of locks is the same everywhere and cannot deadlock with a rollback
 --      that holds the same lock exclusively and then locks the remedy tables).
+--      Both waits are bounded (lock_timeout 3 s, then SQLSTATE 55P03 and nothing written; the caller's own setting is restored after the wait), and an
+--      authorization refuses to run outside READ COMMITTED (a fixed snapshot would not see a withdrawal that committed during the wait). The terms command
+--      must be run in autocommit and an authorization must be the first statement of its transaction (the library uses autocommit on a pool).
 --   4. The staff read returned every dry run of a case. It now returns the 1000 NEWEST, oldest first within them.
 --
 -- NOT FIXED HERE (documented in ADR-0027 "M8a SA8 hardening" as preconditions of any live executor): authorize appends no case event, so a holder of a
@@ -39,6 +42,7 @@ DECLARE
   v_now timestamptz;
   v_policy jsonb;
   v_terms jsonb;
+  v_lock_timeout text;
 BEGIN
   v_ok := CASE p_remedy_kind
     WHEN 'credit_adjustment' THEN p_credit_units >= 1 AND p_order_line_id IS NULL AND p_refund_minor_units IS NULL AND p_refund_currency IS NULL AND p_replacement_source_version_id IS NULL AND p_replacement_source_sha256 IS NULL
@@ -56,7 +60,15 @@ BEGIN
   -- 0009: the shared half of the terms lock, taken BEFORE any other lock so every path takes locks in the same order (this one, then the case row).
   -- A terms approval or withdrawal takes the exclusive half and holds it to its commit, so an authorization either finishes before it or reads it.
   -- Key 8 is the support runner's own lock (742110, 8): a migration or a rollback also holds it exclusively, so no decision is written mid-migration.
+  -- The wait is bounded (3 s, then SQLSTATE 55P03 and nothing is written) so a stalled holder cannot pile up pool connections; the caller's own lock_timeout is restored
+  -- afterwards, so the later case-row wait keeps its previous bound. The fix reads the withdrawal with a fresh snapshot after the wait, which only READ COMMITTED gives.
+  v_lock_timeout := pg_catalog.current_setting('lock_timeout');
+  PERFORM pg_catalog.set_config('lock_timeout', '3s', true);
   PERFORM pg_catalog.pg_advisory_xact_lock_shared(742110, 8);
+  PERFORM pg_catalog.set_config('lock_timeout', v_lock_timeout, true);
+  IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'remedy authorization needs READ COMMITTED' USING ERRCODE = 'invalid_transaction_state';
+  END IF;
 
   SELECT c.owner_profile_id INTO v_owner FROM vynvori_support.support_cases c WHERE c.case_id = p_case_id AND c.storefront_id = p_storefront;
   SELECT a.r_allowed AS g_allowed, a.r_audit_id AS g_audit_id, a.r_grant_id AS g_grant_id INTO v_gate
@@ -121,13 +133,17 @@ RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, p
 DECLARE
   v_existing vynvori_support.remedy_terms_approvals%ROWTYPE;
   v_seq bigint;
+  v_lock_timeout text;
 BEGIN
   IF p_approval_id IS NULL OR p_terms_version IS NULL OR p_action IS NULL OR p_actor_ref IS NULL OR p_reason_code IS NULL OR p_action NOT IN ('approve','withdraw') THEN
     RAISE EXCEPTION 'every argument is required and the action is approve or withdraw' USING ERRCODE = 'invalid_parameter_value';
   END IF;
   -- 0009: the exclusive half of the terms lock (see support_remedy_authorize). Held to the commit of this statement, so a decision that reads the terms
   -- after a withdrawal's timestamp also sees the withdrawal. Run in autocommit; a caller that holds a transaction open holds every authorization back.
+  v_lock_timeout := pg_catalog.current_setting('lock_timeout');
+  PERFORM pg_catalog.set_config('lock_timeout', '3s', true);
   PERFORM pg_catalog.pg_advisory_xact_lock(742110, 8);
+  PERFORM pg_catalog.set_config('lock_timeout', v_lock_timeout, true);
   SELECT * INTO v_existing FROM vynvori_support.remedy_terms_approvals a WHERE a.approval_id = p_approval_id;
   IF FOUND THEN
     IF v_existing.terms_version = p_terms_version AND v_existing.action = p_action AND v_existing.approved_by = p_actor_ref AND v_existing.reason_code = p_reason_code THEN

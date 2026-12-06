@@ -181,6 +181,12 @@ test("pure (0009): authorize takes the shared terms lock before any other lock, 
   const decide = strip(fnText(SQL9(), "support_remedy_terms_decide"));
   assert.ok(decide.indexOf("pg_advisory_xact_lock(742110, 8)") > decide.indexOf("END IF;") && decide.indexOf("pg_advisory_xact_lock(742110, 8)") < decide.indexOf("SELECT * INTO v_existing"), "the exclusive lock comes after validation and before any read");
   assert.ok(!/pg_advisory_xact_lock_shared/.test(decide), "approvals take the exclusive half only");
+  for (const [name, text] of [["authorize", body], ["terms_decide", decide]] as const) {
+    const lock = text.search(/pg_advisory_xact_lock(?:_shared)?\(742110, 8\)/);
+    const set = text.indexOf("set_config('lock_timeout', '3s', true)"), restore = text.indexOf("set_config('lock_timeout', v_lock_timeout, true)");
+    assert.ok(set >= 0 && set < lock && lock < restore, name + ": the wait for the terms lock is bounded to 3 s and the caller's setting is restored right after");
+  }
+  assert.ok(body.indexOf("current_setting('transaction_isolation') <> 'read committed'") > body.indexOf("set_config('lock_timeout', v_lock_timeout, true)") && body.indexOf("current_setting('transaction_isolation') <> 'read committed'") < gate, "authorize refuses a non-READ-COMMITTED transaction after the lock and before the staff gate");
   assert.match(strip(fnText(SQL9(), "support_remedy_staff_get")), /ORDER BY x\.created_at DESC, x\.dry_run_id LIMIT 1000\) r;/, "the staff read is bounded to the 1000 newest dry runs");
 });
 
@@ -635,6 +641,32 @@ test("SA8 remedy authority and dry runs under support 0007 with dedicated non-su
       } finally { await holder.query("ROLLBACK").catch(() => undefined); holder.release(); await spare.end().catch(() => undefined); }
       const rows = (await admin.query("SELECT a.action, a.decided_at >= d.created_at AS after FROM vynvori_support.remedy_terms_approvals a, vynvori_support.remedy_decisions d WHERE d.case_id = $1 AND a.terms_version = $2 ORDER BY a.approval_seq DESC LIMIT 1", [c2.caseId, v2])).rows[0];
       assert.deepEqual(rows, { action: "withdraw", after: true }, "the withdrawal is stamped after the decision it waited for");
+    });
+
+    await t.test("0009 bounded wait and isolation: a stalled terms command makes an authorization fail with UNAVAILABLE after about 3 s and write nothing; a non-READ-COMMITTED transaction is refused", async () => {
+      await ensureTerms();
+      const c = await remedyCase();
+      const holder = await wide.connect();
+      try {
+        await holder.query("BEGIN");
+        await holder.query("SELECT pg_advisory_xact_lock(742110, 8)");
+        const started = Date.now();
+        const result = await authorize(runtime, c);
+        const waited = Date.now() - started;
+        assert.deepEqual(result, { ok: false, code: "UNAVAILABLE" });
+        assert.ok(waited >= 2500 && waited < 8000, "the wait is bounded at about 3 s: " + waited);
+        await holder.query("ROLLBACK");
+        assert.equal((await admin.query("SELECT count(*)::int n FROM vynvori_support.remedy_decisions WHERE case_id = $1", [c.caseId])).rows[0].n, 0, "nothing was written");
+        assert.ok((await authorize(runtime, c)).ok, "and the same command succeeds once the lock is free (the timeout was local to the failed call)");
+      } finally { await holder.query("ROLLBACK").catch(() => undefined); holder.release(); }
+      const c2 = await remedyCase();
+      const rr = await wide.connect();
+      try {
+        await rr.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        await assert.rejects(rr.query("SELECT vynvori_support.support_remedy_authorize($1,$2,$3,$4,'credit_adjustment',$5,$6,3,'pkg-1','f','n','c',5,NULL,NULL,NULL,NULL,NULL,$7,600,NULL) AS r",
+          [staff.fin, c2.caseId, STORE, randomUUID(), "scope-rr-" + c2.caseId.slice(0, 8), key("rr"), step()]), sqlCode("25000"));
+      } finally { await rr.query("ROLLBACK").catch(() => undefined); rr.release(); }
+      assert.equal((await admin.query("SELECT count(*)::int n FROM vynvori_support.remedy_decisions WHERE case_id = $1", [c2.caseId])).rows[0].n, 0);
     });
 
     await t.test("0009 dry-run cap: the staff read returns the 1000 newest dry runs of a case, oldest first within them", async () => {
