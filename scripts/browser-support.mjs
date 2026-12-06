@@ -29,8 +29,9 @@ async function build(root) {
     import { createElement } from "react";
     import { createRoot } from "react-dom/client";
     import { CaseDetailApp, CaseListApp, NoticesApp } from "./support-app";
+    import { StaffCaseApp, StaffInboxApp } from "./staff-app";
     const url = new URL(location.href), parts = url.pathname.split("/").filter(Boolean);
-    const element = parts.length === 2 ? createElement(CaseListApp) : parts[2] === "notices" ? createElement(NoticesApp, { caseId: url.searchParams.get("case") ?? undefined }) : createElement(CaseDetailApp, { caseId: parts[2] });
+    const element = parts[0] === "staff" ? (parts.length === 2 ? createElement(StaffInboxApp) : createElement(StaffCaseApp, { caseId: parts[2] })) : parts.length === 2 ? createElement(CaseListApp) : parts[2] === "notices" ? createElement(NoticesApp, { caseId: url.searchParams.get("case") ?? undefined }) : createElement(CaseDetailApp, { caseId: parts[2] });
     createRoot(document.getElementById("root")).render(element);`;
   const bundle = await esbuild.build({ stdin: { contents: entry, resolveDir: path.join(root, UI), loader: "tsx" }, bundle: true, write: false, format: "iife", platform: "browser", jsx: "automatic",
     define: { "process.env.NODE_ENV": '"production"' }, minify: true, logLevel: "silent" });
@@ -50,6 +51,7 @@ export async function runSupportScenarios({ browser, root, check, result, axe })
   const built = await build(root);
   try {
     const { FIXTURE_CASES, FIXTURE_NOTICES, FIXTURE_IDS, casesAnswer, caseAnswer, errorAnswer, noticesAnswer } = built.fixtures;
+    const { STAFF_CASES, staffInboxAnswer, staffCaseAnswer, staffNoticesAnswer, staffRemedyAnswer, staffReconciliationAnswer, staffCommandAnswer, staffErrorAnswer } = built.fixtures;
     const [OPEN, REVIEW, , RESOLVED] = FIXTURE_CASES;
     result.expectedRefusals ??= [];
     const run = (name, fn) => check(name, async () => { console.log(`[support-scenario] ${new Date().toISOString()} start ${name}`); return fn(); });
@@ -62,7 +64,7 @@ export async function runSupportScenarios({ browser, root, check, result, axe })
         const request = route.request(), target = new URL(request.url());
         if (target.origin !== ORIGIN) { result.externalRequests.push(request.url()); await route.abort(); return; }
         if (target.pathname === "/app.js") { await route.fulfill({ status: 200, contentType: "text/javascript", body: built.app }); return; }
-        if (target.pathname.startsWith("/account/support")) { await route.fulfill({ status: 200, contentType: "text/html", body: built.shell }); return; }
+        if (target.pathname.startsWith("/account/support") || target.pathname.startsWith("/staff/support")) { await route.fulfill({ status: 200, contentType: "text/html", body: built.shell }); return; }
         if (target.pathname.startsWith("/api/")) {
           const entry = { path: target.pathname + target.search, method: request.method(), headers: request.headers(), body: request.postData() };
           log.push(entry);
@@ -293,6 +295,210 @@ export async function runSupportScenarios({ browser, root, check, result, axe })
       await scenario({ url: "/account/support/notices?case=not-a-case-id", api: entry => (entry.path === "/api/v1/support/notices" ? ok(noticesAnswer([])) : null) }, async ({ page, log }) => {
         await page.waitForSelector("[data-sp-state='empty']");
         assert.deepEqual(log.map(entry => entry.path), ["/api/v1/support/notices"], "an invalid case filter is dropped, never sent");
+      });
+    });
+
+    // ------------------------------------------------------------------ staff (SA11) ------------------------------------------------------------------
+    const [S_OPEN, S_RECON] = STAFF_CASES;
+    const SB = "/api/v1/support/staff/cases";
+    const staffApi = (extra = () => null) => entry => {
+      const mine = extra(entry);
+      if (mine) return mine;
+      if (entry.path === SB) return ok(staffInboxAnswer());
+      const detail = new RegExp(`^${SB}/([0-9a-f-]{36})(\\?evidence=true)?$`).exec(entry.path);
+      const row = detail && STAFF_CASES.find(item => item.caseId === detail[1]);
+      if (row) return ok(staffCaseAnswer(row, Boolean(detail[2])));
+      if (entry.path.endsWith("/notices")) return ok(staffNoticesAnswer());
+      if (entry.path.endsWith("/remedy")) return ok(staffRemedyAnswer());
+      if (entry.path.endsWith("/reconciliation")) return ok(staffReconciliationAnswer());
+      return null;
+    };
+    for (const [width, height] of SUPPORT_VIEWPORTS) {
+      await run(`Support staff screens: the inbox and each kind of case fit ${width}x${height}, have no WCAG axe violation, and survive 200% text with every section loaded`, async () => {
+        for (const [route, heading] of [["/staff/support", "Case inbox"], ...STAFF_CASES.map(row => [`/staff/support/${row.caseId}`, null])]) {
+          await scenario({ viewport: [width, height], url: route, api: staffApi() }, async ({ page }) => {
+            await page.waitForSelector("[data-sp-state='ready']");
+            if (heading) assert.equal(await page.locator("h1").innerText(), heading, route);
+            assert.equal(await page.locator("h1").count(), 1, route);
+            for (const name of ["Load evidence", "Load notices", "Load remedy record", "Load reconciliation"]) {
+              const button = page.getByRole("button", { name });
+              if (await button.count()) { await button.click(); await page.waitForSelector(`[data-sp-section][data-sp-section-state='ready']`); }
+            }
+            await until(async () => (await page.locator("[data-sp-section-state='loading'],[data-sp-section-state='idle']").count()) === 0 || (await page.locator("[data-sp-section-state='idle']").count()) === 0, "sections settled");
+            await axeScan(page, `${route} at ${width}`);
+            await fits(page, `${route} at ${width}`);
+            await doubleText(page);
+            await fits(page, `${route} at ${width}, 200% text`);
+            await axeScan(page, `${route} at ${width}, 200% text`);
+          });
+        }
+      });
+    }
+
+    await run("Support staff screens: a caller without the grant sees the closed state, an empty inbox says so, the filter asks for that state, and 'Show more' appends and moves focus", async () => {
+      await scenario({ url: "/staff/support", api: () => ok(staffErrorAnswer("SUPPORT_FORBIDDEN"), 403), refusals: [403] }, async ({ page }) => {
+        await page.waitForSelector("[data-sp-problem='no_access']");
+        assert.match(await page.locator("main").innerText(), /This area is not open to your account/);
+        assert.equal(await page.locator("article").count(), 0);
+        assert.ok(!(await page.locator("main").innerText()).includes("server detail"));
+        await axeScan(page, "staff no access");
+      });
+      await scenario({ url: "/staff/support", api: () => ok(staffInboxAnswer([])) }, async ({ page }) => {
+        await page.waitForSelector("[data-sp-state='empty']");
+        assert.match(await page.locator("main").innerText(), /No cases/);
+      });
+      const more = { ...S_OPEN, caseId: "00000000-0000-4000-8000-0000000000e1" };
+      await scenario({ url: "/staff/support", api: entry => (entry.path === SB ? ok(staffInboxAnswer(STAFF_CASES, "n2")) : entry.path === `${SB}?after=n2` ? ok(staffInboxAnswer([more])) : entry.path === `${SB}?state=reconciling` ? ok(staffInboxAnswer([S_RECON])) : null) }, async ({ page, log }) => {
+        await page.waitForSelector("[data-sp-state='ready']");
+        await page.getByRole("button", { name: "Show more cases" }).press("Enter");
+        await until(async () => (await page.locator("article").count()) === 5, "five cases");
+        await until(async () => page.evaluate(() => document.activeElement?.closest("article")?.getAttribute("data-sp-focus") === "true"), "focus on the first new case");
+        await page.getByLabel("Show cases that are").selectOption("reconciling");
+        await page.getByRole("button", { name: "Apply filter" }).click();
+        await until(async () => (await page.locator("article").count()) === 1, "one filtered case");
+        assert.deepEqual(log.map(entry => entry.path), [SB, `${SB}?after=n2`, `${SB}?state=reconciling`]);
+        await axeScan(page, "staff inbox filtered");
+      });
+    });
+
+    await run("Support staff screens: records load only when asked (each read is an audit read); evidence is text, never markup", async () => {
+      await scenario({ url: `/staff/support/${S_RECON.caseId}`, api: staffApi() }, async ({ page, log }) => {
+        await page.waitForSelector("[data-sp-state='ready']");
+        assert.deepEqual(log.map(entry => entry.path), [`${SB}/${S_RECON.caseId}`], "only the case and its timeline load with the page");
+        await page.getByRole("button", { name: "Load evidence" }).click();
+        await page.waitForSelector("[data-sp-section='sp-evidence'][data-sp-section-state='ready']");
+        assert.match(await page.locator("[data-sp-section='sp-evidence']").innerText(), /<b>not markup<\/b>/);
+        assert.equal(await page.locator("[data-sp-section='sp-evidence'] b").count(), 0);
+        await page.getByRole("button", { name: "Load remedy record" }).click();
+        await page.waitForSelector("[data-sp-section='sp-remedy'][data-sp-section-state='ready']");
+        await page.getByRole("button", { name: "Load reconciliation" }).click();
+        await page.waitForSelector("[data-sp-section='sp-reconciliation'][data-sp-section-state='ready']");
+        assert.match(await page.locator("main").innerText(), /reconciled_delivered/);
+        assert.deepEqual(log.map(entry => entry.path), [`${SB}/${S_RECON.caseId}`, `${SB}/${S_RECON.caseId}?evidence=true`, `${SB}/${S_RECON.caseId}/remedy`, `${SB}/${S_RECON.caseId}/reconciliation`]);
+      });
+      await scenario({ url: `/staff/support/${S_OPEN.caseId}`, api: staffApi(entry => (entry.path.endsWith("evidence=true") ? ok(staffErrorAnswer("SUPPORT_FORBIDDEN"), 403) : null)), refusals: [403] }, async ({ page }) => {
+        await page.waitForSelector("[data-sp-state='ready']");
+        await page.getByRole("button", { name: "Load evidence" }).click();
+        await page.waitForSelector("[data-sp-section='sp-evidence'] [data-sp-problem='no_access']");
+        assert.match(await page.locator("[data-sp-section='sp-evidence']").innerText(), /This area is not open to your account/);
+        assert.equal(await page.locator("[data-sp-state='ready'] h2:has-text('Summary')").count(), 1, "the rest of the case is still shown");
+      });
+    });
+
+    await run("Support staff screens: a note, an assignment and a move are each sent once with the revision on screen and one key per unchanged input; a conflict reloads the case", async () => {
+      let revision = 1, posts = 0;
+      const api = staffApi(entry => {
+        if (entry.path === "/api/auth/csrf") return csrf;
+        if (entry.method === "POST") {
+          posts += 1;
+          if (entry.path.endsWith("/notes")) return posts === 1 ? ok(staffErrorAnswer("SUPPORT_UNAVAILABLE"), 503) : ok(staffCommandAnswer(S_OPEN, "open", revision), 201);
+          if (entry.path.endsWith("/assign")) return ok(staffCommandAnswer(S_OPEN, "assigned", (revision += 1)), 201);
+          if (entry.path.endsWith("/transition")) { const previous = revision; revision = 9; return previous === 2 ? ok(staffErrorAnswer("SUPPORT_CONFLICT", { currentRevision: 9 }), 409) : ok(staffErrorAnswer("SUPPORT_REFUSED", { reason: "ILLEGAL_TRANSITION" }), 409); }
+        }
+        if (entry.path === `${SB}/${S_OPEN.caseId}`) return ok({ ...staffCaseAnswer(S_OPEN), case: { ...staffCaseAnswer(S_OPEN).case, revision } });
+        return null;
+      });
+      await scenario({ url: `/staff/support/${S_OPEN.caseId}`, api, refusals: [503, 409] }, async ({ page, log }) => {
+        await page.waitForSelector("[data-sp-state='ready']");
+        const note = page.locator("[data-sp-command='sp-note']");
+        await note.getByRole("button", { name: "Add note" }).click({ force: true });
+        assert.equal(log.filter(entry => entry.method === "POST").length, 0, "an empty note sends nothing");
+        await note.getByLabel("Note").fill("checked the print");
+        await note.getByRole("button", { name: "Add note" }).click();
+        await note.locator("[data-sp-problem='send_unconfirmed']").waitFor();
+        assert.match(await note.innerText(), /will not be applied twice|not be applied twice/);
+        assert.equal(await note.getByLabel("Note").inputValue(), "checked the print");
+        await note.getByRole("button", { name: "Add note" }).dblclick();
+        await until(async () => /note was added/.test(await note.locator(".sp-sent").innerText()), "the note went through");
+        const posts1 = log.filter(entry => entry.method === "POST" && entry.path.endsWith("/notes"));
+        assert.equal(posts1.length, 2, "one failed attempt and one retry (a double click is one request)");
+        assert.equal(posts1[0].headers["idempotency-key"], posts1[1].headers["idempotency-key"], "the retry of the same note carries the same key");
+        assert.equal(posts1[1].headers["x-vynvori-csrf"], "fixture-token");
+        assert.deepEqual(JSON.parse(posts1[1].body), { kind: "staff_note", body: "checked the print" });
+        assert.equal(await note.getByLabel("Note").inputValue(), "", "the note box is cleared after success");
+
+        const assign = page.locator("[data-sp-command='sp-assign']");
+        await assign.getByLabel("Assignee profile id").fill("not an id");
+        assert.equal(await assign.getByRole("button", { name: "Assign case" }).getAttribute("aria-disabled"), "true");
+        await assign.getByLabel("Assignee profile id").fill(S_RECON.assigneeProfileId);
+        await assign.getByRole("button", { name: "Assign case" }).click();
+        await until(async () => /was assigned/.test(await assign.locator(".sp-sent").innerText()), "assigned");
+        const assignPost = log.find(entry => entry.path.endsWith("/assign"));
+        assert.deepEqual(JSON.parse(assignPost.body), { assigneeProfileId: S_RECON.assigneeProfileId, expectedRevision: 1 });
+        await until(async () => /Revision\s*2/.test(await page.locator("#sp-summary-h").locator("xpath=..").innerText()), "the summary shows the new revision");
+
+        const move = page.locator("[data-sp-command='sp-transition']");
+        await move.getByLabel("New state").selectOption("under_review");
+        await move.getByLabel("Reason code").fill("needs_more_detail");
+        await move.getByRole("button", { name: "Move case" }).click();
+        await move.locator("[data-sp-problem='conflict']").waitFor();
+        const transitionPost = log.find(entry => entry.path.endsWith("/transition"));
+        assert.deepEqual(JSON.parse(transitionPost.body), { toState: "under_review", reasonCode: "needs_more_detail", expectedRevision: 2 });
+        await until(async () => /Revision\s*9/.test(await page.locator("#sp-summary-h").locator("xpath=..").innerText()), "a conflict reloads the case at its new revision");
+        await move.getByRole("button", { name: "Move case" }).click();
+        await move.locator("[data-sp-problem='refused']").waitFor();
+        assert.match(await move.innerText(), /cannot move to that state/);
+        assert.ok(!(await page.locator("main").innerText()).includes("server detail"));
+        await axeScan(page, "staff commands");
+      });
+    });
+
+    await run("Support staff screens: escalating a held case sends its reason and revision; a case that is not found shows no commands; the keyboard reaches a command", async () => {
+      await scenario({ url: `/staff/support/${S_RECON.caseId}`, api: staffApi(entry => (entry.path === "/api/auth/csrf" ? csrf : entry.method === "POST" ? ok({ escalation: { caseId: S_RECON.caseId, escalationId: "00000000-0000-4000-8000-0000000000f1", replayed: false } }, 201) : null)) }, async ({ page, log }) => {
+        await page.waitForSelector("[data-sp-state='ready']");
+        const escalate = page.locator("[data-sp-command='sp-escalate']");
+        await escalate.getByLabel("Reason code").focus();
+        await page.keyboard.type("needs_human");
+        await page.keyboard.press("Tab");
+        assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Escalate case");
+        await page.keyboard.press("Enter");
+        await until(async () => /escalation was recorded/.test(await escalate.locator(".sp-sent").innerText()), "escalated");
+        assert.deepEqual(JSON.parse(log.find(entry => entry.method === "POST").body), { reasonCode: "needs_human", expectedRevision: 4 });
+      });
+      await scenario({ url: `/staff/support/${FIXTURE_IDS.unknown}`, api: () => ok(staffErrorAnswer("SUPPORT_NOT_FOUND"), 404), refusals: [404] }, async ({ page }) => {
+        await page.waitForSelector("[data-sp-problem='not_found']");
+        assert.equal(await page.locator("textarea").count(), 0);
+        assert.equal(await page.getByRole("button").count(), 0);
+        await axeScan(page, "staff case not found");
+      });
+    });
+
+    await run("Support staff screens: a retry of the same command after a lost answer keeps its key and its revision even if the case was reloaded meanwhile; loaded records are read again after a command", async () => {
+      let revision = 1, transitions = 0;
+      const api = staffApi(entry => {
+        if (entry.path === "/api/auth/csrf") return csrf;
+        if (entry.method === "POST" && entry.path.endsWith("/transition")) { transitions += 1; return transitions === 1 ? ok(staffErrorAnswer("SUPPORT_UNAVAILABLE"), 503) : ok(staffCommandAnswer(S_OPEN, "under_review", 3), 201); }
+        if (entry.method === "POST" && entry.path.endsWith("/assign")) return ok(staffCommandAnswer(S_OPEN, "assigned", (revision = 2)), 201);
+        if (entry.method === "POST" && entry.path.endsWith("/notes")) return ok(staffCommandAnswer(S_OPEN, "open", revision), 201);
+        if (entry.path === `${SB}/${S_OPEN.caseId}`) return ok({ ...staffCaseAnswer(S_OPEN), case: { ...staffCaseAnswer(S_OPEN).case, revision } });
+        return null;
+      });
+      await scenario({ url: `/staff/support/${S_OPEN.caseId}`, api, refusals: [503] }, async ({ page, log }) => {
+        await page.waitForSelector("[data-sp-state='ready']");
+        const move = page.locator("[data-sp-command='sp-transition']");
+        await move.getByLabel("New state").selectOption("under_review");
+        await move.getByLabel("Reason code").fill("needs_more_detail");
+        await move.getByRole("button", { name: "Move case" }).click();
+        await move.locator("[data-sp-problem='send_unconfirmed']").waitFor();
+        const assign = page.locator("[data-sp-command='sp-assign']");
+        await assign.getByLabel("Assignee profile id").fill(S_RECON.assigneeProfileId);
+        await assign.getByRole("button", { name: "Assign case" }).click();
+        await until(async () => /Revision\s*2/.test(await page.locator("#sp-summary-h").locator("xpath=..").innerText()), "the case was reloaded at revision 2");
+        await move.getByRole("button", { name: "Move case" }).click();
+        await until(async () => /case was moved/.test(await move.locator(".sp-sent").innerText()), "the retry went through");
+        const posts = log.filter(entry => entry.path.endsWith("/transition"));
+        assert.equal(posts.length, 2);
+        assert.equal(posts[0].headers["idempotency-key"], posts[1].headers["idempotency-key"], "same command, same key");
+        assert.equal(JSON.parse(posts[0].body).expectedRevision, 1);
+        assert.equal(JSON.parse(posts[1].body).expectedRevision, 1, "the revision of the first send, not the one on screen now");
+        await page.getByRole("button", { name: "Load evidence" }).click();
+        await page.waitForSelector("[data-sp-section='sp-evidence'][data-sp-section-state='ready']");
+        assert.equal(await page.evaluate(() => document.activeElement?.id), "sp-evidence-h", "focus moves to the heading when the load button goes away");
+        const before = log.filter(entry => entry.path.endsWith("evidence=true")).length;
+        const note = page.locator("[data-sp-command='sp-note']");
+        await note.getByLabel("Note").fill("one more thing");
+        await note.getByRole("button", { name: "Add note" }).click();
+        await until(async () => log.filter(entry => entry.path.endsWith("evidence=true")).length === before + 1, "loaded evidence was read again after the note");
       });
     });
   } finally { built.remove(); }
