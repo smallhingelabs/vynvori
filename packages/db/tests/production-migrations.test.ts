@@ -1,0 +1,183 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { Client } from "pg";
+import { applyProductionMigrations, productionMigrationPlan, ProductionMigrationError } from "../src/production-migrations";
+import { commerceTarget, dropCommerce, freshPrerequisitesOnly, seedFrozenVersion } from "./commerce-fixture";
+
+// M4 S8, production journal 0001 (Root allocation 2026-12-06: journal 0001_production_jobs_intake, advisory lock 742110/6).
+const planDir = new URL("../production-migrations", import.meta.url).pathname;
+const code = (c: string) => (e: unknown) => e instanceof ProductionMigrationError && e.code === c;
+const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+const UP = () => readFileSync(join(planDir, "0001_production_jobs_intake.sql"), "utf8");
+const DOWN = () => readFileSync(join(planDir, "rollback/0001_production_jobs_intake.down.sql"), "utf8");
+const strip = (sql: string) => sql.replace(/--.*$/gm, "");
+
+// Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here.
+const GOLDEN_PLAN_JSON_SHA256 = "0afaa0c480b54151cd3493843ab11f7a94892ecb62bcd485eebcacf31a664ca9";
+const GOLDEN_0001_SQL_SHA256 = "89a7ba5b5298c3675a1fced237b7db8e3784cbeef51a024f936f041199b3ecca";
+const INTAKE_FN = "vynvori_production.intake_production_job";
+const STATES = ["pending_asset_verification", "cancelled_before_release", "production_exception"];
+
+test("production plan loads, pins the reviewed SQL, requires identity + composition and lists only 0001", () => {
+  const plan = productionMigrationPlan();
+  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_production_jobs_intake.sql"]);
+  assert.equal(sha(join(planDir, "plan.json")), GOLDEN_PLAN_JSON_SHA256);
+  assert.equal(plan.digest, GOLDEN_PLAN_JSON_SHA256);
+  assert.equal(sha(join(planDir, "0001_production_jobs_intake.sql")), GOLDEN_0001_SQL_SHA256);
+  assert.equal(plan.migrations[0]!.sha256, GOLDEN_0001_SQL_SHA256);
+  const raw = JSON.parse(readFileSync(join(planDir, "plan.json"), "utf8")) as { requires: string[]; journalSchema: string };
+  assert.deepEqual(raw.requires, ["vynvori_identity", "vynvori_composition"]);
+  assert.equal(raw.journalSchema, "vynvori_production_migrations");
+});
+
+test("runner takes lock 742110/6 and refuses non-disposable targets before any statement", async () => {
+  const runner = readFileSync(new URL("../src/production-migrations.ts", import.meta.url), "utf8");
+  assert.match(runner, /pg_advisory_xact_lock\(742110, ?6\)/);
+  assert.doesNotMatch(runner, /742110, ?[0-57-9]\)/, "no other lock key");
+  const digest = productionMigrationPlan().digest;
+  await assert.rejects(applyProductionMigrations({} as Client, { database: "vynvori_m4_production_test", role: "synthetic", planSha256: digest }), code("TARGET_REJECTED"));
+  const remote = new Client({ host: "db.example.invalid", database: "vynvori_m4_production_test", user: "synthetic" });
+  await assert.rejects(applyProductionMigrations(remote, { database: "vynvori_m4_production_test", role: "synthetic", planSha256: digest }), code("TARGET_REJECTED"));
+  const local = new Client({ host: "127.0.0.1", database: "vynvori_production", user: "synthetic" });
+  await assert.rejects(applyProductionMigrations(local, { database: "vynvori_production", role: "synthetic", planSha256: digest }), code("TARGET_REJECTED"), "non-test database name");
+  await assert.rejects(applyProductionMigrations(local, { database: "vynvori_m4_production_test", role: "synthetic", planSha256: "0".repeat(64) }), code("TARGET_REJECTED"), "stale plan digest");
+});
+
+test("0001 is additive and stays in vynvori_production: no grants, roles, drops, alters, data, Medusa, commerce writes or ledger", () => {
+  const sql = strip(UP());
+  assert.doesNotMatch(sql, /\b(GRANT|DROP|TRUNCATE\s+(TABLE\s+)?vynvori|ALTER|DELETE\s+FROM|CREATE\s+(ROLE|USER|EXTENSION)|medusa\w*\.|vynvori_ledger|vynvori_commerce)\b/i);
+  for (const match of sql.matchAll(/CREATE\s+(?:TABLE|FUNCTION|INDEX\s+\w+\s+ON|TRIGGER\s+\w+\s+[\s\S]*?\bON)\s+(\w+)\./gi)) assert.equal(match[1], "vynvori_production", match[0]);
+  assert.deepEqual([...sql.matchAll(/INSERT INTO ([\w.]+)/g)].map(m => m[1]).sort(), ["vynvori_production.production_job_transitions", "vynvori_production.production_job_transitions", "vynvori_production.production_jobs"]);
+  assert.match(sql, /^CREATE SCHEMA vynvori_production;/m);
+  assert.doesNotMatch(sql, /DEFAULT\s+(now\(\)\s*\+|interval|'\d|\d)/i);
+  // The D9 state CHECK names exactly three states; nothing that means "released", "printed" or "shipped".
+  const check = /state text NOT NULL CHECK \(state IN \(([^)]*)\)\)/.exec(sql);
+  assert.ok(check); assert.deepEqual(check[1]!.split(",").map(s => s.trim().replace(/'/g, "")), STATES);
+  assert.match(sql, /CONSTRAINT production_jobs_order_line UNIQUE \(medusa_order_id, medusa_line_item_id\)/);
+  // Exactly two SECURITY DEFINER functions, revoked from PUBLIC; every function pins its search_path.
+  assert.equal((sql.match(/SECURITY DEFINER/g) ?? []).length, 2);
+  for (const fn of ["intake_production_job", "cancel_production_jobs_before_release"]) {
+    assert.match(sql, new RegExp(`REVOKE ALL ON FUNCTION vynvori_production\\.${fn}\\([^)]*\\) FROM PUBLIC`), fn);
+  }
+  for (const body of sql.split(/CREATE FUNCTION/).slice(1)) assert.match(body, /SET search_path = pg_catalog, pg_temp/);
+  assert.match(sql, /production_jobs_no_delete BEFORE DELETE/);
+  assert.match(sql, /production_jobs_no_truncate BEFORE TRUNCATE/);
+  assert.match(sql, /production_job_transitions_immutable BEFORE UPDATE OR DELETE/);
+});
+
+test("0001 rollback takes lock 6, refuses while a later migration or any job exists, and drops only what 0001 created", () => {
+  const down = strip(DOWN());
+  assert.match(down, /pg_advisory_xact_lock\(742110, 6\)/);
+  assert.match(down, /refusing rollback: a later production migration/);
+  assert.match(down, /refusing rollback: production jobs exist/);
+  assert.doesNotMatch(down, /\b(TRUNCATE|GRANT|UPDATE|DELETE\s+FROM)\b/i);
+  assert.equal((down.match(/CASCADE/g) ?? []).length, 1, "only the journal schema cascades");
+  assert.match(down, /DROP SCHEMA vynvori_production_migrations CASCADE;/);
+  assert.doesNotMatch(down, /vynvori_(identity|composition|ledger|support|commerce)\b/);
+  assert.equal((down.match(/\bDO \$rollback\$/g) ?? []).length, 1);
+});
+
+test("production journal and the job guards in disposable PostgreSQL", { skip: commerceTarget.skip }, async t => {
+  assert.ok(commerceTarget.url, "CI_REQUIRE_PG_TESTS=1 requires M4_TEST_POSTGRES_URL or M2_CREATIVE_DATABASE_URL");
+  const { client, database } = await freshPrerequisitesOnly("production");
+  const apply = () => applyProductionMigrations(client, { database, role: "synthetic", planSha256: productionMigrationPlan().digest });
+  const q = (text: string, values?: unknown[]) => client.query(text, values);
+  const exists = async (schema: string) => !!(await q("SELECT to_regnamespace($1) AS ns", [schema])).rows[0].ns;
+  const outsider = "vynvori_m4_outsider_" + randomUUID().replace(/-/g, "").slice(0, 12);
+  try {
+    await t.test("a missing prerequisite is PREREQUISITE_MISSING and leaves nothing behind", async () => {
+      await q("ALTER SCHEMA vynvori_composition RENAME TO vynvori_composition_hidden");
+      try { await assert.rejects(apply(), code("PREREQUISITE_MISSING")); } finally { await q("ALTER SCHEMA vynvori_composition_hidden RENAME TO vynvori_composition"); }
+      assert.equal(await exists("vynvori_production"), false); assert.equal(await exists("vynvori_production_migrations"), false);
+    });
+    await t.test("apply once, replay nothing, tampering is drift; up-down-up", async () => {
+      assert.deepEqual(await apply(), { applied: 1, total: 1, planSha256: productionMigrationPlan().digest });
+      assert.equal((await apply()).applied, 0);
+      await q("UPDATE vynvori_production_migrations.applied SET sha256=$1", ["0".repeat(64)]);
+      await assert.rejects(apply(), code("HISTORY_OR_SCHEMA_DRIFT"));
+      await q("UPDATE vynvori_production_migrations.applied SET sha256=$1", [GOLDEN_0001_SQL_SHA256]);
+      await q(DOWN());
+      assert.equal(await exists("vynvori_production"), false); assert.equal(await exists("vynvori_production_migrations"), false);
+      assert.ok(await exists("vynvori_composition") && await exists("vynvori_identity"), "prerequisites untouched");
+      assert.equal((await apply()).applied, 1);
+    });
+
+    const seed = await seedFrozenVersion(client);
+    const quote = randomUUID();
+    const intake = (job: string, order: string, line: string, scene = seed.scene) =>
+      q(`SELECT * FROM ${INTAKE_FN}($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [job, order, line, seed.owner, seed.storefront, quote, seed.composition, seed.version, scene, seed.profileId, seed.profileVersion]);
+    const directRow = (state: string, reason: string | null) => q(
+      "INSERT INTO vynvori_production.production_jobs(id,medusa_order_id,medusa_line_item_id,owner_user_id,storefront_id,quote_id,composition_id,composition_version_id,scene_sha256,print_profile_id,print_profile_version,state,state_reason) VALUES(gen_random_uuid(),'order_x',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+      [randomUUID().replace(/-/g, ""), seed.owner, seed.storefront, quote, seed.composition, seed.version, seed.scene, seed.profileId, seed.profileVersion, state, reason]);
+    const asOutsider = async (body: () => Promise<void>) => {
+      await q("BEGIN");
+      try { await q(`SET LOCAL ROLE ${outsider}`); await body(); } finally { await q("ROLLBACK"); }
+    };
+
+    await t.test("intake_production_job creates once per (order, line) and is idempotent; different content is refused", async () => {
+      const first = (await intake(randomUUID(), "order_1", "line_1")).rows[0];
+      assert.equal(first.created, true);
+      const again = (await intake(randomUUID(), "order_1", "line_1")).rows[0];
+      assert.deepEqual(again, { job_id: first.job_id, created: false });
+      await assert.rejects(intake(randomUUID(), "order_1", "line_1", "c".repeat(64)), (e: { code?: string }) => e.code === "23505");
+      assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production.production_jobs")).rows[0].n, 1);
+      const history = (await q("SELECT from_state, to_state FROM vynvori_production.production_job_transitions WHERE production_job_id=$1", [first.job_id])).rows;
+      assert.deepEqual(history, [{ from_state: null, to_state: "pending_asset_verification" }]);
+    });
+
+    await t.test("no job can be written outside the CHECK or outside the definer functions", async () => {
+      // The synthetic test role owns the definer functions, so the owner guard admits it: the state rules still hold.
+      for (const state of ["released", "printed", "shipped", "cancelled_before_release", "production_exception"]) {
+        await assert.rejects(directRow(state, "MANUAL_WRITE"), /born pending_asset_verification|violates check constraint/, state);
+      }
+      const constraint = (await q("SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conrelid='vynvori_production.production_jobs'::regclass AND contype='c' AND pg_get_constraintdef(oid) LIKE '%production_exception%'")).rows;
+      assert.equal(constraint.length, 1);
+      for (const state of STATES) assert.ok(constraint[0].d.includes(state), state);
+      assert.equal((constraint[0].d.match(/'[a-z_]+'::text/g) ?? []).length, 3, "exactly three states");
+      // A role that does not own the definer functions is refused by the owner guard even with table privileges.
+      await q(`CREATE ROLE ${outsider} NOLOGIN`);
+      await q(`GRANT USAGE ON SCHEMA vynvori_production TO ${outsider}`);
+      await q(`GRANT INSERT, UPDATE, DELETE, SELECT ON vynvori_production.production_jobs, vynvori_production.production_job_transitions TO ${outsider}`);
+      await asOutsider(async () => { await assert.rejects(directRow("pending_asset_verification", null), /only intake_production_job may create a job/); });
+      await asOutsider(async () => { await assert.rejects(q("UPDATE vynvori_production.production_jobs SET state='cancelled_before_release', state_reason='X_Y'"), /only cancel_production_jobs_before_release may change a job/); });
+      await asOutsider(async () => { await assert.rejects(q("INSERT INTO vynvori_production.production_job_transitions(production_job_id,from_state,to_state) SELECT id,NULL,'pending_asset_verification' FROM vynvori_production.production_jobs LIMIT 1"), /only the production functions record history/); });
+      await asOutsider(async () => { await assert.rejects(intake(randomUUID(), "order_2", "line_1"), /permission denied for function/); });
+      // Direct changes by the owner role still obey the only legal transition, the immutable columns and append-only history.
+      await assert.rejects(q("UPDATE vynvori_production.production_jobs SET state='production_exception', state_reason='X_Y'"), /illegal transition/);
+      await assert.rejects(q("UPDATE vynvori_production.production_jobs SET scene_sha256=$1", ["d".repeat(64)]), /only the state may change/);
+      await assert.rejects(q("DELETE FROM vynvori_production.production_jobs"), /append-only/);
+      await assert.rejects(q("TRUNCATE vynvori_production.production_jobs CASCADE"), /append-only/);
+      await assert.rejects(q("UPDATE vynvori_production.production_job_transitions SET reason='X_Y'"), /append-only/);
+    });
+
+    await t.test("cancel_production_jobs_before_release moves pending jobs once, records history, and needs a coarse reason", async () => {
+      await intake(randomUUID(), "order_1", "line_2");
+      await assert.rejects(q("SELECT vynvori_production.cancel_production_jobs_before_release('order_1', 'not coarse')"), /coarse reason/);
+      assert.equal((await q("SELECT vynvori_production.cancel_production_jobs_before_release('order_1', 'ORDER_CANCELED') AS n")).rows[0].n, 2);
+      assert.equal((await q("SELECT vynvori_production.cancel_production_jobs_before_release('order_1', 'ORDER_CANCELED') AS n")).rows[0].n, 0, "replay moves nothing");
+      const states = (await q("SELECT DISTINCT state, state_reason FROM vynvori_production.production_jobs WHERE medusa_order_id='order_1'")).rows;
+      assert.deepEqual(states, [{ state: "cancelled_before_release", state_reason: "ORDER_CANCELED" }]);
+      assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production.production_job_transitions WHERE to_state='cancelled_before_release'")).rows[0].n, 2);
+      await assert.rejects(q("UPDATE vynvori_production.production_jobs SET state='pending_asset_verification', state_reason=NULL"), /illegal transition/, "no way back");
+      assert.equal((await intake(randomUUID(), "order_1", "line_1")).rows[0].created, false, "intake after cancel does not resurrect a job");
+    });
+
+    await t.test("rollback refuses while a later migration or any job exists and drops nothing", async () => {
+      await q("INSERT INTO vynvori_production_migrations.applied(file,sha256) VALUES('0002_later.sql',$1)", ["1".repeat(64)]);
+      await assert.rejects(q(DOWN()), /later production migration/);
+      await q("DELETE FROM vynvori_production_migrations.applied WHERE file='0002_later.sql'");
+      await assert.rejects(q(DOWN()), /production jobs exist/);
+      assert.ok(await exists("vynvori_production"), "a refused rollback drops nothing");
+      assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production.production_jobs")).rows[0].n, 2);
+    });
+  } finally {
+    await q(`DROP OWNED BY ${outsider}`).catch(() => undefined);
+    await q(`DROP ROLE IF EXISTS ${outsider}`).catch(() => undefined);
+    await client.end();
+    await dropCommerce("production");
+  }
+});
