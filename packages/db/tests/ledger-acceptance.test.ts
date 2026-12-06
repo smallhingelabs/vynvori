@@ -879,7 +879,7 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
         ["parameter privilege", "admin", `GRANT SET ON PARAMETER session_replication_role TO ${q(vars.ledger_runtime_login)}`, `REVOKE SET ON PARAMETER session_replication_role FROM ${q(vars.ledger_runtime_login)}`, "session_replication_role"],
         ["login setting", "admin", `ALTER ROLE ${q(vars.ledger_checker_login)} SET search_path = public`, `ALTER ROLE ${q(vars.ledger_checker_login)} RESET search_path`, `setting touches the ledger: ${vars.ledger_checker_login}`],
         ["database setting", "admin", `ALTER DATABASE ${q(env!.database)} SET row_security = off`, `ALTER DATABASE ${q(env!.database)} RESET row_security`, "every role: row_security=off"],
-        ["disabled trigger", "exec", `ALTER TABLE vynvori_ledger.wallets DISABLE TRIGGER ${q(guard)}`, `ALTER TABLE vynvori_ledger.wallets ENABLE TRIGGER ${q(guard)}`, `wallets.${guard} = D`],
+        ["disabled trigger", "exec", `ALTER TABLE vynvori_ledger.wallets DISABLE TRIGGER ${q(guard)}`, `ALTER TABLE vynvori_ledger.wallets ENABLE ALWAYS TRIGGER ${q(guard)}`, `wallets.${guard} = D`],
         ["row security", "exec", "ALTER TABLE vynvori_ledger.wallets ENABLE ROW LEVEL SECURITY", "ALTER TABLE vynvori_ledger.wallets DISABLE ROW LEVEL SECURITY", "row security exists on a ledger table: wallets"],
       ];
       for (const [name, as, change, undo, expected] of more) {

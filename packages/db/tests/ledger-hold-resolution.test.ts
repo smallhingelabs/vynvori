@@ -9,7 +9,7 @@ import { checkWalletInvariants } from "../src/ledger-invariants";
 import { claimPromo, getPromoClaim, markPromoOutcome } from "../src/ledger-promo";
 import { authorizeQuote, getReservation, recordWorkflowRef, type ReservationRecord } from "../src/ledger-reservations";
 import { holdReservation, settleReservation } from "../src/ledger-settlement";
-import { dropLedger, freshLedger, grantSyntheticCredits, ledgerPool, ledgerPoolAs, ledgerTarget, registerSyntheticGrantSource, syntheticProfileWithWallet } from "./ledger-fixture";
+import { disableLedgerTriggers, dropLedger, freshLedger, restoreLedgerTriggers, grantSyntheticCredits, ledgerPool, ledgerPoolAs, ledgerTarget, registerSyntheticGrantSource, syntheticProfileWithWallet } from "./ledger-fixture";
 import { SYNTHETIC_BUNDLE_HOLD, SYNTHETIC_CHARGES, SYNTHETIC_HOLDS, consent, currentPricePolicy, eligibilityPort, issueTestQuote } from "./ledger-reservation-fixture";
 
 /**
@@ -369,11 +369,11 @@ test("attested hold resolution (0012) in disposable PostgreSQL", { skip: ledgerT
       assert.deepEqual(report.findings.map(f => f.invariant), ["SYNTHETIC_GRANT_SOURCE_REGISTERED"], JSON.stringify(report.findings));
     });
 
-    // LAST subtest: it commits deliberately corrupt rows (session_replication_role = replica, fixture superuser) so the S8 check can be seen to find them.
+    // LAST subtest: it commits deliberately corrupt rows (every ledger trigger disabled for one transaction by the fixture superuser; replica mode no longer works since 0013) so the S8 check can be seen to find them.
     await t.test("the S8 check re-derives the resolution invariants without trusting the guards: a record without its entry, an entry without its record and a reconciled promo event without a decision are each reported", async () => {
       const clean = await checkWalletInvariants(pool);
       assert.deepEqual(clean.findings.map(f => f.invariant), ["SYNTHETIC_GRANT_SOURCE_REGISTERED"], "clean before the injections: " + JSON.stringify(clean.findings));
-      const replica = async (work: () => Promise<void>) => { await client.query("BEGIN"); try { await client.query("SET LOCAL session_replication_role = replica"); await work(); await client.query("COMMIT"); } catch (error) { await client.query("ROLLBACK"); throw error; } };
+      const replica = async (work: () => Promise<void>) => { await client.query("BEGIN"); try { await disableLedgerTriggers(client); await work(); await restoreLedgerTriggers(client); await client.query("COMMIT"); } catch (error) { await client.query("ROLLBACK"); throw error; } };
       const a = await heldBundle(), b = await heldBundle();
       await replica(async () => { await rawResolution({ user: a.user, command: await rawCommand(a.user, "reservation_hold_resolve"), reservation: a.r0.reservationId, operation: a.r0.operationId }); });
       await replica(async () => { await rawEntry({ user: b.user, command: await rawCommand(b.user, "reservation_hold_resolve"), kind: "hold_release", reservation: b.r1.reservationId, da: b.r1.holdUnits, dh: -b.r1.holdUnits, dc: 0, evidenceKind: "verified_zero_charge_failure" }); });

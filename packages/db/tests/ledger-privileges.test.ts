@@ -289,7 +289,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
         assert.equal((await admin.query("SELECT pg_has_role($1, 'pg_write_all_data', 'member') AS x", [rt])).rows[0].x, false, "the base runtime role holds no broad write role");
         // A role that OWNS the tables can DISABLE TRIGGER and bypass everything: the owner must be distinct from the runtime role.
         await admin.query(`SET ROLE ${q(owner)}`);
-        try { await admin.query("ALTER TABLE vynvori_ledger.wallets DISABLE TRIGGER wallets_update_guard"); await admin.query("ALTER TABLE vynvori_ledger.wallets ENABLE TRIGGER wallets_update_guard"); } finally { await admin.query("RESET ROLE"); }
+        try { await admin.query("ALTER TABLE vynvori_ledger.wallets DISABLE TRIGGER wallets_update_guard"); await admin.query("ALTER TABLE vynvori_ledger.wallets ENABLE ALWAYS TRIGGER wallets_update_guard"); } finally { await admin.query("RESET ROLE"); }
       });
 
       await t.test("S9 step: re-owning ONLY the apply function to a dedicated NOLOGIN role keeps the legitimate path working and blocks everyone else (old table owner, runtime, superuser)", async () => {
