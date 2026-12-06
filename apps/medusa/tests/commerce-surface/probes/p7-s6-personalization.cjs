@@ -97,7 +97,10 @@ exports.default = async function ({ container }) {
 
   // 4. Completion: the guard runs before payment authorization and needs every quote; a line edited after the add is refused.
   await pay(cart.id);
-  const proof = quotes => ({ id: cart.id, vynvori: { quotes, customerId: customer.id, ownerUserId: owner, publishableChannelIds: [a.channel.id] } });
+  // M4 S11c: the proof also carries the total the customer confirmed (read here from Medusa, in minor units); see section 11.
+  const totalMinor = async id => { const [row] = (await query.graph({ entity: "cart", filters: { id }, fields: ["total"] })).data; return Math.round(Number(row.total) * 100); };
+  const confirmed = await totalMinor(cart.id);
+  const proof = (quotes, expectedTotalMinor = confirmed) => ({ id: cart.id, vynvori: { quotes, customerId: customer.id, ownerUserId: owner, publishableChannelIds: [a.channel.id], expectedTotalMinor, currencyCode: "usd" } });
   await expectError(flows.completeCartWorkflow(container).run({ input: { id: cart.id } }), /^Cart cannot be completed$/, "s6.complete_without_proof_refused");
   await expectError(flows.completeCartWorkflow(container).run({ input: proof([q1]) }), /^Cart cannot be completed$/, "s6.complete_missing_a_quote_refused");
   const state = await cartState(cart.id);
@@ -111,7 +114,17 @@ exports.default = async function ({ container }) {
   const [adjustment] = await cartModule.addLineItemAdjustments([{ item_id: first.lineId, amount: 5, code: "SYNTHETIC_PROMO" }]);
   await expectError(flows.completeCartWorkflow(container).run({ input: proof([q1, q2]) }), /^Cart cannot be completed$/, "s6.complete_with_line_adjustment_refused");
   await cartModule.softDeleteLineItemAdjustments([adjustment.id]);
+  // M4 S11c facts (harness section 11): a total other than the cart's is refused under the completion lock, before payment.
+  await expectError(flows.completeCartWorkflow(container).run({ input: proof([q2, q1], confirmed + 1) }), /^Cart total changed$/, "s11c.complete_with_changed_total_refused");
+  const unchanged = await cartState(cart.id);
+  assert.equal(unchanged.completed_at, null);
+  assert.ok(unchanged.payment_collection.payment_sessions.every(session => session.status === "pending"), "a changed total authorizes nothing");
+  fact("s11c.changed_total_authorizes_nothing", { orderCreated: false, sessionsAuthorized: 0, confirmedTotalMinor: confirmed });
   const order = (await flows.completeCartWorkflow(container).run({ input: proof([q2, q1]) })).result.id;
+  const { orderForCart } = require("../../../src/api/store/vynvori/carts/[id]/order/route");
+  assert.equal(await orderForCart(query, cart.id, customer.id), order);
+  assert.equal(await orderForCart(query, cart.id, other.id), null, "another customer never learns the order id");
+  fact("s11c.order_for_cart_owner_only", { found: true, otherCustomer: null });
   const placed = (await query.graph({ entity: "order", filters: { id: order }, fields: ["sales_channel_id", "customer_id", "items.id", "items.unit_price", "items.metadata"] })).data[0];
   assert.equal(placed.customer_id, customer.id); assert.equal(placed.sales_channel_id, a.channel.id);
   assert.ok(placed.items.every(item => Number(item.unit_price) === 22.22 && item.metadata.vynvori === "personalized-line.v1"));

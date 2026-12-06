@@ -23,8 +23,9 @@ export type CommerceStepRequest =
   | Readonly<{ step: "shipping"; publishableKey: string; cartId: string; input: Readonly<Record<string, string>> }>
   | Readonly<{ step: "payment-session"; publishableKey: string; cartId: string; input: Readonly<{ tender: PaymentTender }> }>
   | Readonly<{ step: "ctokens-balance"; publishableKey: string; cartId: string; input: Readonly<Record<string, never>> }>
-  | Readonly<{ step: "shipping-options"; publishableKey: string; cartId: string; input: Readonly<Record<string, never>> }>
-  | Readonly<{ step: "complete"; publishableKey: string; cartId: string; input: Readonly<{ ownerUserId: string; quotes: string }> }>;
+  | Readonly<{ step: "complete"; publishableKey: string; cartId: string; input: Readonly<{ ownerUserId: string; quotes: string; expectedTotalMinor: string; currencyCode: string }> }>
+  | Readonly<{ step: "order"; publishableKey: string; cartId: string; input: Readonly<Record<string, never>> }>
+  | Readonly<{ step: "shipping-options"; publishableKey: string; cartId: string; input: Readonly<Record<string, never>> }>;
 /** Payments P5a (ADR-0029 D1): the closed tender set. `sandbox` is the M4 sandbox's system provider (ADR-0030 D7). */
 export const PAYMENT_TENDERS = ["card", "ctokens", "sandbox"] as const;
 export type PaymentTender = (typeof PAYMENT_TENDERS)[number];
@@ -41,10 +42,12 @@ export type ShippingOptionsView = Readonly<{ currencyCode: string; options: read
  * else in Medusa's answer is dropped by the transport.
  */
 export type CommerceStepResult = Readonly<{
+  /** M4 S11c: the order a cart became (`orderId: null` while it has none). Only the `order` step answers it. */
+  cartOrder?: Readonly<{ orderId: string | null }>;
   cartId?: string; lineId?: string; paymentCollectionId?: string; orderId?: string; tender?: PaymentTender; cardClientSecret?: string; ctokens?: CtokensBalanceView; shipping?: ShippingOptionsView;
 }>;
 /** The fixed S6 refusal codes the website maps (D16). Anything unrecognised is `UNAVAILABLE`. */
-export type CommerceStepErrorCode = "NOT_FOUND" | "QUOTE_REJECTED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE" | "STEP_REFUSED" | "TENDER_UNAVAILABLE" | "REAUTH_REQUIRED" | "UNAVAILABLE";
+export type CommerceStepErrorCode = "NOT_FOUND" | "QUOTE_REJECTED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE" | "STEP_REFUSED" | "TENDER_UNAVAILABLE" | "TOTAL_CHANGED" | "REAUTH_REQUIRED" | "UNAVAILABLE";
 export class CommerceStepError extends Error {
   constructor(readonly code: CommerceStepErrorCode) { super(code); this.name = "CommerceStepError"; }
 }

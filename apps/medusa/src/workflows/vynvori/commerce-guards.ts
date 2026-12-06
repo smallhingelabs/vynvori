@@ -12,6 +12,8 @@
  * fact fulfilment.guard_rolls_back). Admin HTTP writes that carry the marker key are refused by the boundary, so staff cannot
  * forge a release through the Admin API.
  */
+import { BigNumber } from "@medusajs/framework/utils";
+import { majorToMinor } from "../../commerce/commerce-quote-core";
 import { PERSONALIZATION_SETTINGS_KEY, resolvePersonalizationSettings, type PersonalizationSettings } from "./personalization-settings";
 
 export const PERSONALIZED_LINE_TAG = "personalized-line.v1";
@@ -44,13 +46,57 @@ export function optionalPersonalizationSettings(container: Resolver): Personaliz
 /** The completion payload the custom complete route passes beside the cart id. Proven identity only, never browser input. */
 export type CompletionProof = Readonly<{
   quotes: readonly unknown[]; customerId: string; ownerUserId: string; publishableChannelIds: readonly string[];
+  /** M4 S11c: the total the customer confirmed, in minor units of `currencyCode` (checked against the locked cart). */
+  expectedTotalMinor: number; currencyCode: string;
 }>;
 export function completionProofOf(input: unknown): CompletionProof | null {
   const proof = (input as { vynvori?: unknown } | null)?.vynvori as Partial<CompletionProof> | undefined;
   if (!proof || typeof proof !== "object" || !Array.isArray(proof.quotes) || typeof proof.customerId !== "string" || proof.customerId === ""
     || typeof proof.ownerUserId !== "string" || proof.ownerUserId === "" || !Array.isArray(proof.publishableChannelIds)
-    || !proof.publishableChannelIds.every(id => typeof id === "string")) return null;
+    || !proof.publishableChannelIds.every(id => typeof id === "string")
+    || typeof proof.expectedTotalMinor !== "number" || !Number.isSafeInteger(proof.expectedTotalMinor) || proof.expectedTotalMinor < 0
+    || typeof proof.currencyCode !== "string" || !/^[a-z]{3}$/.test(proof.currencyCode)) return null;
   return proof as CompletionProof;
+}
+
+/** The fixed message the complete route maps to TOTAL_CHANGED (409). */
+export const TOTAL_CHANGED_MESSAGE = "Cart total changed";
+/** Exact minor units of a Medusa amount: the raw decimal string when present (no float noise), else the number; null if unreadable. */
+export function amountMinor(raw: unknown, value: unknown, currency: string): number | null {
+  const rawValue = raw && typeof raw === "object" ? (raw as { value?: unknown }).value : undefined;
+  let text: string | null = null;
+  if (typeof rawValue === "string" && /^\d{1,15}(\.\d{1,18})?$/.test(rawValue)) text = rawValue.replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+  else if (value !== undefined && value !== null) {
+    let major: number;
+    try { major = new BigNumber(value as never).numeric; } catch { return null; }
+    if (!Number.isFinite(major) || major < 0) return null;
+    text = String(major);
+  }
+  if (text === null) return null;
+  try { return majorToMinor(text, currency); } catch { return null; }
+}
+
+type LockedPaymentSession = Readonly<{ status?: unknown; amount?: unknown; raw_amount?: unknown; currency_code?: unknown }>;
+export type LockedCart = Readonly<{
+  total?: unknown; raw_total?: unknown; currency_code?: unknown;
+  payment_collection?: Readonly<{ amount?: unknown; raw_amount?: unknown; currency_code?: unknown; payment_sessions?: readonly LockedPaymentSession[] | null }> | null;
+}>;
+
+/**
+ * M4 S11c: true only when the cart Medusa is about to complete (read by the workflow under its completion lock) costs exactly
+ * what the customer confirmed, in the same currency, AND the payment Medusa will authorize is that same amount: the payment
+ * collection's amount and every live session's amount (Medusa authorizes the session amount and does not compare it with the
+ * cart total, so a stale collection must not pass; security review MEDIUM-1). Anything unreadable is never a match.
+ */
+export function confirmedTotalMatches(cart: LockedCart | null | undefined, proof: Pick<CompletionProof, "expectedTotalMinor" | "currencyCode">): boolean {
+  if (!cart || cart.currency_code !== proof.currencyCode) return false;
+  const currency = proof.currencyCode, expected = proof.expectedTotalMinor;
+  if (amountMinor(cart.raw_total, cart.total, currency) !== expected) return false;
+  const collection = cart.payment_collection;
+  if (!collection || collection.currency_code !== currency || amountMinor(collection.raw_amount, collection.amount, currency) !== expected) return false;
+  const live = (collection.payment_sessions ?? []).filter(session => session && session.status !== "canceled");
+  if (live.length === 0) return false;
+  return live.every(session => (session.currency_code === undefined || session.currency_code === currency) && amountMinor(session.raw_amount, session.amount, currency) === expected);
 }
 
 /** Order metadata key of the release marker (plan D12). Shape defined here; M5 S12 is its only writer. */

@@ -37,7 +37,7 @@ export type CommerceHttpErrorCode =
   | "DISABLED" | "NOT_CONFIGURED" | "AUTH_REQUIRED" | "FORBIDDEN" | "INVALID_REQUEST" | "PAYLOAD_TOO_LARGE" | "RATE_LIMITED"
   | "IDEMPOTENCY_CONFLICT" | "IDEMPOTENCY_IN_PROGRESS" | "NOT_FOUND" | "QUOTE_EXPIRED" | "QUOTE_STALE" | "QUOTE_REJECTED"
   | "COMPOSITION_INVALID" | "PRINT_PROFILE_UNAPPROVED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE"
-  | "STEP_REFUSED" | "TENDER_UNAVAILABLE" | "REAUTH_REQUIRED" | "COMMERCE_SETUP_REQUIRED" | "UNAVAILABLE";
+  | "STEP_REFUSED" | "TENDER_UNAVAILABLE" | "TOTAL_CHANGED" | "REAUTH_REQUIRED" | "COMMERCE_SETUP_REQUIRED" | "UNAVAILABLE";
 export class CommerceHttpError extends Error {
   constructor(readonly code: CommerceHttpErrorCode) { super(code); this.name = "CommerceHttpError"; }
 }
@@ -62,6 +62,7 @@ const statuses: Readonly<Record<CommerceHttpErrorCode, readonly [number, string,
   CART_NOT_COMPLETABLE: [422, "This cart cannot be checked out. Review it and try again.", false],
   STEP_REFUSED: [422, "The store refused this change.", false],
   TENDER_UNAVAILABLE: [422, "This payment method is not available for this cart.", false],
+  TOTAL_CHANGED: [409, "The total changed since you confirmed it. Review your bag and confirm again.", false],
   REAUTH_REQUIRED: [401, "Sign in again to continue.", false],
   COMMERCE_SETUP_REQUIRED: [409, "Finish setting up your account to check out.", false],
   UNAVAILABLE: [503, "Checkout is temporarily unavailable.", true],
@@ -90,7 +91,7 @@ export type ShippingInput = Readonly<{
   province?: string; postalCode: string; countryCode: string; phone?: string;
 }>;
 /** Fixed outcome codes a bridge call may raise; anything else is UNAVAILABLE. */
-export type CommerceBridgeErrorCode = "NOT_FOUND" | "QUOTE_REJECTED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE" | "STEP_REFUSED" | "TENDER_UNAVAILABLE" | "REAUTH_REQUIRED" | "COMMERCE_SETUP_REQUIRED" | "UNAVAILABLE";
+export type CommerceBridgeErrorCode = "NOT_FOUND" | "QUOTE_REJECTED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE" | "STEP_REFUSED" | "TENDER_UNAVAILABLE" | "TOTAL_CHANGED" | "REAUTH_REQUIRED" | "COMMERCE_SETUP_REQUIRED" | "UNAVAILABLE";
 export class CommerceBridgeError extends Error {
   constructor(readonly code: CommerceBridgeErrorCode) { super(code); this.name = "CommerceBridgeError"; }
 }
@@ -108,9 +109,12 @@ export interface CommerceBridgePort {
   createPaymentSession(sessionSecret: string, cartId: string, tender: PaymentTender, signal: AbortSignal): Promise<Readonly<{ tender: PaymentTender; cardClientSecret?: string }>>;
   /** Payments P5a: the ctokens confirmation figures for this owner's cart, read by Medusa from relics. */
   readCtokensBalance(sessionSecret: string, cartId: string, signal: AbortSignal): Promise<CtokensBalanceView>;
+  /** S11c: `expectedTotalMinor` (decimal string) and `currencyCode` are the total the customer confirmed; Medusa refuses any other. */
+  complete(sessionSecret: string, cartId: string, input: Readonly<{ ownerUserId: string; quotes: string; expectedTotalMinor: string; currencyCode: string }>, signal: AbortSignal): Promise<Readonly<{ orderId: string }>>;
+  /** S11c: the order this owner's cart became, or null while it has none. Another owner's cart is NOT_FOUND. */
+  readCartOrder(sessionSecret: string, cartId: string, signal: AbortSignal): Promise<Readonly<{ orderId: string | null }>>;
   /** M4 S11b: the delivery options Medusa offers for this owner's open cart (flat amounts in minor units, from Medusa only). */
   listShippingOptions(sessionSecret: string, cartId: string, signal: AbortSignal): Promise<ShippingOptionsView>;
-  complete(sessionSecret: string, cartId: string, input: Readonly<{ ownerUserId: string; quotes: string }>, signal: AbortSignal): Promise<Readonly<{ orderId: string }>>;
   readOrder(sessionSecret: string, orderId: string, signal: AbortSignal): Promise<Readonly<{ orderId: string; status: string; createdAt: string }> | null>;
 }
 /** S3 store read: the quote only if this owner holds it, else null (never a different error). */
@@ -431,18 +435,33 @@ export function commerceHttpHandlers(config: CommerceHttpConfig, deps?: Commerce
       const key = idempotencyKey(request);
       const raw = await body(request);
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new CommerceHttpError("INVALID_REQUEST");
-      const { quoteIds, ...rest } = raw as Record<string, unknown>;
+      const { quoteIds, expectedTotalMinor, currencyCode, ...rest } = raw as Record<string, unknown>;
       if (Object.keys(rest).length > 0) throw new CommerceHttpError("INVALID_REQUEST");
+      // M4 S11c: the total the customer confirmed is required; Medusa compares it with the cart under the completion lock.
+      if (typeof expectedTotalMinor !== "number" || !Number.isSafeInteger(expectedTotalMinor) || expectedTotalMinor < 0 || expectedTotalMinor > 999_999_999_999
+        || typeof currencyCode !== "string" || !/^[a-z]{3}$/.test(currencyCode)) throw new CommerceHttpError("INVALID_REQUEST");
       if (!Array.isArray(quoteIds) || quoteIds.length === 0 || quoteIds.length > MAX_CHECKOUT_QUOTES || !quoteIds.every(id => typeof id === "string" && UUID.test(id)) || new Set(quoteIds).size !== quoteIds.length)
         throw new CommerceHttpError("INVALID_REQUEST");
       const ids = [...quoteIds as string[]].sort();
-      return idempotent("CHECKOUT", userId, key, requestHash("checkout", cartId, { quoteIds: ids }), async (acted) => {
+      return idempotent("CHECKOUT", userId, key, requestHash("checkout", cartId, { quoteIds: ids, expectedTotalMinor, currencyCode }), async (acted) => {
         const records: CommerceQuoteRecordV1[] = [];
         for (const quoteId of ids) records.push(await ownedQuote(quoteId, userId));
         acted();
-        const { orderId } = await bridge.complete(session, cartId, { ownerUserId: userId, quotes: JSON.stringify(records.map(signedQuotePayload)) }, request.signal);
+        const { orderId } = await bridge.complete(session, cartId, { ownerUserId: userId, quotes: JSON.stringify(records.map(signedQuotePayload)), expectedTotalMinor: String(expectedTotalMinor), currencyCode }, request.signal);
         return [201, { order: { orderId } }] as const;
       });
+    }),
+    /**
+     * GET /api/v1/commerce/carts/:id/order (M4 S11c): the order this owner's cart became, or `{ order: null }` while it has none.
+     * For recovery after a lost checkout answer: read this before completing again (a completed cart answers CART_NOT_OPEN).
+     */
+    readCartOrder: wrapped(async (request, params) => {
+      const { userId, session } = await owner(request, false);
+      const cartId = pathId(params, "id", MEDUSA_ID), bridge = configured(deps!.bridge);
+      await admit("READ", userId);
+      const found = await bridge.readCartOrder(session, cartId, request.signal);
+      if (found.orderId !== null && !MEDUSA_ID.test(found.orderId)) throw new CommerceHttpError("UNAVAILABLE");
+      return json({ order: found.orderId === null ? null : { orderId: found.orderId } });
     }),
     /** GET /api/v1/commerce/orders/:id: this owner's order summary. Another owner's order is NOT_FOUND. */
     readOrder: wrapped(async (request, params) => {

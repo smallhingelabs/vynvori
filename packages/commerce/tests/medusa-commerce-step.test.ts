@@ -60,7 +60,7 @@ test("S6 refusal codes pass through as fixed codes; anything else is UNAVAILABLE
   ];
   for (const [status, body, code] of replies) {
     const f = await fixture((_req, res) => { if (status === 302) { res.statusCode = 302; res.setHeader("location", "https://evil.example/"); res.end(); } else send(res, status, body); });
-    try { await assert.rejects(f.run({ step: "complete", publishableKey: PK, cartId: "cart_SYN1", input: { ownerUserId: mapping.userId, quotes: "[]" } }), refuses(code), `${status} ${JSON.stringify(body)}`); }
+    try { await assert.rejects(f.run({ step: "complete", publishableKey: PK, cartId: "cart_SYN1", input: { ownerUserId: mapping.userId, quotes: "[]", expectedTotalMinor: "0", currencyCode: "usd" } }), refuses(code), `${status} ${JSON.stringify(body)}`); }
     finally { await f.close(); }
   }
   const big = await fixture((_req, res) => send(res, 200, { cartId: "cart_SYN1", pad: "x".repeat(40_000) }));
@@ -106,6 +106,34 @@ test("Payments P5a: the payment-session answer must echo the tender, card alone 
   }
   const refused = await fixture((_req, res) => send(res, 422, { error: { code: "TENDER_UNAVAILABLE" } }));
   try { await assert.rejects(refused.run(balance), refuses("TENDER_UNAVAILABLE")); } finally { await refused.close(); }
+});
+
+test("M4 S11c: the order step answers this cart's order id or an explicit null; a changed total passes through as TOTAL_CHANGED", async () => {
+  const order: CommerceStepRequest = { step: "order", publishableKey: PK, cartId: "cart_SYN1", input: {} };
+  const cases: [unknown, unknown][] = [
+    [{ cartId: "cart_SYN1", orderId: "order_SYN1" }, { cartId: "cart_SYN1", cartOrder: { orderId: "order_SYN1" } }],
+    [{ cartId: "cart_SYN1", orderId: null }, { cartId: "cart_SYN1", cartOrder: { orderId: null } }],
+    [{ cartId: "cart_SYN1" }, "UNAVAILABLE"],
+    [{ cartId: "cart_OTHER", orderId: "order_SYN1" }, "UNAVAILABLE"],
+    [{ cartId: "cart_SYN1", orderId: "cart_SYN1" }, "UNAVAILABLE"],
+    [{ cartId: "cart_SYN1", orderId: 1 }, "UNAVAILABLE"],
+  ];
+  for (const [reply, expected] of cases) {
+    const f = await fixture((_req, res) => send(res, 200, reply));
+    try {
+      if (typeof expected === "string") await assert.rejects(f.run(order), refuses(expected), JSON.stringify(reply));
+      else assert.deepEqual(JSON.parse(JSON.stringify(await f.run(order))), expected, JSON.stringify(reply));
+      assert.equal(f.seen[0]!.url, "/store/vynvori/carts/cart_SYN1/order");
+      assert.deepEqual(Object.keys(f.seen[0]!.body).sort(), ["authIdentityId", "customerId"]);
+    } finally { await f.close(); }
+  }
+  const complete: CommerceStepRequest = { step: "complete", publishableKey: PK, cartId: "cart_SYN1", input: { ownerUserId: mapping.userId, quotes: "[{}]", expectedTotalMinor: "5144", currencyCode: "usd" } };
+  const changed = await fixture((_req, res) => send(res, 409, { error: { code: "TOTAL_CHANGED" } }));
+  try {
+    await assert.rejects(changed.run(complete), refuses("TOTAL_CHANGED"));
+    assert.equal(changed.seen[0]!.body.expectedTotalMinor, "5144", "the confirmed total travels in the signed body");
+    assert.equal(changed.seen[0]!.body.currencyCode, "usd");
+  } finally { await changed.close(); }
 });
 
 test("M4 S11b: the delivery-options answer is checked field by field; one bad option fails the whole list, never a reshaped one", async () => {

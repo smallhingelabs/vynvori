@@ -1,20 +1,21 @@
 /**
  * M4 S6 hook registrations (ADR-0030 D6, D7). Medusa loads this file from src/workflows at startup.
  * - completeCartWorkflow.validate: a guarded cart completes only through the custom route's proof and only if every line
- *   matches exactly one verified, bound quote (re-checked here under the stock completion lock).
+ *   matches exactly one verified, bound quote (re-checked here under the stock completion lock), and (S11c) only if the locked
+ *   cart's total equals the total the customer confirmed.
  * - createOrderFulfillmentWorkflow.fulfillmentCreated: a guarded order is fulfilled only for lines a valid release marker
  *   lists (plan D12; M5 S12 is the only writer, so M4 releases nothing). The throw rolls the fulfilment back.
  */
 import { ContainerRegistrationKeys, MedusaError } from "@medusajs/framework/utils";
 import { completeCartWorkflow, createOrderFulfillmentWorkflow } from "@medusajs/medusa/core-flows";
 import { loadCartSnapshot, toMedusaError } from "../vynvori/add-personalized-line";
-import { brandChannelsOf, completionProofOf, fulfilmentReleased, isGuarded, optionalPersonalizationSettings, type GuardedSnapshot } from "../vynvori/commerce-guards";
+import { brandChannelsOf, completionProofOf, confirmedTotalMatches, fulfilmentReleased, isGuarded, optionalPersonalizationSettings, TOTAL_CHANGED_MESSAGE, type GuardedSnapshot, type LockedCart } from "../vynvori/commerce-guards";
 import { resolvePersonalizationSettings } from "../vynvori/personalization-settings";
 import { assertCartCompletable, PersonalizationError, type SignedQuote } from "../vynvori/personalized-line-rules";
 
 type Query = { graph(config: { entity: string; fields: string[]; filters: Record<string, unknown> }): Promise<{ data: unknown[] }> };
 
-export async function guardCartCompletion(input: unknown, container: { resolve<T>(key: string, options?: { allowUnregistered?: boolean }): T }): Promise<void> {
+export async function guardCartCompletion(input: unknown, container: { resolve<T>(key: string, options?: { allowUnregistered?: boolean }): T }, lockedCart?: unknown): Promise<void> {
   const settings = optionalPersonalizationSettings(container);
   const cartId = (input as { id?: unknown } | null)?.id;
   if (typeof cartId !== "string") throw toMedusaError(new PersonalizationError("CART_NOT_COMPLETABLE"));
@@ -32,6 +33,9 @@ export async function guardCartCompletion(input: unknown, container: { resolve<T
       channelForStorefront: active.channelForStorefront, sandbox: active.sandbox, keyRing: active.keyRing, now: new Date(),
     });
   } catch (error) { throw toMedusaError(error); }
+  // M4 S11c: the customer confirmed a total; the cart the workflow read under its completion lock must cost exactly that, or
+  // nothing is authorized and no order is created (the throw stops the workflow before payment authorization).
+  if (!confirmedTotalMatches(lockedCart as LockedCart | undefined, proof)) throw new MedusaError(MedusaError.Types.CONFLICT, TOTAL_CHANGED_MESSAGE);
 }
 
 export const fulfilmentRefused = () => new MedusaError(MedusaError.Types.NOT_ALLOWED, "Order is not released for fulfilment");
@@ -55,5 +59,5 @@ export async function guardFulfilment(fulfillmentId: unknown, container: { resol
   if (isGuarded(order, brandChannels) && !fulfilmentReleased(order.metadata, (row?.items ?? []).map(item => item?.line_item_id))) throw fulfilmentRefused();
 }
 
-completeCartWorkflow.hooks.validate(async ({ input }, { container }) => { await guardCartCompletion(input, container); });
+completeCartWorkflow.hooks.validate(async ({ input, cart }, { container }) => { await guardCartCompletion(input, container, cart); });
 createOrderFulfillmentWorkflow.hooks.fulfillmentCreated(async ({ fulfillment }, { container }) => { await guardFulfilment(fulfillment?.id, container); });
