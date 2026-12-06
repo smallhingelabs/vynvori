@@ -99,7 +99,13 @@ exports.default = async function ({ container }) {
   await pay(cart.id);
   // M4 S11c: the proof also carries the total the customer confirmed (read here from Medusa, in minor units); see section 11.
   const totalMinor = async id => { const [row] = (await query.graph({ entity: "cart", filters: { id }, fields: ["total"] })).data; return Math.round(Number(row.total) * 100); };
-  const confirmed = await totalMinor(cart.id);
+  // M4 S11b-2: the customer confirms the total the summary step shows; it is the summary route's own mapping over Medusa's cart.
+  const { cartSummaryView, SUMMARY_FIELDS } = require("../../../src/api/store/vynvori/carts/[id]/summary/route");
+  const summary = cartSummaryView((await query.graph({ entity: "cart", filters: { id: cart.id }, fields: SUMMARY_FIELDS })).data[0]);
+  assert.equal(summary.totalMinor, await totalMinor(cart.id), "the summary total is Medusa's cart total");
+  assert.equal(summary.itemTotalMinor + summary.shippingTotalMinor + summary.taxTotalMinor, summary.totalMinor, "the parts add up in the sandbox (no discounts)");
+  assert.deepEqual(summary.lines.map(line => line.quoteId).sort(), [q1.quoteId, q2.quoteId].sort(), "each personalized line names its quote");
+  const confirmed = summary.totalMinor;
   const proof = (quotes, expectedTotalMinor = confirmed) => ({ id: cart.id, vynvori: { quotes, customerId: customer.id, ownerUserId: owner, publishableChannelIds: [a.channel.id], expectedTotalMinor, currencyCode: "usd" } });
   await expectError(flows.completeCartWorkflow(container).run({ input: { id: cart.id } }), /^Cart cannot be completed$/, "s6.complete_without_proof_refused");
   await expectError(flows.completeCartWorkflow(container).run({ input: proof([q1]) }), /^Cart cannot be completed$/, "s6.complete_missing_a_quote_refused");
@@ -125,6 +131,7 @@ exports.default = async function ({ container }) {
   assert.equal(await orderForCart(query, cart.id, customer.id), order);
   assert.equal(await orderForCart(query, cart.id, other.id), null, "another customer never learns the order id");
   fact("s11c.order_for_cart_owner_only", { found: true, otherCustomer: null });
+  fact("s11b2.summary_total_is_the_total_completion_accepts", { totalMinor: summary.totalMinor, itemTotalMinor: summary.itemTotalMinor, shippingTotalMinor: summary.shippingTotalMinor, taxTotalMinor: summary.taxTotalMinor, lines: summary.lines.length, completed: true });
   const placed = (await query.graph({ entity: "order", filters: { id: order }, fields: ["sales_channel_id", "customer_id", "items.id", "items.unit_price", "items.metadata"] })).data[0];
   assert.equal(placed.customer_id, customer.id); assert.equal(placed.sales_channel_id, a.channel.id);
   assert.ok(placed.items.every(item => Number(item.unit_price) === 22.22 && item.metadata.vynvori === "personalized-line.v1"));

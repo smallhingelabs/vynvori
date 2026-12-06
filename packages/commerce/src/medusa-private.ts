@@ -51,6 +51,8 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
     CART_NOT_OPEN: "CART_NOT_OPEN", CART_NOT_COMPLETABLE: "CART_NOT_COMPLETABLE", COMMERCE_STEP_REFUSED: "STEP_REFUSED", TENDER_UNAVAILABLE: "TENDER_UNAVAILABLE", TOTAL_CHANGED: "TOTAL_CHANGED", BRIDGE_REAUTH_REQUIRED: "REAUTH_REQUIRED" });
   const STEP_ID = /^[A-Za-z0-9_]{1,128}$/;
   const SHIPPING_OPTION_ID = /^so_[A-Za-z0-9]{1,64}$/;
+  const SUMMARY_LINE_ID = /^cali_[A-Za-z0-9]{1,64}$/;
+  const SUMMARY_QUOTE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   // Same set as the Medusa route's UNSAFE_TEXT: controls, zero-width and bidi-override characters never reach a page (S11b review LOW-2).
   const SHIPPING_NAME_UNSAFE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
   const CARD_CLIENT_SECRET = /^pi_[A-Za-z0-9]{1,128}_secret_[A-Za-z0-9]{1,128}$/;
@@ -166,6 +168,24 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
           return Object.freeze({ id: row.id, name: row.name, amountMinor: row.amountMinor, insufficientInventory: row.insufficientInventory });
         });
         out.shipping = Object.freeze({ currencyCode, options: Object.freeze(options) });
+      }
+      // M4 S11b-2: the cart's totals. Exact keys, whole non-negative minor amounts that add up, and well-formed line and quote ids;
+      // anything else fails the whole answer (UNAVAILABLE), so the website never shows or confirms a figure Medusa did not give.
+      if (request.step === "summary") {
+        const expected = "cartId,currencyCode,itemTotalMinor,lines,shippingTotalMinor,taxTotalMinor,totalMinor";
+        const whole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+        const { currencyCode, itemTotalMinor, shippingTotalMinor, taxTotalMinor, totalMinor, lines } = data;
+        if (Object.keys(data).sort().join() !== expected || data.cartId !== request.cartId || typeof currencyCode !== "string" || !/^[a-z]{3}$/.test(currencyCode)
+            || !whole(itemTotalMinor) || !whole(shippingTotalMinor) || !whole(taxTotalMinor) || !whole(totalMinor) || !Array.isArray(lines) || lines.length > 50) throw new CommerceStepError("UNAVAILABLE");
+        const seen = new Set<string>(), quotes = new Set<string>();
+        const parsed = lines.map(item => {
+          const row = item && typeof item === "object" && !Array.isArray(item) ? item as Record<string, unknown> : null;
+          if (!row || Object.keys(row).sort().join() !== "lineId,quoteId" || typeof row.lineId !== "string" || !SUMMARY_LINE_ID.test(row.lineId) || seen.has(row.lineId)
+              || !(row.quoteId === null || (typeof row.quoteId === "string" && SUMMARY_QUOTE_ID.test(row.quoteId) && !quotes.has(row.quoteId)))) throw new CommerceStepError("UNAVAILABLE");
+          seen.add(row.lineId); if (row.quoteId !== null) quotes.add(row.quoteId as string);
+          return Object.freeze({ lineId: row.lineId, quoteId: row.quoteId as string | null });
+        });
+        out.summary = Object.freeze({ currencyCode, itemTotalMinor, shippingTotalMinor, taxTotalMinor, totalMinor, lines: Object.freeze(parsed) });
       }
       return Object.freeze(out) as CommerceStepResult;
     },

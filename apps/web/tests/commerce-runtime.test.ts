@@ -125,6 +125,7 @@ function fakeSessions(overrides: Partial<{ step: (call: StepCall) => Promise<Rec
       const fallback = async () => (request.step === "payment-session" ? { tender: request.input?.tender } : request.step === "ctokens-balance"
         ? { ctokens: { totalCtokens: 100, balanceCtokens: 150, afterCtokens: 50, sufficient: true, withinCaps: true } }
         : request.step === "order" ? { cartId: "cart_1", cartOrder: { orderId: null } }
+        : request.step === "summary" ? { cartId: "cart_1", summary: { currencyCode: "usd", itemTotalMinor: 2644, shippingTotalMinor: 2500, taxTotalMinor: 0, totalMinor: 5144, lines: [{ lineId: "cali_1", quoteId: null }] } }
         : request.step === "shipping-options" ? { shipping: { currencyCode: "usd", options: [{ id: "so_1", name: "SYNTHETIC flat", amountMinor: 2500, insufficientInventory: false }] } } : { cartId: "cart_1", lineId: "cali_1", orderId: "order_1" });
       return (overrides.step ?? fallback)(call);
     },
@@ -145,16 +146,18 @@ test("sessionBridge: steps carry the deploy brand's publishable key and the sess
   await bridge.setShipping("s1", "cart_1", { ...address, ...({ province: undefined } as object) }, SIG);
   assert.deepEqual(await bridge.createPaymentSession("s1", "cart_1", "sandbox", SIG), { tender: "sandbox" });
   assert.deepEqual(await bridge.readCtokensBalance("s1", "cart_1", SIG), { totalCtokens: 100, balanceCtokens: 150, afterCtokens: 50, sufficient: true, withinCaps: true });
+  assert.deepEqual(await bridge.readCartSummary("s1", "cart_1", SIG), { currencyCode: "usd", itemTotalMinor: 2644, shippingTotalMinor: 2500, taxTotalMinor: 0, totalMinor: 5144, lines: [{ lineId: "cali_1", quoteId: null }] });
   assert.deepEqual(await bridge.listShippingOptions("s1", "cart_1", SIG), { currencyCode: "usd", options: [{ id: "so_1", name: "SYNTHETIC flat", amountMinor: 2500, insufficientInventory: false }] });
   assert.deepEqual(await bridge.complete("s1", "cart_1", { ownerUserId: "00000000-0000-4000-8000-000000000001", quotes: "[]", expectedTotalMinor: "5144", currencyCode: "usd" }, SIG), { orderId: "order_1" });
   assert.deepEqual(await bridge.readCartOrder("s1", "cart_1", SIG), { orderId: null });
   assert.ok(calls.every(call => call.request.publishableKey === "pk_synthetic" && call.userId === "00000000-0000-4000-8000-000000000001"));
   assert.deepEqual(calls[1]?.request.input, address, "undefined optional fields are dropped");
   assert.deepEqual(calls[2]?.request.input, { tender: "sandbox" }, "only the tender goes to Medusa");
-  assert.deepEqual(calls.map(call => call.request.step), ["create-cart", "shipping", "payment-session", "ctokens-balance", "shipping-options", "complete", "order"]);
-  assert.deepEqual(calls[4]?.request.input, {}, "the options read sends no input of its own");
-  assert.deepEqual(calls[5]?.request.input, { ownerUserId: "00000000-0000-4000-8000-000000000001", quotes: "[]", expectedTotalMinor: "5144", currencyCode: "usd" }, "the confirmed total reaches Medusa as given");
-  assert.deepEqual(calls[6]?.request.input, {}, "the order read sends no input of its own");
+  assert.deepEqual(calls.map(call => call.request.step), ["create-cart", "shipping", "payment-session", "ctokens-balance", "summary", "shipping-options", "complete", "order"]);
+  assert.deepEqual(calls[4]?.request.input, {}, "the summary read sends no input of its own");
+  assert.deepEqual(calls[5]?.request.input, {}, "the options read sends no input of its own");
+  assert.deepEqual(calls[6]?.request.input, { ownerUserId: "00000000-0000-4000-8000-000000000001", quotes: "[]", expectedTotalMinor: "5144", currencyCode: "usd" }, "the confirmed total reaches Medusa as given");
+  assert.deepEqual(calls[7]?.request.input, {}, "the order read sends no input of its own");
 });
 
 test("sessionBridge: failures map to the fixed bridge codes and nothing else leaves", async () => {

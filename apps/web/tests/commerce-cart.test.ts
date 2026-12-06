@@ -216,7 +216,7 @@ test("CartStateView: a placed order discloses the QA hold and shows only the ord
 test("commerce components: no provider id, no network call, no invented money", () => {
   const dir = path.join(web, "src/components/commerce");
   const files = readdirSync(dir).filter(name => /\.(ts|tsx)$/.test(name));
-  assert.deepEqual(files.sort(), ["card-form.tsx", "cart-capabilities.ts", "cart-model.ts", "cart-preview.tsx", "cart-styled.tsx", "cart-view.tsx", "payment-model.ts", "payment-panel.tsx"]);
+  assert.deepEqual(files.sort(), ["card-form.tsx", "cart-capabilities.ts", "cart-flow.ts", "cart-model.ts", "cart-preview.tsx", "cart-styled.tsx", "cart-sync.ts", "cart-view.tsx", "delivery-panel.tsx", "payment-model.ts", "payment-panel.tsx"]);
   for (const name of files) {
     const source = readFileSync(path.join(dir, name), "utf8").replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
     assert.doesNotMatch(source, /stripe|paypal|medusa_|\/store\/|\/admin\/|MEDUSA_BACKEND|publishable/i, `${name}: no provider or Medusa endpoint`);
@@ -227,5 +227,6 @@ test("commerce components: no provider id, no network call, no invented money", 
   assert.match(view, /deriveCartState\(\{ bag, capabilities, failure: null, now \}\)/);
   assert.match(view, /if \(!bag\) return <section className="bag-page" aria-labelledby="bag-h" aria-busy="true">/, "a busy page, never the empty bag, until storage is read");
   assert.match(read("src/components/commerce/cart-capabilities.ts"), /^import "server-only";$/m);
-  assert.match(read("src/components/commerce/cart-capabilities.ts"), /shippingReady: false,\n\s*tenders: Object\.freeze\(\[\]\),/);
+  // M4 S11b-2: delivery options now have a server source (Medusa, S11b), so delivery is offered wherever the region is set; tenders stay empty.
+  assert.match(read("src/components/commerce/cart-capabilities.ts"), /shippingReady: parseQuoteConfig\(env, storefrontId, true\)\?\.medusaRegionId !== undefined,\n\s*tenders: Object\.freeze\(\[\]\),/);
 });
