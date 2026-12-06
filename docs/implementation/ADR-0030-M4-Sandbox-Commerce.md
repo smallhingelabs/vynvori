@@ -166,6 +166,37 @@ S3 adds the commerce journal `packages/db/commerce-migrations/` (allocated journ
 
 **D8 note (payments P1 finding, 2026-12-05; recorded here, not acted on).** On Medusa 2.23.1, when a payment provider's `authorizePayment` returns `captured` (true for both tenders: ctokens per ADR-0029 D3, and Stripe with automatic capture), cart completion creates the Payment and the Capture without calling `capturePayment`. It emits no `payment.captured`: only `payment.capture.created`, `payment.payment.created` and `order.placed` fire (harness fact `pay.captured_in_authorize_events`, payments P1). So D8's `payment.captured` subscription would never fire for either tender, and only the pull reconciler would ingest paid orders. The open choice for S9 is to subscribe to `order.placed` and/or `payment.capture.created`, or to rely on pull only. S3 does not depend on it, because the inbox is producer- and event-type-agnostic. S9 needs the founder's go.
 
+## S4 addendum (quote core and service, 2026-12-06)
+
+S4 adds `packages/commerce/src/commerce-quote-core.ts` (exported as `@vynvori/commerce/quote-core`), its byte-identical Medusa copy `apps/medusa/src/commerce/commerce-quote-core.ts` (D17; a test pins the two by SHA-256), and the service `packages/commerce/src/commerce-quote.ts` (`@vynvori/commerce/quote`). Nothing under `apps/web` calls them yet: S7 wires the routes, S6 the Medusa checks. No flag, env name, route, migration, dependency or contract change.
+
+- **Core (no I/O, imports only `node:crypto`).**
+  - **Canonical encoding:** sorted fixed field names; every signed field is required; integers only (no `-0`); strings JSON-escaped; components limited to exactly four known keys, in a fixed order, so `jsonb` key reordering cannot change the encoding.
+  - **Signing:** HMAC-SHA256 with a domain prefix, under the ring's signing key id, which is itself signed.
+  - **Verification:**
+    - The key ring holds at least one key and at most two (for rotation). Each key is at least 32 bytes, keys are distinct, and none may be all one byte value.
+    - The content hash and the HMAC are compared in constant time.
+    - Timestamps must be in `toISOString` form.
+    - The structural invariants are re-checked: quantity 1, non-negative components that sum to the unit price, and zones unique and sorted.
+    - On the clock, `now >= expiresAt` is expired and `now < issuedAt` is refused.
+  - `personalizationKey(quoteId)` is the D4 line key. It keeps lines distinct and is never proof of authenticity.
+  - `minorToMajor` and `majorToMinor` are the single conversion point for fact 1. They use integer arithmetic only, take ISO 4217 exponents for a small set of currencies, refuse any other currency, and return an exact decimal string. A test proves the converted line total equals the quote total.
+- **Service.** `issueQuote(deps, ownerUserId, body, signal)` works as follows:
+  - **Request:** only `compositionId`, `compositionVersionId`, `medusaVariantId` and `Idempotency-Key`. Any other field, such as a price, owner, brand, zone or currency, is `INVALID_REQUEST`. A static test proves the service reads no other request field.
+  - **Owner:** the composition is read first through the owner-scoped store, so another owner's work is `NOT_FOUND`.
+  - **Brand:** an untagged composition is `COMPOSITION_UNTAGGED`. A composition tagged for another brand is `NOT_FOUND` (C-08).
+  - **Version:** it must be the current frozen version, and the draft must still equal it; otherwise `VERSION_STALE`. A blocked version is `VERSION_BLOCKED`.
+  - **Profile:** the status comes from a `ProfileQuoteStatusPort`. No port, or no status, means not quotable. `sandbox_quote_only` is refused outside a sandbox deployment (D3). An `approved` profile never quotes a preview-only version (doc 16).
+  - **Zones:** only pages with layers count; no printed zone is `NOTHING_TO_PRINT`.
+  - **Price:** it comes from exactly one price-policy option whose zone set equals the printed zones. None, or more than one, is `ZONES_NOT_OFFERED`. No policy is `PRICE_POLICY_NOT_CONFIGURED`. This implements the founder's six fixed options as policy data, and the repository holds synthetic values only.
+  - **Variant:** it must be offered in the brand's catalogue (`VariantCataloguePort`); otherwise `VARIANT_NOT_OFFERED`.
+  - **Config:** channel, region, tax-policy version, lifetime (1 s up to a one-day ceiling), key ring and the sandbox switch are required config. A missing or invalid value is `QUOTE_NOT_CONFIGURED`, and nothing is defaulted.
+  - **Order of checks:** every check runs before the idempotent insert (S3 `insertQuote`), so a replay is re-checked.
+  - **Replay:** it returns the stored quote only while that quote still verifies and its price-policy version is the current one. Otherwise it is `QUOTE_REPLAY_STALE`, and the client asks again under a new key.
+- `verifyQuoteFor(record, context, ring, now)` is the S6/S7 re-check. It runs signature and expiry through the core, then binds owner, brand, channel and sandbox. Callers also compare the quote's variant, region and currency with the cart and line they act on, and never trust an issue response in place of this check.
+- **Security review** (read-only reviewer pass) found no critical or high issues. Two medium findings, replay freshness and structural re-checks in the verifier, are fixed and tested. So are four low findings: canonical timestamps, element-wise zone matching, a domain-separated HMAC, and distinct, non-constant ring keys. Clock skew between the BFF and Medusa is not allowed for: `NOT_YET_VALID` is strict. If a skew allowance is ever needed, it is a typed configuration value with no default.
+- **Open for S7 (founder):** where the deployed BFF reads its runtime values. Those are the price policy (today only in the out-of-repo sandbox catalogue file), the quotable-profile list, the HMAC key ring, the lifetime and the tax-policy version. Each needs a named configuration source, and the key ring needs a secret store. No value is chosen here.
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.
