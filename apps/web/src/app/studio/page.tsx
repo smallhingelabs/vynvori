@@ -5,10 +5,12 @@ import { HOUSE_ART } from "@/components/home/tee";
 import { LinkButton } from "@/components/link-button";
 import { Button } from "@/components/ui/button";
 import { publicPageMetadata } from "@/lib/seo/metadata";
-import { GOLDEN_SCREENS } from "@/studio/fixtures";
+import { GOLDEN_SCREENS, SCENARIOS } from "@/studio/fixtures";
 import { SimulationFrame } from "@/studio/frame";
 import { EntryScreen } from "@/studio/screens/entry";
+import { SimControls } from "@/studio/screens/sim-controls";
 import "@/studio/screens/entry.css";
+import "@/studio/screens/sim-controls.css";
 import { studioMockSettings } from "@/studio/settings";
 export const metadata: Metadata = publicPageMetadata("/studio");
 // The M6a mock switch is read per request, so a build never freezes it open or closed. With the switch closed (every deployment) the page below is
@@ -22,7 +24,7 @@ export default function Studio() {
   const brand = activeBrand();
   if (!studioMockSettings(process.env, brand).open) return <ClosedPreview />;
   const shopHref = brand.navigation.main.find(item => item.label === "Shop")?.href;
-  return <SimulationFrame>
+  return <SimulationFrame controls={<SimControls mode="start" scenarios={SCENARIOS.map(({ id, title }) => ({ id, title }))} />}>
     <div className="studio-surface st-page"><EntryScreen screen={GOLDEN_SCREENS["ST-00"]!} shopHref={shopHref} /></div>
   </SimulationFrame>;
 }

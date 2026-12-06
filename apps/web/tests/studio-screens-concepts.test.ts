@@ -6,7 +6,7 @@ import { createElement, Fragment, isValidElement, type ReactNode } from "react";
 import { findLeakedInternalFields, StudioScreenV1Schema, type ConceptCardV1, type StudioScreenV1 } from "@vynvori/contracts";
 import { STUDIO_MOCK_FRAME } from "../src/lib/spec-copy";
 import { GOLDEN_SCREENS, SCENARIOS, variantsFor } from "../src/studio/fixtures";
-import { ConceptsScreen, isSaved, receiptLine } from "../src/studio/screens/concepts";
+import { ConceptAction, ConceptsScreen, isSaved, receiptLine } from "../src/studio/screens/concepts";
 import { SCREEN_REGISTRY } from "../src/studio/screens/registry";
 
 // M6a SM6. Screens ST-09 to ST-11 (progress, partial, compare and select). The component is display only, so these tests render every golden
@@ -197,17 +197,28 @@ test("receipt lines keep reserved, settled, released and held-for-review apart",
   assert.match(receiptLine(running), /^\d+ credits? held\. Not settled\.$/);
 });
 
-test("only the listed safe actions are rendered, every control is announced as unavailable with its reason, and no form or handler exists", () => {
+test("only the listed safe actions are rendered, each is live because the server lists it, and no form or handler exists", () => {
   for (const { where, screen } of groupScreens()) {
     const markup = html(screen), actions = actionsIn(markup);
     for (const action of actions) assert.ok(["select_concept", "open_support"].includes(action), `${where}: ${action}`);
     if (actions.includes("open_support")) assert.ok(screen.availableActions.includes("open_support"), `${where}: support only when listed`);
     if (actions.includes("select_concept")) assert.ok(screen.screenId === "ST-11" && screen.availableActions.includes("select_concept"), `${where}: select only on ST-11 when listed`);
     for (const button of markup.match(/<button[^>]*>[\s\S]*?<\/button>/g) ?? []) {
-      assert.match(button, /^<button[^>]*type="button"/); assert.match(button, /^<button[^>]*aria-disabled="true"/);
-      assert.ok(button.includes("not available in this simulation yet"), `${where}: the reason is part of the accessible name`);
+      // SM8: a rendered action is one the server lists, so it is a live control with no unavailable reason; the handler is attached by sim-controls.tsx.
+      assert.match(button, /^<button[^>]*type="button"/); assert.doesNotMatch(button, /aria-disabled/);
+      assert.ok(!button.includes("not available in this simulation yet"), `${where}: a listed action carries no unavailable reason`);
     }
     assert.ok(!/<form|<input|<select|<textarea|onclick|href="javascript/i.test(markup), `${where}: no form or handler`);
+  }
+});
+
+test("a concept action the server does not list stays aria-disabled, in the tab order, with the reason in its accessible name", () => {
+  const listed = render(createElement(ConceptAction, { action: "open_support", label: "Ask support", allowed: ["open_support"] }));
+  assert.doesNotMatch(listed, /aria-disabled/); assert.ok(!listed.includes("not available in this simulation yet"));
+  for (const allowed of [[], ["select_concept"], ["view_partial"]]) {
+    const off = render(createElement(ConceptAction, { action: "open_support", label: "Ask support", allowed }));
+    assert.match(off, /^<button[^>]*type="button"/); assert.match(off, /aria-disabled="true"/); assert.ok(!/ disabled=/.test(off), "not the disabled attribute: it stays focusable");
+    assert.ok(off.includes("Ask support") && off.includes(", not available in this simulation yet"), "the reason is part of the accessible name");
   }
 });
 

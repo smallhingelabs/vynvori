@@ -1,0 +1,10 @@
+/* M6a SM8: the simulation bar inside the frame (scenario picker, Advance simulation, views, status). Shared roles only, so every brand
+   reads its own palette. Imported by the studio pages, never by a screen component. */
+.st-sim-bar { display:grid; gap:12px; margin-top:12px; min-width:0; }
+.st-sim-bar>label { display:grid; gap:4px; min-width:0; }
+.st-sim-bar select { min-height:48px; max-width:100%; padding:8px 12px; border:1px solid var(--control); border-radius:0; background:var(--panel); color:var(--foreground); font:inherit; }
+.st-sim-bar button.button { justify-self:start; max-width:100%; min-height:48px; overflow-wrap:anywhere; }
+.st-sim-bar button.button[aria-disabled="true"] { border-style:dashed; cursor:not-allowed; }
+.st-sim-bar nav ul { list-style:none; margin:0; padding:0; display:flex; flex-wrap:wrap; gap:8px 20px; }
+.st-sim-bar nav a { display:inline-block; min-height:24px; }
+.st-sim-bar p { margin:0; overflow-wrap:anywhere; }

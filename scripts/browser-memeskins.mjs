@@ -21,6 +21,7 @@ import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { launchEngine, resolveEngine } from "./browser-engine.mjs";
+import { runStudioMainPath } from "./browser-studio-scenarios.mjs";
 
 // Fail before anything is started: a spec written for one brand must never run against another build.
 if (process.env.BRAND !== "memeskins") throw new Error("scripts/browser-memeskins.mjs needs BRAND=memeskins (and a production build made with it).");
@@ -679,6 +680,10 @@ try {
       }
     } finally { await page.emulateMedia({ reducedMotion: "no-preference" }); }
   });
+
+  // M6a SM8 (coordinator grant 2026-12-06 14:39Z): the mock Studio's main path under this brand, against a second server of this same build with
+  // M6A_STUDIO_MOCK=true on that process only. Its errors land in `result` and fail the check below like any other.
+  await runStudioMainPath({ browser, engine, root, check, result, axe });
 
   await check("No fatal runtime errors, missing assets or external requests", async () => {
     assert.deepEqual(result.errors, []); assert.deepEqual(result.failedAssets, []); assert.deepEqual(result.externalRequests, []); assert.deepEqual(result.cspViolations, []);
