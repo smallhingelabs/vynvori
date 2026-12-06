@@ -4,7 +4,10 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const identityBffClients = new Set(["apps/web/src/components/auth-panel.tsx", "apps/web/src/components/account-details.tsx",
   // M3 composition editor (ADR-0018): same-origin calls to the app's own /api/v1/compositions BFF only; CSP connect-src 'self'.
-  "apps/web/src/components/editor/editor.tsx", "apps/web/src/components/editor/review.tsx"]);
+  "apps/web/src/components/editor/editor.tsx", "apps/web/src/components/editor/review.tsx",
+  // Payments P5b-1 (ADR-0029; founder go 2026-12-06 19:13Z): same-origin /api/v1/commerce/carts/* BFF and /api/auth/csrf only, targets
+  // pinned by apps/web/tests/commerce-payment.test.ts; CSP connect-src 'self'.
+  "apps/web/src/lib/commerce/checkout-client.ts"]);
 export function inspectSource(file, text) {
   file = file.replaceAll("\\", "/");
   if (/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{36,}\b/.test(text)) throw new Error(`Possible credential in ${file}`);
