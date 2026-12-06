@@ -76,7 +76,8 @@ export function deriveCartState(input: Readonly<{ bag: Bag; capabilities: CartCa
   if (failure === "QUOTE_EXPIRED" || failure === "QUOTE_REJECTED" || expired.length > 0)
     return { kind: "quote_expired", lines, expired: expired.length > 0 ? expired : lines.map(line => line.quote.quoteId) };
   const currencies = new Set(lines.map(line => line.quote.currency));
-  const subtotal = currencies.size === 1 ? { amountMinor: lines.reduce((sum, line) => sum + line.quote.unitPriceMinor, 0), currency: lines[0]!.quote.currency } : null;
+  const sum = lines.reduce((total, line) => total + line.quote.unitPriceMinor, 0);
+  const subtotal = currencies.size === 1 && Number.isSafeInteger(sum) ? { amountMinor: sum, currency: lines[0]!.quote.currency } : null;
   const tenders = capabilities.tenders.filter(tender => TENDERS.includes(tender));
   const checkout = !capabilities.shippingReady ? "no_delivery" : tenders.length === 0 ? "no_tender" : "allowed";
   return { kind: "ready", lines, subtotal, sandbox: lines.some(line => line.quote.profileStatus === "sandbox_quote_only"), tenders, checkout };

@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { Tee } from "@/components/home/tee";
 import { Button } from "@/components/ui/button";
 import {
-  BAG_STORAGE_KEY, EMPTY_BAG, deriveCartState, formatMoney, parseBag, shortVersion,
+  BAG_STORAGE_KEY, deriveCartState, formatMoney, parseBag, shortVersion,
   type Bag, type BagLine, type CartCapabilities, type CartState, type Tender,
 } from "./cart-model";
 
@@ -14,7 +14,7 @@ import {
  * duties and taxes) is always a visible slot. A placed order discloses the QA hold: paid is not approved to print.
  */
 function Slot({ children }: { children: string }) {
-  return <span className="slot">[ {children} ]<span className="sr-only"> not set yet</span></span>;
+  return <span className="slot"><span aria-hidden="true">[ {children} ]</span><span className="sr-only">{children}: not set yet</span></span>;
 }
 
 const TENDER_LABEL: Record<Tender, string> = { card: "Card", ctokens: "ctokens" };
@@ -24,7 +24,8 @@ const SIGN_IN: Record<"AUTH_REQUIRED" | "REAUTH_REQUIRED" | "COMMERCE_SETUP_REQU
   COMMERCE_SETUP_REQUIRED: "Finish setting up your account before checkout.",
 };
 
-function Line({ line, expired }: { line: BagLine; expired: boolean }) {
+/** The line price shows only in a ready bag and only for a quote that has not expired; otherwise it is a slot. */
+function Line({ line, expired, priced }: { line: BagLine; expired: boolean; priced: boolean }) {
   const { quote } = line;
   return <li className="bag-line">
     <div className="bag-line-fig"><Tee zone="line" label={`Proof preview of your shirt, version ${shortVersion(quote.compositionVersionId)}`} /></div>
@@ -34,20 +35,22 @@ function Line({ line, expired }: { line: BagLine; expired: boolean }) {
         <div><dt>Size</dt><dd>{line.sizeLabel ?? <Slot>size</Slot>}</dd></div>
         <div><dt>Print zones</dt><dd>{quote.zones.join(", ")}</dd></div>
         <div><dt>Version</dt><dd><code>{shortVersion(quote.compositionVersionId)}</code></dd></div>
-        <div><dt>Price</dt><dd>{formatMoney({ amountMinor: quote.unitPriceMinor, currency: quote.currency })}</dd></div>
+        <div><dt>Price</dt><dd>{priced && !expired ? formatMoney({ amountMinor: quote.unitPriceMinor, currency: quote.currency }) : <Slot>price</Slot>}</dd></div>
       </dl>
-      {expired && <p className="meta" role="note">This price has expired. Open your proof again to get a new one.</p>}
-      <Link className="button button-outline" href={`/customize/${line.compositionId}/review?versionId=${quote.compositionVersionId}`}>View the approved proof</Link>
+      {expired && <p className="meta">This price has expired. Open your proof again to get a new one.</p>}
+      <Link className="button button-outline" href={`/customize/${line.compositionId}/review?versionId=${quote.compositionVersionId}`} aria-label={`View the approved proof, version ${shortVersion(quote.compositionVersionId)}`}>View the approved proof</Link>
     </div>
   </li>;
 }
 
 function Summary({ state, onTender, tender }: { state: CartState; tender: Tender | null; onTender: (tender: Tender) => void }) {
   const ready = state.kind === "ready" ? state : null;
+  // A choice counts only while the server still offers it.
+  const chosen = ready && tender !== null && ready.tenders.includes(tender) ? tender : null;
   const reason = !ready ? "Checkout is not available for this bag yet."
     : ready.checkout === "no_delivery" ? "Delivery options for your region are not set up yet."
     : ready.checkout === "no_tender" ? "Payment methods are not set up yet."
-    : tender === null ? "Choose how to pay." : null;
+    : chosen === null ? "Choose how to pay." : null;
   return <aside className="bag-sum" aria-labelledby="bag-sum">
     <h2 className="meta" id="bag-sum">Summary</h2>
     <dl className="bag-rows">
@@ -56,14 +59,15 @@ function Summary({ state, onTender, tender }: { state: CartState; tender: Tender
       <div><dt>Duties and taxes</dt><dd><Slot>wording to come</Slot></dd></div>
       <div className="bag-total"><dt>Total</dt><dd><Slot>total</Slot></dd></div>
     </dl>
-    {ready && ready.sandbox && <p className="meta bag-note" role="note">Sandbox checkout: a test payment only. No real money moves.</p>}
+    {ready && ready.sandbox && <p className="meta bag-note">Sandbox checkout: a test payment only. No real money moves.</p>}
     {ready && ready.tenders.length > 0
-      ? <fieldset className="bag-tenders" aria-describedby="bag-off">
+      ? <fieldset className="bag-tenders">
         <legend className="meta">Pay with</legend>
-        {ready.tenders.map(option => <label key={option}><input type="radio" name="tender" value={option} checked={tender === option} onChange={() => onTender(option)} /> {TENDER_LABEL[option]}</label>)}
+        {ready.tenders.map(option => <label key={option}><input type="radio" name="tender" value={option} checked={chosen === option} onChange={() => onTender(option)} /> {TENDER_LABEL[option]}</label>)}
       </fieldset>
       : <p className="meta bag-note">Pay with: <Slot>payment methods</Slot></p>}
-    <Button disabled aria-describedby="bag-off">Place order</Button>
+    {/* aria-disabled, not disabled: the button stays in the tab order and announces why it does nothing. */}
+    <Button aria-disabled="true" aria-describedby="bag-off" onClick={event => event.preventDefault()}>Place order</Button>
     <p className="meta bag-note" id="bag-off">{reason ?? "Placing an order is not connected yet."}</p>
     <p className="meta bag-note">Every order is checked by a person against your approved proof before it is printed.</p>
   </aside>;
@@ -76,7 +80,7 @@ export function CartStateView({ state, tender = null, onTender = () => {}, onRet
       <p className="meta">Bag · order placed</p>
       <h1 className="display d2" id="bag-h">ORDER PLACED.</h1>
       <p className="lede">Your order reference is <code>{state.orderId}</code>.</p>
-      <p role="note">Paid is not approved to print. A person checks your order against the proof you approved before anything is printed, and you hear from us if something needs your answer.</p>
+      <p>Paid is not approved to print. A person checks your order against the proof you approved before anything is printed, and you hear from us if something needs your answer.</p>
       <Link className="button button-outline" href="/account">Go to your account</Link>
     </div>
   </section>;
@@ -91,20 +95,22 @@ export function CartStateView({ state, tender = null, onTender = () => {}, onRet
     <div className="bag-head">
       <p className="meta">Bag</p>
       <h1 className="display d2" id="bag-h">YOUR BAG.</h1>
-      {notice && <p className="lede" role="status">{notice}</p>}
+      {notice && <p className="lede">{notice}</p>}
       {state.kind === "sign_in" && <Link className="button button-primary" href="/account">Sign in</Link>}
       {state.kind === "unavailable" && state.retryable && onRetry && <Button variant="outline" onClick={onRetry}>Try again</Button>}
     </div>
     <div className="bag-grid">
       <div className="bag-lines">
         <h2 className="meta">In your bag</h2>
-        {lines.length === 0
+        {state.kind === "sign_in" || state.kind === "unavailable"
+          ? <p className="meta">Your bag shows here once it can be read.</p>
+          : lines.length === 0
           ? <div className="bag-empty"><div className="bag-empty-copy">
             <p className="display d3">Nothing here yet.</p>
             <p>A bag holds shirts whose proof you approved. Each line keeps its size, its print zones and the exact version you signed off.</p>
             <Link className="button button-primary" href="/customize">Start designing</Link>
           </div></div>
-          : <ul className="bag-line-list">{lines.map(line => <Line key={line.quote.quoteId} line={line} expired={expired.has(line.quote.quoteId)} />)}</ul>}
+          : <ul className="bag-line-list">{lines.map(line => <Line key={line.quote.quoteId} line={line} expired={expired.has(line.quote.quoteId)} priced={state.kind === "ready"} />)}</ul>}
       </div>
       <Summary state={state} tender={tender} onTender={onTender} />
     </div>
@@ -114,17 +120,39 @@ export function CartStateView({ state, tender = null, onTender = () => {}, onRet
 /**
  * The container: reads the bag the browser kept and derives the state. It makes no network call in S11: the cart contents, delivery
  * options and tenders have no server source yet, and a placed order is shown only from the server's own answer to placing it, which a
- * later step wires (never from what the browser stored).
+ * later step wires (never from what the browser stored). Until the bag is read it shows a busy page, never the empty bag. The clock is
+ * re-read when the tab returns and when the earliest quote expires, so an expired price never stays ready.
  */
 export function CartView({ capabilities, storefrontId }: { capabilities: CartCapabilities; storefrontId: string }) {
-  const [bag, setBag] = useState<Bag>(EMPTY_BAG);
+  const [bag, setBag] = useState<Bag | null>(null);
   const [tender, setTender] = useState<Tender | null>(null);
-  const [now, setNow] = useState(() => Date.now());
+  const [now, setNow] = useState(0);
   useEffect(() => {
-    let stored: string | null = null;
-    try { stored = window.sessionStorage.getItem(BAG_STORAGE_KEY); } catch { /* storage blocked: an empty bag */ }
-    setBag(parseBag(stored, storefrontId)); setNow(Date.now());
+    const load = () => {
+      let stored: string | null = null;
+      try { stored = window.sessionStorage.getItem(BAG_STORAGE_KEY); } catch { /* storage blocked: an empty bag */ }
+      setBag(parseBag(stored, storefrontId)); setNow(Date.now());
+    };
+    const onVisible = () => { if (document.visibilityState === "visible") load(); };
+    load();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
   }, [storefrontId]);
+  useEffect(() => {
+    if (!bag || bag.lines.length === 0) return;
+    let timer = 0;
+    // Wakes at each quote's expiry in turn, so the next expired line is never left showing as ready.
+    const arm = () => {
+      const current = Date.now(), upcoming = bag.lines.map(line => Date.parse(line.quote.expiresAt)).filter(at => at > current);
+      if (upcoming.length === 0) return;
+      timer = window.setTimeout(() => { setNow(Date.now()); arm(); }, Math.min(Math.min(...upcoming) - current + 50, 2 ** 31 - 1));
+    };
+    arm();
+    return () => window.clearTimeout(timer);
+  }, [bag]);
+  if (!bag) return <section className="bag-page" aria-labelledby="bag-h" aria-busy="true">
+    <div className="bag-head"><p className="meta">Bag</p><h1 className="display d2" id="bag-h">YOUR BAG.</h1><p className="lede">Reading your bag.</p></div>
+  </section>;
   const state = deriveCartState({ bag, capabilities, failure: null, now });
   return <CartStateView state={state} tender={tender} onTender={setTender} />;
 }

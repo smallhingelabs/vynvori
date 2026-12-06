@@ -1,6 +1,6 @@
 import "server-only";
-import { activeBrand } from "@/brands";
-import { commerceGateOpen, parsePricePolicy, parseQuoteConfig } from "@/server/commerce-runtime";
+import { activeBrand } from "../../brands";
+import { commerceGateOpen, parsePricePolicy, parseQuoteConfig } from "../../server/commerce-runtime";
 import type { CartCapabilities } from "./cart-model";
 
 type Env = Readonly<Record<string, string | undefined>>;

@@ -85,6 +85,7 @@ test("deriveCartState: precedence placed > sign-in > unavailable > empty > regio
   assert.equal(deriveCartState({ bag, capabilities: { ...OPEN, priceReady: false }, failure: null, now: NOW }).kind, "price_unavailable");
   assert.equal(deriveCartState({ bag, capabilities: OPEN, failure: "NOT_CONFIGURED", now: NOW }).kind, "price_unavailable");
   assert.deepEqual(deriveCartState({ bag, capabilities: OPEN, failure: null, now: Date.parse("2026-12-06T12:10:00.000Z") }), { kind: "quote_expired", lines: bag.lines, expired: ["q_test_1"] });
+  assert.equal(deriveCartState({ bag, capabilities: OPEN, failure: null, now: Date.parse("2026-12-06T12:10:00.000Z") - 1 }).kind, "ready", "live until expiresAt");
   assert.deepEqual(deriveCartState({ bag, capabilities: OPEN, failure: "QUOTE_REJECTED", now: NOW }), { kind: "quote_expired", lines: bag.lines, expired: ["q_test_1"] });
 });
 
@@ -107,6 +108,10 @@ test("deriveCartState: ready sums the quotes' own prices; mixed currencies give 
   const unknown = deriveCartState({ bag: two, capabilities: { ...OPEN, tenders: ["stripe" as never] }, failure: null, now: NOW });
   assert.equal(unknown.kind === "ready" && unknown.checkout, "no_tender", "a tender outside card | ctokens is dropped");
   assert.deepEqual(TENDERS, ["card", "ctokens"]);
+  const huge = bagOf(quote({ components: [{ kind: "garment_unit", policyLineId: "synthetic.unit", zoneId: null, amountMinor: Number.MAX_SAFE_INTEGER }], unitPriceMinor: Number.MAX_SAFE_INTEGER }),
+    quote({ quoteId: "q_huge_2", components: [{ kind: "garment_unit", policyLineId: "synthetic.unit", zoneId: null, amountMinor: Number.MAX_SAFE_INTEGER }], unitPriceMinor: Number.MAX_SAFE_INTEGER }));
+  const overflow = deriveCartState({ bag: huge, capabilities: OPEN, failure: null, now: NOW });
+  assert.equal(overflow.kind === "ready" && overflow.subtotal, null, "an unsafe sum is no subtotal");
 });
 
 test("failureFrom: only known COMMERCE_ codes; everything else is UNAVAILABLE", () => {
@@ -168,10 +173,11 @@ test("CartStateView: every state renders its notice; unset money stays a slot; P
   assert.match(text(price!), /Prices are unavailable right now/);
   assert.match(text(expired!), /This price has expired\. Open your proof again/);
   for (const html of [empty, signIn, unavailable, region, price, expired, readyNone, readyCard, noTender]) {
-    assert.match(html!, /<button[^>]*disabled=""[^>]*>Place order<\/button>/, "Place order stays disabled in S11");
-    assert.match(text(html!), /\[ rate and estimate \] not set yet/);
-    assert.match(text(html!), /\[ wording to come \] not set yet/);
-    assert.match(text(html!), /\[ total \] not set yet/);
+    assert.match(html!, /<button[^>]*aria-disabled="true"[^>]*>Place order<\/button>/, "Place order stays disabled in S11 (aria-disabled, focusable)");
+    assert.doesNotMatch(html!, /<button[^>]* disabled=""/, "no natively disabled button: it would leave the tab order");
+    assert.match(html!, /<span aria-hidden="true">\[ rate and estimate \]<\/span><span class="sr-only">rate and estimate: not set yet<\/span>/);
+    assert.match(text(html!), /wording to come: not set yet/);
+    assert.match(text(html!), /total: not set yet/);
     assert.match(text(html!), /checked by a person against your approved proof before it is printed/);
     assert.doesNotMatch(html!, /variant_test|medusa|stripe|pi_|cus_/i, "no Medusa or provider id reaches the page");
   }
@@ -185,8 +191,16 @@ test("CartStateView: every state renders its notice; unset money stays a slot; P
   assert.match(readyNone!, /<legend[^>]*>Pay with<\/legend>/);
   assert.match(readyCard!, /<input type="radio" name="tender" checked="" value="card"/);
   assert.match(text(readyCard!), /Placing an order is not connected yet\./);
-  assert.match(text(noTender!), /Pay with: \[ payment methods \] not set yet/);
-  assert.match(text(price!), /Subtotal \[ price \] not set yet/);
+  assert.match(text(noTender!), /Pay with: \[ payment methods \] payment methods: not set yet/);
+  assert.match(text(price!), /Subtotal \[ price \] price: not set yet/);
+  for (const html of [region, price, expired]) assert.doesNotMatch(text(html!), /\$\s?\d/, "no price shows unless the bag is ready and the quote is live");
+  assert.match(text(readyNone!), /Price \$15\.00/);
+  for (const html of [signIn, unavailable]) assert.doesNotMatch(text(html!), /Nothing here yet/, "a bag that cannot be read is not called empty");
+  assert.match(readyNone!, /aria-label="View the approved proof, version 0f8e7d6c"/);
+  assert.doesNotMatch(readyNone!, /role="(status|note)"/);
+  const [stale] = render([{ ...ready, tenders: ["ctokens"] }, "card"]);
+  assert.doesNotMatch(stale!, /checked=""/, "a choice the server no longer offers is not kept");
+  assert.match(text(stale!), /Choose how to pay\./);
 });
 
 test("CartStateView: a placed order discloses the QA hold and shows only the order reference", () => {
@@ -209,7 +223,9 @@ test("commerce components: no provider id, no network call, no invented money", 
     assert.doesNotMatch(source, new RegExp(["dangerously" + "SetInnerHTML", "innerHTML", "local" + "Storage", "document\\.cookie", "fet" + "ch\\s*\\(", "XMLHttpRequest", "sendBeacon"].join("|")), `${name}: no raw HTML, persistent storage or network call`);
     if (name !== "cart-preview.tsx") assert.doesNotMatch(source, /\$\s?\d|\b\d{3,}\s*(?:usd|aud)\b|amountMinor:\s*\d/i, `${name}: no literal price`);
   }
-  assert.match(read("src/components/commerce/cart-view.tsx"), /deriveCartState\(\{ bag, capabilities, failure: null, now \}\)/);
+  const view = read("src/components/commerce/cart-view.tsx");
+  assert.match(view, /deriveCartState\(\{ bag, capabilities, failure: null, now \}\)/);
+  assert.match(view, /if \(!bag\) return <section className="bag-page" aria-labelledby="bag-h" aria-busy="true">/, "a busy page, never the empty bag, until storage is read");
   assert.match(read("src/components/commerce/cart-capabilities.ts"), /^import "server-only";$/m);
   assert.match(read("src/components/commerce/cart-capabilities.ts"), /shippingReady: false,\n\s*tenders: Object\.freeze\(\[\]\),/);
 });

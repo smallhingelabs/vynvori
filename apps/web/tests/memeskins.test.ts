@@ -157,7 +157,7 @@ test("memeskins: the share card, 404, empty bag and studio samples do not borrow
     assert.ok(own.includes(path.basename(file)), file); assert.ok(provenance.includes(sha256(file)), `${file} is recorded in ASSET-PROVENANCE.md`);
   }
   assert.match(read("src/app/not-found.tsx"), /look === "password-catalogue"[\s\S]*THIS PAGE IS NOT HERE\.[\s\S]*PartsTee outline/);
-  const cart = read("src/app/cart/page.tsx");
+  const cart = read("src/components/commerce/cart-preview.tsx"); // M4 S11: the closed-gate preview moved here verbatim
   assert.match(cart, /Checkout unavailable/); assert.match(cart, /Nothing equipped\. Yet\./);
   const studio = read("src/app/studio/page.tsx");
   assert.match(studio, /House print · placeholder art/); assert.match(studio, /Sample studies, not generated/);

@@ -8,3 +8,4 @@
 .bag-tenders label { display:flex; align-items:center; gap:8px; min-height:44px; }
 .bag-head code { overflow-wrap:anywhere; }
 @media(max-width:600px) { .bag-line { grid-template-columns:minmax(0,1fr); } .bag-line-fig { max-width:220px; } }
+.bag-sum .button[aria-disabled="true"] { opacity:.55; cursor:not-allowed; }
