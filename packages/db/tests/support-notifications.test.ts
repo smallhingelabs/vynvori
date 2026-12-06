@@ -28,7 +28,7 @@ import { databaseFor, dropSupport, freshSupport, supportTarget } from "./support
 const here = (relative: string) => fileURLToPath(new URL(relative, import.meta.url));
 const migrationSql = () => readFileSync(here("../support-migrations/0005_notifications.sql"), "utf8");
 const rollbackSql = () => readFileSync(here("../support-migrations/rollback/0005_notifications.down.sql"), "utf8");
-const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0007_remedies.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0006_reconciliation.down.sql"), "utf8"); // 0008 (SA9) and 0006 (SA7, rolled back right after it) sit above 0005: it goes first
+const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0009_remedies_hardening.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0007_remedies.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0006_reconciliation.down.sql"), "utf8"); // 0008 (SA9) and 0006 (SA7, rolled back right after it) sit above 0005: it goes first
 const strip = (sql: string) => sql.split("\n").filter(line => !line.trim().startsWith("--")).join("\n");
 const stripSource = (source: string) => source.replace(/\/\*[\s\S]*?\*\//g, "").split("\n").filter(line => !line.trim().startsWith("//")).join("\n");
 const STATES = SupportCaseStateV1Schema.options, KEYS = SupportTemplateKeyV1Schema.options;
@@ -731,11 +731,11 @@ test("0005 notifications: rollback on an empty database (after 0008) drops only 
     assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND proname LIKE 'support_notice_%'")).rows[0].n, 0);
     await assert.rejects(admin.query(rollbackSql()), sqlMessage(/is not applied/), "a second rollback refuses");
     const result = await applySupportMigrations(admin, { database: databaseFor("notifications"), role: "synthetic", planSha256: supportMigrationPlan().digest });
-    assert.equal(result.applied, 4, "only 0005, 0006, 0007 and 0008 apply again");
+    assert.equal(result.applied, 5, "only 0005, 0006, 0007, 0008 and 0009 apply again");
     assert.equal(await functionCount(), functionsBefore); assert.deepEqual(await caseTriggers(), triggersBefore);
     for (const table of NOTICE_TABLES) assert.equal((await admin.query(`SELECT count(*)::int AS n FROM vynvori_support.${table}`)).rows[0].n, 0);
     await admin.end(); admin = await freshSupport("notifications");
-    assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 8);
+    assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 9);
   } finally { await admin.end().catch(() => undefined); await dropSupport("notifications").catch(() => undefined); }
 });
 
