@@ -14,7 +14,7 @@
  * - cancelPayment (Medusa's compensation) refunds what was captured with `vyn:cancel:<session_id>`, or reverses an
  *   uncaptured hold; a failure raises a finding and throws (P1 fact 10: Medusa keeps no trace otherwise).
  * - refundPayment refunds whole ctokens with `vyn:refund:<Medusa idempotency key>`; relics refusing (paid out, or any
- *   other reason) or an unknown outcome raises a finding and throws, with no retry (Medusa's same-key retry is safe).
+ *   other reason) or an unknown outcome raises a finding and throws, with no retry. A repeat by Medusa with the same key resumes safely.
  * - No webhooks: relics emits no events.
  * Nothing here logs the client secret, a balance or a request body. Findings carry a code and Medusa ids only.
  */
