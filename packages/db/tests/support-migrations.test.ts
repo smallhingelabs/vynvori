@@ -13,13 +13,13 @@ const code = (c: string) => (e: unknown) => e instanceof SupportMigrationError &
 
 test("support plan loads, pins the reviewed SQL and lists 0001 (schema), 0002 (staff grants, SA2), 0003 (cases, SA3), 0004 (policy versions, SA4), 0005 (notifications, SA5), 0006 (reconciliation, SA7), 0007 (remedies, SA8) and 0008 (quarantine decisions, SA9)", () => {
   const plan = supportMigrationPlan();
-  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_support_schema.sql", "0002_staff_grants.sql", "0003_cases.sql", "0004_policy_versions.sql", "0005_notifications.sql", "0006_reconciliation.sql", "0007_remedies.sql", "0008_quarantine_releases.sql"]);
+  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_support_schema.sql", "0002_staff_grants.sql", "0003_cases.sql", "0004_policy_versions.sql", "0005_notifications.sql", "0006_reconciliation.sql", "0007_remedies.sql", "0008_quarantine_releases.sql", "0009_remedies_hardening.sql"]);
   assert.match(plan.digest, /^[a-f0-9]{64}$/); assert.deepEqual(plan.plan.requires, ["vynvori_identity"]);
   assert.equal(plan.plan.purpose, "vynvori-support"); assert.equal(plan.plan.journalSchema, "vynvori_support_migrations");
 });
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here (the planSha256 argument alone is circular).
-const GOLDEN_PLAN_JSON_SHA256 = "68627a815519e3c183ebf0cba4c5d1d0e71cbb16a785891877721479e728568b";
+const GOLDEN_PLAN_JSON_SHA256 = "d3313aa17c44a5ec5aba48141bc8380dbb51836c2ec25ea1f13fc1ea9bf263ba";
 const GOLDEN_0001_SQL_SHA256 = "0dcdd51094fd10e01e587a3cd68db311e9a723a68c8d91a3748bedc8c08edf8d";
 const GOLDEN_0002_SQL_SHA256 = "9d968ea7baac1a98955c86d46dc9a6d63e35b73cbc87fc091baaf6e44e255333";
 const GOLDEN_0003_SQL_SHA256 = "e7dccdaac7fbfd440d34e89f65163fe2fc5df025fef138f4b6d6617f97124a88";
@@ -28,6 +28,7 @@ const GOLDEN_0005_SQL_SHA256 = "4f15dd9871b3519b1320e57f7b3ed17d0f0d0687efe5b384
 const GOLDEN_0006_SQL_SHA256 = "d4a06bf9de59aa732f75e2b346efa5530191a74ed5afb318b4fa420896072f12";
 const GOLDEN_0007_SQL_SHA256 = "3f260a40ace63e4c470ef30a31fa5c62da03f6557cef8a691430566e4a7c3a45";
 const GOLDEN_0008_SQL_SHA256 = "5f724526aa90752cb3dc2af1c231f10c8ec2558c40b6b878617ae0dbba4dd7fc";
+const GOLDEN_0009_SQL_SHA256 = "d8ef34137f1e9dd5edc8b94aca096fa6758140d8c38f2d7573923014419c1505";
 const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 test("golden digests pin plan.json and 0001 independently of the loader", () => {
   assert.equal(sha(join(planDir, "plan.json")), GOLDEN_PLAN_JSON_SHA256);
@@ -48,6 +49,8 @@ test("golden digests pin plan.json and 0001 independently of the loader", () => 
   assert.equal(supportMigrationPlan().migrations[6]!.sha256, GOLDEN_0007_SQL_SHA256);
   assert.equal(sha(join(planDir, "0008_quarantine_releases.sql")), GOLDEN_0008_SQL_SHA256);
   assert.equal(supportMigrationPlan().migrations[7]!.sha256, GOLDEN_0008_SQL_SHA256);
+  assert.equal(sha(join(planDir, "0009_remedies_hardening.sql")), GOLDEN_0009_SQL_SHA256);
+  assert.equal(supportMigrationPlan().migrations[8]!.sha256, GOLDEN_0009_SQL_SHA256);
 });
 
 test("0001 is additive: one CREATE SCHEMA vynvori_support and nothing else (no grants, drops, tables, functions, roles, rows, identity, ledger, composition or Medusa)", () => {
@@ -154,7 +157,8 @@ test("support migration journal: apply, replay, drift, rollback guards, up-down-
   const down6 = readFileSync(join(planDir, "rollback/0006_reconciliation.down.sql"), "utf8");
   const down7 = readFileSync(join(planDir, "rollback/0007_remedies.down.sql"), "utf8");
   const down8 = readFileSync(join(planDir, "rollback/0008_quarantine_releases.down.sql"), "utf8");
-  const downAll = down8 + "\n" + down7 + "\n" + down6 + "\n" + down5 + "\n" + down4 + "\n" + down3 + "\n" + down2 + "\n" + down1; // reverse order: 0008, 0007, 0006, 0005, 0004, 0003, 0002, then 0001
+  const down9 = readFileSync(join(planDir, "rollback/0009_remedies_hardening.down.sql"), "utf8");
+  const downAll = down9 + "\n" + down8 + "\n" + down7 + "\n" + down6 + "\n" + down5 + "\n" + down4 + "\n" + down3 + "\n" + down2 + "\n" + down1; // reverse order: 0009, 0008, 0007, 0006, 0005, 0004, 0003, 0002, then 0001
   const schemas = async () => (await client.query("SELECT nspname FROM pg_namespace WHERE nspname LIKE 'vynvori_support%' ORDER BY 1")).rows.map(r => r.nspname);
   try {
     await t.test("fresh apply created the support schema and the journal, and nothing else in it", async () => {
@@ -188,7 +192,7 @@ test("support migration journal: apply, replay, drift, rollback guards, up-down-
       await client.query(downAll);
       assert.deepEqual(await schemas(), []);
       await assert.rejects(client.query(down1), /schema not present/);
-      assert.equal((await applySupportMigrations(client, expected)).applied, 8);
+      assert.equal((await applySupportMigrations(client, expected)).applied, 9);
       assert.deepEqual(await schemas(), ["vynvori_support", "vynvori_support_migrations"]);
     });
     await t.test("the rollback does not touch the identity schema or any other journal", async () => {
@@ -196,7 +200,7 @@ test("support migration journal: apply, replay, drift, rollback guards, up-down-
       await client.query("INSERT INTO vynvori_identity.profiles(id,issuer,subject) VALUES($1,'https://synthetic.invalid','support-rollback-probe')", [profile]);
       await client.query(downAll);
       assert.equal((await client.query("SELECT count(*)::int AS n FROM vynvori_identity.profiles WHERE id=$1", [profile])).rows[0].n, 1);
-      assert.equal((await applySupportMigrations(client, expected)).applied, 8);
+      assert.equal((await applySupportMigrations(client, expected)).applied, 9);
     });
     await t.test("the in-transaction identity check rejects a different database or role than expected", async () => {
       await assert.rejects(applySupportMigrations(client, { ...expected, database: databaseFor("fixture") }), code("TARGET_REJECTED"));
