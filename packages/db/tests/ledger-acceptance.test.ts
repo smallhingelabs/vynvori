@@ -823,7 +823,7 @@ test("S9 grants proposal: applied verbatim by a non-superuser executor; exact en
           const changed = await admin.query(`UPDATE ${table} SET ${set} WHERE ctid = (SELECT ctid FROM ${table} WHERE ${where} LIMIT 1)`);
           assert.equal(changed.rowCount, 1, `the table owner, with ${guard[0]!.tgname} disabled, can correct ${table}`);
         } finally { await admin.query("ROLLBACK"); }
-        assert.equal((await admin.query("SELECT tgenabled FROM pg_trigger WHERE tgrelid = $1::regclass AND tgname = $2", [table, guard[0]!.tgname])).rows[0].tgenabled, "O", "rolled back: the guard is enabled again");
+        assert.equal((await admin.query("SELECT tgenabled FROM pg_trigger WHERE tgrelid = $1::regclass AND tgname = $2", [table, guard[0]!.tgname])).rows[0].tgenabled, "A", "rolled back: the guard is enabled again, ENABLE ALWAYS (0013)");
       }
       assert.deepEqual(await endState(), [HARD_GATE_ROW]);
     });
@@ -931,8 +931,10 @@ test("S9-B3: migration rollback after the re-own: up -> re-own -> down (DROP wor
     const withoutSa6 = (name: "reown" | "reown_back") => env!.asExec(renderBlock(proposalBlocks().get(name)!.split("\n").filter(line => !/ledger_command_(resolve_hold|record_promo_decision)/.test(line)).join("\n"), env!.vars));
 
     await t.test("S9-B3 (down while re-owned): 0012.down is refused while the 0006 reservation apply function is re-owned and changes nothing; reown_back, 0012.down and the proposal's own re-own (minus 0012's two functions) follow; then 0011.down, 0010.down, 0009.down, 0008.down and 0007.down succeed because the executor owns the schema (DROP FUNCTION needs schema or function ownership); 0006.down, which REPLACES a re-owned definer, fails with 'must be owner of function' and changes nothing", async () => {
+      await env!.asExec(down(13)); // 0013 restates an invoker-rights function and re-arms triggers: the executor owns both, so it rolls back although the definers are re-owned
+      assert.deepEqual(await journal(), migrations.slice(0, 12).map(m => m.file));
       await assert.rejects(env!.asExec(down(12)), sqlstate("42501", /must be owner of function ledger_entries_apply_to_reservation/));
-      assert.deepEqual(await journal(), migrations.map(m => m.file), "refused: 0012 is still journaled");
+      assert.deepEqual(await journal(), migrations.slice(0, 12).map(m => m.file), "refused: 0012 is still journaled");
       assert.equal((await admin.query("SELECT to_regclass('vynvori_ledger.ledger_hold_resolutions') IS NOT NULL AS x")).rows[0].x, true, "and its table is still there (one DO block, fails closed)");
       await env!.block("reown_back");
       await env!.asExec(down(12));
@@ -965,6 +967,7 @@ test("S9-B3: migration rollback after the re-own: up -> re-own -> down (DROP wor
       assert.equal((await admin.query("SELECT to_regclass('vynvori_ledger.ledger_hold_resolutions') IS NULL AS gone")).rows[0].gone, true, "and none of its objects exist (one transaction)");
       await withoutSa6("reown_back");
       await up(12);
+      await up(13); // invoker-rights restatement plus ENABLE ALWAYS: needs only the executor's own table and function ownership
       for (const name of ["runtime", "privileges", "reown"] as const) await env!.block(name);
       assert.deepEqual(await endRows(), []);
       assert.deepEqual(await owners(), [...["authorize", "dispatch", "hold", "promo_claim", "promo_outcome", "record_close_request", "record_delivery", "record_promo_decision", "release", "resolve_hold", "settle"].map(c => `ledger_command_${c}:${["authorize", "record_close_request", "promo_claim"].includes(c) ? "m7s9_customer_def" : "m7s9_system_def"}`), "ledger_entries_apply_to_reservation:m7s9_reservation_def", "ledger_entries_apply_to_wallet:m7s9_wallet_def", "ledger_package_events_apply:m7s9_package_def", "refinement_slot_events_apply:m7s9_slot_def"]);
@@ -986,9 +989,9 @@ test("S9-B3: migration rollback after the re-own: up -> re-own -> down (DROP wor
       } finally { await admin.query("ROLLBACK"); }
     });
 
-    await t.test("S9-B3 (full): drop_roles, every down 0012 to 0001, every up, then the proposal from step 1: zero rows at steps 1 and 6; undo returns the pre-proposal snapshot", async () => {
+    await t.test("S9-B3 (full): drop_roles, every down 0013 to 0001, every up, then the proposal from step 1: zero rows at steps 1 and 6; undo returns the pre-proposal snapshot", async () => {
       await env!.block("drop_roles");
-      for (let n = 12; n >= 1; n--) await env!.asExec(down(n));
+      for (let n = 13; n >= 1; n--) await env!.asExec(down(n));
       assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_namespace WHERE nspname LIKE 'vynvori_ledger%'")).rows[0].n, 0, "the ledger schemas are gone");
       await applyMigrationsAsExecutor(env!.asExec);
       assert.deepEqual((await admin.query(PRIVILEGE_SNAPSHOT)).rows, before, "up again: the same privileges and owners as the first up");

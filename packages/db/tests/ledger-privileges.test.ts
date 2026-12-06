@@ -565,8 +565,8 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
           `DROP FUNCTION ${APPLY_RESERVATION} CASCADE`, `ALTER FUNCTION ${APPLY_RESERVATION} OWNER TO ${q(rt)}`, `ALTER TABLE vynvori_ledger.credit_reservations OWNER TO ${q(rt)}`,
           "DROP TABLE vynvori_ledger.credit_reservations",
         ]) await assert.rejects(rtPool.query(sql), code("42501"), sql);
-        const triggers = (await admin.query("SELECT c.relname, count(*)::int n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND NOT t.tgisinternal AND t.tgenabled = 'O' AND c.relname IN ('credit_reservations','ledger_authorizations','ledger_packages') GROUP BY 1 ORDER BY 1")).rows;
-        assert.deepEqual(triggers, [{ relname: "credit_reservations", n: 6 }, { relname: "ledger_authorizations", n: 4 }, { relname: "ledger_packages", n: 4 }], "every S5 trigger present and enabled (S7 swapped the package trigger for its delete guard and owner-checked update guard; S10 added the dispatch-marker guard)");
+        const triggers = (await admin.query("SELECT c.relname, count(*)::int n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND NOT t.tgisinternal AND t.tgenabled = 'A' AND c.relname IN ('credit_reservations','ledger_authorizations','ledger_packages') GROUP BY 1 ORDER BY 1")).rows;
+        assert.deepEqual(triggers, [{ relname: "credit_reservations", n: 6 }, { relname: "ledger_authorizations", n: 4 }, { relname: "ledger_packages", n: 4 }], "every S5 trigger present and ENABLE ALWAYS (0013; S7 swapped the package trigger for its delete guard and owner-checked update guard; S10 added the dispatch-marker guard)");
       });
 
       await t.test("S9 step for S5: re-owning ONLY the reservation definer to a dedicated role with EXACTLY USAGE + SELECT + UPDATE(state) on credit_reservations keeps the path working, fails when any one is removed, and blocks the old owner and a superuser", async () => {

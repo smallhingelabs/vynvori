@@ -497,7 +497,7 @@ async function checkTriggers(q: LedgerQueryable, into: Collector) {
     found.delete(key);
     const enabled = String(row["enabled"]);
     // 'A' fires in every replication role (migration 0013 sets it on every ledger trigger). 'R' (replica only) and 'D' (disabled) leave the ledger
-    // unguarded. 'O' (the default mode, what a plain ENABLE TRIGGER restores after a correction) does not fire under session_replication_role = replica.
+    // unguarded. 'O' (the default mode, what a plain ENABLE TRIGGER restores after a correction) does not fire in replica mode (a replication apply role).
     if (enabled === "O") into.findings.push({ invariant: "TRIGGER_NOT_ALWAYS", userId: null, subjectId: key, detail: { ...detail, state: enabled } });
     else if (enabled !== "A") into.findings.push({ invariant: "TRIGGER_DISABLED", userId: null, subjectId: key, detail: { ...detail, state: enabled } });
     const shapeOk = Number(row["tgtype"]) === tgtypeOf(spec.shape) && String(row["fn"]) === spec.fn && String(row["fn_schema"]) === S && Boolean(row["is_constraint"]) === spec.constraint
