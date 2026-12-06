@@ -39,7 +39,7 @@ const isMalformed = (error: unknown) => /^22/.test(String((error as { code?: unk
 
 /** Codes a caller may see. A staff denial is always `DENIED` (the precise reason is only in the audit row). */
 export const SUPPORT_CASE_CODES = Object.freeze([
-  "OK", "NOT_FOUND", "DENIED", "STALE_REVISION", "ILLEGAL_TRANSITION", "USE_ASSIGN", "CASE_CLOSED", "IDEMPOTENCY_CONFLICT", "LIMITS_UNSET", "LIMIT_EXCEEDED",
+  "OK", "NOT_FOUND", "DENIED", "STALE_REVISION", "ILLEGAL_TRANSITION", "USE_ASSIGN", "USE_RECONCILIATION", "CASE_CLOSED", "IDEMPOTENCY_CONFLICT", "LIMITS_UNSET", "LIMIT_EXCEEDED",
   "INVALID_ASSIGNEE", "ALREADY_ASSIGNED", "INVALID_REQUEST", "UNAVAILABLE",
 ] as const);
 export type SupportCaseCode = (typeof SUPPORT_CASE_CODES)[number];
@@ -54,7 +54,7 @@ const CommandRowSchema = z.union([
   z.object({ ok: z.literal(true), code: z.literal("OK"), caseId: z.guid(), state: SupportCaseStateV1Schema, revision: PositiveIntSchema, replayed: z.boolean(), deduplicated: z.boolean().optional() }).strict(),
   z.object({
     ok: z.literal(false),
-    code: z.enum(["NOT_FOUND", "DENIED", "STALE_REVISION", "ILLEGAL_TRANSITION", "USE_ASSIGN", "CASE_CLOSED", "IDEMPOTENCY_CONFLICT", "LIMITS_UNSET", "LIMIT_EXCEEDED", "INVALID_ASSIGNEE", "ALREADY_ASSIGNED"]),
+    code: z.enum(["NOT_FOUND", "DENIED", "STALE_REVISION", "ILLEGAL_TRANSITION", "USE_ASSIGN", "USE_RECONCILIATION", "CASE_CLOSED", "IDEMPOTENCY_CONFLICT", "LIMITS_UNSET", "LIMIT_EXCEEDED", "INVALID_ASSIGNEE", "ALREADY_ASSIGNED"]),
     currentRevision: PositiveIntSchema.optional(),
   }).strict(),
 ]);
