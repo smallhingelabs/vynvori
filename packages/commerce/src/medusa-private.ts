@@ -163,7 +163,7 @@ export function privateMedusaClient(input: PrivateMedusaConfig, serviceIdentity:
 
 // ---- M4 S9 service read (ADR-0030 S9; Root decision 2026-12-06; NEW trust path for the founder's review) ----------------------
 
-export type ServiceMedusaConfig = Readonly<{ deployment: "local" | "staging"; origin: string; projectId: string; proofKeyId: string; proofKeys: Readonly<Record<string, Uint8Array>>; pageSize: number }>;
+export type ServiceMedusaConfig = Readonly<{ deployment: "local" | "staging"; origin: string; projectId: string; proofKeyId: string; proofKeys: Readonly<Record<string, Uint8Array>>; pageSize: number | null }>;
 export type ChangedOrdersPage = Readonly<{ orders: readonly Readonly<{ orderId: string; updatedAt: string }>[]; hasMore: boolean }>;
 export type ServiceMedusaClient = MedusaCommercePort & Readonly<{ changedOrders(after: Readonly<{ updatedAt: string; orderId: string }> | null, signal: AbortSignal): Promise<MedusaFetchOutcome<ChangedOrdersPage>> }>;
 const SERVICE_ORDER_ID = /^order_[A-Za-z0-9]{1,64}$/;
@@ -182,7 +182,7 @@ export function serviceMedusaClient(input: ServiceMedusaConfig, serviceIdentity:
   const local = config.deployment === "local" && url.protocol === "http:" && url.hostname === "127.0.0.1";
   const staging = config.deployment === "staging" && url.protocol === "https:" && url.hostname.endsWith(".run.app");
   if ((!local && !staging) || url.origin !== config.origin || !config.projectId || config.projectId.length > 256
-    || !Number.isSafeInteger(config.pageSize) || config.pageSize < 1 || config.pageSize > SERVICE_MAX_PAGE) throw new CommerceIdentityError("unavailable");
+    || (config.pageSize !== null && (!Number.isSafeInteger(config.pageSize) || config.pageSize < 1 || config.pageSize > SERVICE_MAX_PAGE))) throw new CommerceIdentityError("unavailable");
   const proof = serviceReadProof({ origin: config.origin, projectId: config.projectId, keyId: config.proofKeyId, keys: config.proofKeys });
   async function call(path: "/vynvori/internal/orders/read" | "/vynvori/internal/orders/changed", body: Record<string, string>, signal: AbortSignal): Promise<{ kind: "ok"; data: Record<string, unknown> } | { kind: "unavailable"; reason: "timeout" | "transport" | "invalid_response" }> {
     let response: Response;
@@ -229,11 +229,14 @@ export function serviceMedusaClient(input: ServiceMedusaConfig, serviceIdentity:
       return parsed.success && parsed.data.medusaOrderId === orderId ? { kind: "found", value: parsed.data } : { kind: "unavailable", reason: "invalid_response" };
     },
     async changedOrders(after: Readonly<{ updatedAt: string; orderId: string }> | null, signal: AbortSignal): Promise<MedusaFetchOutcome<ChangedOrdersPage>> {
+      // The receiver runtime has no page size (it never lists); only the reconciler's runtime sets one.
+      const pageSize = config.pageSize;
+      if (pageSize === null) return { kind: "unavailable", reason: "transport" };
       if (after !== null && (!SERVICE_ISO.test(after.updatedAt) || !SERVICE_ORDER_ID.test(after.orderId))) return { kind: "unavailable", reason: "invalid_response" };
-      const result = await call("/vynvori/internal/orders/changed", { afterUpdatedAt: after?.updatedAt ?? "", afterId: after?.orderId ?? "", limit: String(config.pageSize) }, signal);
+      const result = await call("/vynvori/internal/orders/changed", { afterUpdatedAt: after?.updatedAt ?? "", afterId: after?.orderId ?? "", limit: String(pageSize) }, signal);
       if (result.kind === "unavailable") return result;
       const { orders, hasMore } = result.data;
-      if (!Array.isArray(orders) || orders.length > config.pageSize || typeof hasMore !== "boolean") return { kind: "unavailable", reason: "invalid_response" };
+      if (!Array.isArray(orders) || orders.length > pageSize || typeof hasMore !== "boolean") return { kind: "unavailable", reason: "invalid_response" };
       const page: { orderId: string; updatedAt: string }[] = [];
       for (const row of orders as unknown[]) {
         const record = row as Record<string, unknown> | null;
