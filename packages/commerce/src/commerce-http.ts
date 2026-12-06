@@ -4,7 +4,7 @@ import type { CommerceQuoteRecordV1 } from "@vynvori/contracts/commerce-internal
 import { compositionCookies } from "./composition-http";
 import { CommerceQuoteError, issueQuote, verifyQuoteFor, type QuoteDeps } from "./commerce-quote";
 import { signedFieldsOf } from "./commerce-quote-core";
-import { PAYMENT_TENDERS, type CtokensBalanceView, type PaymentTender, type ShippingOptionsView } from "./customer-access";
+import { PAYMENT_TENDERS, type CtokensBalanceView, type PaymentTender, type ShippingOptionsView, type CartSummaryView } from "./customer-access";
 
 /**
  * M4 S7: the framework-independent HTTP boundary for the website's commerce routes (ADR-0030 D5, D14, D16; plan S7). Next route
@@ -115,6 +115,8 @@ export interface CommerceBridgePort {
   readCartOrder(sessionSecret: string, cartId: string, signal: AbortSignal): Promise<Readonly<{ orderId: string | null }>>;
   /** M4 S11b: the delivery options Medusa offers for this owner's open cart (flat amounts in minor units, from Medusa only). */
   listShippingOptions(sessionSecret: string, cartId: string, signal: AbortSignal): Promise<ShippingOptionsView>;
+  /** M4 S11b-2: this owner's open cart totals and lines, as Medusa computes them. A completed cart is CART_NOT_OPEN. */
+  readCartSummary(sessionSecret: string, cartId: string, signal: AbortSignal): Promise<CartSummaryView>;
   readOrder(sessionSecret: string, orderId: string, signal: AbortSignal): Promise<Readonly<{ orderId: string; status: string; createdAt: string }> | null>;
 }
 /** S3 store read: the quote only if this owner holds it, else null (never a different error). */
@@ -346,14 +348,24 @@ export function commerceHttpHandlers(config: CommerceHttpConfig, deps?: Commerce
         return [201, { cart: { cartId } }] as const;
       });
     }),
-    /** GET /api/v1/commerce/carts/:id: confirms the cart is this owner's. Another owner's cart is NOT_FOUND. */
+    /**
+     * GET /api/v1/commerce/carts/:id: confirms the cart is this owner's (another owner's cart is NOT_FOUND) and, from M4 S11b-2
+     * (additive), carries Medusa's own totals for an open cart: the figures the customer confirms at checkout (S11c). `summary` is
+     * null once the cart is completed. Nothing here computes or rounds a figure.
+     */
     readCart: wrapped(async (request, params) => {
       const { userId, session } = await owner(request, false);
       const cartId = pathId(params, "id", MEDUSA_ID), bridge = configured(deps!.bridge);
       await admit("READ", userId);
       const cart = await bridge.readCart(session, cartId, request.signal);
       if (cart.cartId !== cartId) throw new CommerceHttpError("NOT_FOUND");
-      return json({ cart: { cartId } });
+      let summary: CartSummaryView | null = null;
+      try { summary = await bridge.readCartSummary(session, cartId, request.signal); }
+      catch (error) { if (!(error instanceof CommerceBridgeError && error.code === "CART_NOT_OPEN")) throw error; }
+      return json({ cart: { cartId, summary: summary === null ? null : {
+        currencyCode: summary.currencyCode, itemTotalMinor: summary.itemTotalMinor, shippingTotalMinor: summary.shippingTotalMinor,
+        taxTotalMinor: summary.taxTotalMinor, totalMinor: summary.totalMinor, lines: summary.lines.map(line => ({ lineId: line.lineId, quoteId: line.quoteId })),
+      } } });
     }),
     /** POST /api/v1/commerce/carts/:id/items with `{ quoteId }`: one personalized line from this owner's signed quote. */
     addItem: wrapped(async (request, params) => {

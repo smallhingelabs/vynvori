@@ -161,6 +161,11 @@ export function sessionBridge(sessions: Pick<Sessions, "commerceStep" | "custome
       return { orderId: result.cartOrder.orderId === null ? null : id(result.cartOrder.orderId) };
     },
     async complete(secret: string, cartId: string, input: { ownerUserId: string; quotes: string; expectedTotalMinor: string; currencyCode: string }) { return { orderId: id((await step(secret, { step: "complete", publishableKey, cartId, input })).orderId) }; },
+    async readCartSummary(secret: string, cartId: string) {
+      const result = await step(secret, { step: "summary", publishableKey, cartId, input: {} });
+      if (!result.summary) throw new CommerceBridgeError("UNAVAILABLE");
+      return result.summary;
+    },
     async listShippingOptions(secret: string, cartId: string) {
       const result = await step(secret, { step: "shipping-options", publishableKey, cartId, input: {} });
       if (!result.shipping) throw new CommerceBridgeError("UNAVAILABLE");
