@@ -3,10 +3,14 @@
  * founder's review: a server-to-server read of ONE order's ids, amounts and line metadata, for the S9 receiver and reconciler.
  * It binds no user, so it has its own proof domain, prefix ("s1"), key ring and single path (`serviceReadProof` in medusa-proof).
  * The response carries no email, name, address, phone or payment-provider data: only the fields of the S2 contracts
- * `MedusaOrderSnapshotV1` and `MedusaPaymentStateV1`. Dispute state is always `unknown` (no dispute source exists yet, G-02).
+ * `MedusaOrderSnapshotV1` and `MedusaPaymentStateV1`. Dispute state comes from the Payments P6 dispute marker that the payments
+ * pass writes on card payments (`payment.metadata.vynvori_dispute`, ADR-0029 D10): `open` for an open or lost dispute, `none`
+ * when every live payment carries a clear marker no older than PAYMENTS_DISPUTE_FRESH_SECONDS (unset: never `none`), else `unknown` (the pass marks card payments only: ctokens has no
+ * dispute source, and an unmarked card payment has not been checked yet). Payment metadata is read for that marker only and never crosses the boundary.
  */
 import { serviceReadProof } from "../auth/medusa-proof";
 import { majorToMinor } from "./commerce-quote-core";
+import { disputeFreshSeconds, orderDisputeStatus } from "../payments/reconcile";
 
 type Env = Readonly<Record<string, string | undefined>>;
 export const SERVICE_READ_PATH = "/vynvori/internal/orders/read";
@@ -106,7 +110,8 @@ export function orderReadResponse(order: Row, fetchedAt: Date) {
     medusaOrderId: snapshot.medusaOrderId, currency, orderTotalMinor: totalMinor, authorizedMinor,
     capturedMinor: captures.reduce((sum, capture) => sum + capture.amountMinor, 0), refundedMinor: refunds.reduce((sum, refund) => sum + refund.amountMinor, 0),
     captures, refunds, orderCanceled: (order.canceled_at !== null && order.canceled_at !== undefined) || order.status === "canceled",
-    disputeStatus: "unknown" as const, fetchedAt: fetchedAt.toISOString(),
+    disputeStatus: orderDisputeStatus(payments.map(payment => ({ canceled: !!payment.canceled_at, metadata: payment.metadata })), fetchedAt, disputeFreshSeconds(process.env)),
+    fetchedAt: fetchedAt.toISOString(),
   };
   return { order: snapshot, payment };
 }
@@ -117,6 +122,8 @@ export const ORDER_READ_FIELDS = [
   "items.id", "items.variant_id", "items.quantity", "items.unit_price", "items.is_custom_price", "items.metadata",
   "shipping_methods.shipping_option_id",
   "payment_collections.payments.id", "payment_collections.payments.amount", "payment_collections.payments.canceled_at",
+  // Read for the P6 dispute marker only (orderDisputeStatus); it never crosses the boundary.
+  "payment_collections.payments.metadata",
   "payment_collections.payments.captures.id", "payment_collections.payments.captures.amount", "payment_collections.payments.captures.created_at",
   "payment_collections.payments.refunds.id", "payment_collections.payments.refunds.amount", "payment_collections.payments.refunds.created_at",
 ] as const;

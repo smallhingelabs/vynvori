@@ -14,8 +14,11 @@ const cli = path.resolve(repo, "node_modules/@medusajs/cli/cli.js");
 export const PROBE_CAPS = Object.freeze({ maxPerOrder: 4000, maxPerCustomerPerDay: 5000 });
 export const PROBE_ISSUER = "https://issuer.synthetic.invalid";
 
-/** Runs the tender facts. `env` must be the commerce harness environment. Returns the facts it recorded. */
-export async function runTenderSurface({ env, onLog = () => {} }) {
+/**
+ * Runs the tender facts (P5a) or, with `probe: "reconcile-probes.cjs"`, the P6 reconcile and refund facts. `env` must be the
+ * commerce harness environment. Returns the facts it recorded.
+ */
+export async function runTenderSurface({ env, onLog = () => {}, probe = "tender-probes.cjs" }) {
   const facts = [];
   const relics = startProcess(process.execPath, ["--import", "tsx", path.join(here, "fake-relics-main.ts")], { cwd: repo, env: { ...process.env } });
   let relicsLine = "";
@@ -43,11 +46,11 @@ const config = require("./medusa-config.base.js");
 config.modules.payment = { resolve: "@medusajs/medusa/payment", options: { providers: [{ resolve: ${JSON.stringify(path.join(copy, "src", "modules", "ctokens"))}, id: "ctokens", options: ${JSON.stringify(options)} }] } };
 module.exports = config;
 `);
-    const probeEnv = { ...env, VYN_TENDER_SERVER: copy, VYN_TENDER_ACCOUNT: fake.account, VYN_TENDER_ISSUER: PROBE_ISSUER, VYN_TENDER_CAPS: JSON.stringify(PROBE_CAPS), VYN_TENDER_RELICS: JSON.stringify(options.relics) };
-    const handle = startProcess(process.execPath, [cli, "exec", path.join(here, "tender-probes.cjs")], { cwd: copy, env: probeEnv });
+    const probeEnv = { ...env, VYN_TENDER_SERVER: copy, VYN_TENDER_ACCOUNT: fake.account, VYN_TENDER_ISSUER: PROBE_ISSUER, VYN_TENDER_CAPS: JSON.stringify(PROBE_CAPS), VYN_TENDER_RELICS: JSON.stringify(options.relics), VYN_TENDER_CONTROL: fake.controlUrl };
+    const handle = startProcess(process.execPath, [cli, "exec", path.join(here, probe)], { cwd: copy, env: probeEnv });
     let output = "";
     for (const stream of [handle.child.stdout, handle.child.stderr]) stream.on("data", bytes => { output += bytes; onLog(String(bytes)); });
-    try { await waitProcess(handle, 240000, "medusa exec tender probes"); } finally { await stopProcess(handle); }
+    try { await waitProcess(handle, 240000, `medusa exec ${probe}`); } finally { await stopProcess(handle); }
     for (const line of output.split("\n")) {
       const match = /^PROBE (\S+) (.*)$/.exec(line);
       if (match) { facts.push({ name: match[1], value: JSON.parse(match[2]) }); console.log(line); }
