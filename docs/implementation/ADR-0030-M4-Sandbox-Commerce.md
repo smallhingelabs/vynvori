@@ -424,6 +424,52 @@ The user-bridge proof (`v1.`) and the service proof never cross: tests sign with
 
 **NOT_RUN in this step:** the database suites and section 8 of the harness count only in CI; every local Postgres result is feedback.
 
+## S10 addendum (refund, cancel and out-of-order, 2026-12-06)
+
+**Grant.** On 2026-12-06 at 14:12Z the coordinator (Root, delegated under the founder's overnight go) granted S10 these files beyond the plan's list:
+- `packages/db/src/commerce-intake.ts` (`recordReversal`);
+- `packages/commerce/src/commerce-reconcile.ts` (routing and pull detection);
+- `apps/web/src/server/commerce-events-runtime.ts` (wiring);
+- `packages/commerce/tests/commerce-reversal.test.ts`;
+- this addendum.
+
+The plan's own files are `commerce-ingest.ts` and `packages/db/tests/commerce-reversal.test.ts`. The grant also carries the planned behaviour below.
+
+Three consequential edits to earlier M4 tests, recorded for review:
+- **S8 static test:** no longer forbids the word `digital_entitlements` in intake. It still forbids creating an entitlement.
+- **S9 tests:** expect refund and cancel hints to be handled rather than parked.
+- **Commerce test fixture allow-list:** gains `reversal`, as its own comment asks.
+
+No migration, journal, lock, env name or contract changed. Commerce `0003` and production `0001` already held everything S10 needs.
+
+**Behaviour.** Every refund or cancel event is only a pointer to an order. `ingestReversal` always fetches the payment state from Medusa first, and the store gets the fetched refund list and cancel flag, never the event's content. A cancel of a captured order arrives as `order.canceled` plus `payment.refund.created` (fact 10), so refunds are always read from the fetched list.
+
+`recordReversal` is one transaction per event:
+- **History:** it appends one `commerce_order_events` row per refund id and one per cancel, each unique, and never erases anything.
+- **Fully reversed** (cancelled, or refunded up to the captured amount the **mirror** verified at intake):
+  - every pending job moves to `cancelled_before_release` through the production definer, with reason `ORDER_CANCELED` or `FULL_REFUND` and a transition row;
+  - every live entitlement moves to `refunded` (money returned) or `revoked`.
+- **Partial refund:** history is recorded and a `PARTIAL_REFUND` finding is raised. The jobs stay pending, held for a human, and M5 re-fetches the payment state at release.
+- **Late refund or cancel on an already cancelled job:** history only. The job does not move again.
+- **Outbox:** one row per newly recorded refund (`commerce.payment_refunded.v1`, key `payment_refunded:{refundId}`) and one per cancel (`commerce.order_canceled.v1`, key `order_canceled:{orderId}`), with producer `vynvori-reconciler`. The S2 contract allows only `vynvori-medusa` or `vynvori-reconciler` for these event types, and S10's facts are reconciled, fetched facts.
+
+**Out of order:**
+- **Before intake:** a reversal for an order not yet ingested parks as `ORDER_NOT_INGESTED`, with one `REVERSAL_BEFORE_INTAKE` finding per order. The reconciler re-checks it only once the order has a mirror, and then the reversal applies.
+- **Nothing captured:** an authorized-only cancel is processed with nothing to reverse.
+- **Pull path:** the pull derives one event per refund (`refund:{refundId}`) and one per cancel (`cancel:{orderId}`). It does not ingest the capture of a reversed order. So an order refunded, even partly, before its capture was ingested gets **no job**: a human decides from the finding. This is a deliberate manual path, for the founder's review.
+- **Manual replay:** `replayStoredEvent` re-dispatches a stored event from its own envelope. A processed or quarantined event answers `duplicate`, and a poison envelope answers `unreadable` without throwing or touching Medusa or the store.
+
+**Security review (fresh context).** No critical findings. All of the following are fixed and tested:
+- **HIGH H1, one order's reversals did not serialize:** two racing events that together refund everything could both judge the order "partial" and leave its jobs pending. Every reversal now locks the inbox row of the event that created the mirror. That row is one the runtime already updates, so no new privilege is needed, and no lock cycle exists. The regression test failed 2 of 2 runs without the lock.
+- **MEDIUM M1, re-checking reversals forever:** a reversal parked before intake was re-checked on every run, even when the order would never be ingested. It is now re-checked only once a mirror exists.
+- **MEDIUM M2, no job for a reversed order:** this is documented above as the manual path.
+- **MEDIUM M3, Medusa not found:** it now parks with a finding instead of quarantining, so a parked event can still be processed when the pull derives the same event id.
+- **LOW L1, pull cancel event not byte-stable:** it now uses a fixed `occurredAt` marker, because the payment state carries no cancel time. A second pull is now a duplicate, not a conflict.
+- **LOW L2, stuck job:** a full reversal that cannot move a job (a `production_exception` job today, or a released state once M5 adds one) raises `REVERSAL_NOT_APPLIED`. No writer of `production_exception` exists yet, so this path is untested.
+- **LOW L3, malformed refund lists:** a duplicate refund id or an unbounded refund list from Medusa parks with a finding.
+
+**NOT_RUN in this step:** database suites count only in CI `db-integration`. Local Postgres runs are feedback only.
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.
