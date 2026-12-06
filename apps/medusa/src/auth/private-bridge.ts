@@ -57,7 +57,7 @@ export function privateMedusaBridge(settings: Extract<BridgeSettings, { enabled:
       const actorBody = { authIdentityId: body.authIdentityId, customerId: body.customerId };
       customerActor(headers, actorBody);
       const current = await binding(token, actorBody);
-      return { customerId: current.customer.id };
+      return { customerId: current.customer.id, issuer: current.identity.issuer, subject: current.identity.subject };
     },
     async exchange(headers: Headers, body: ExchangeBody) {
       const token = credential(headers, body, "/auth/customer/tcm/exchange"), current = await binding(token, body);
