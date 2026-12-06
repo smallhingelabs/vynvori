@@ -107,3 +107,39 @@ test("Payments P5a: the payment-session answer must echo the tender, card alone 
   const refused = await fixture((_req, res) => send(res, 422, { error: { code: "TENDER_UNAVAILABLE" } }));
   try { await assert.rejects(refused.run(balance), refuses("TENDER_UNAVAILABLE")); } finally { await refused.close(); }
 });
+
+test("M4 S11b: the delivery-options answer is checked field by field; one bad option fails the whole list, never a reshaped one", async () => {
+  const request: CommerceStepRequest = { step: "shipping-options", publishableKey: PK, cartId: "cart_SYN1", input: {} };
+  const option = { id: "so_SYNFLAT", name: "SYNTHETIC flat", amountMinor: 2500, insufficientInventory: false };
+  const ok = (options: unknown[]) => ({ cartId: "cart_SYN1", currencyCode: "usd", shippingOptions: options });
+  const cases: [unknown, unknown][] = [
+    [ok([option]), { cartId: "cart_SYN1", shipping: { currencyCode: "usd", options: [option] } }],
+    [ok([]), { cartId: "cart_SYN1", shipping: { currencyCode: "usd", options: [] } }],
+    [{ ...ok([option]), providerData: "dropped" }, { cartId: "cart_SYN1", shipping: { currencyCode: "usd", options: [option] } }],
+    [{ ...ok([option]), cartId: "cart_OTHER" }, "UNAVAILABLE"],
+    [{ ...ok([option]), currencyCode: "USD" }, "UNAVAILABLE"],
+    [{ cartId: "cart_SYN1", currencyCode: "usd" }, "UNAVAILABLE"],
+    [ok([{ ...option, provider_id: "manual_manual" }]), "UNAVAILABLE"],
+    [ok([{ ...option, id: "sho_SYN" }]), "UNAVAILABLE"],
+    [ok([option, option]), "UNAVAILABLE"],
+    [ok([{ ...option, amountMinor: 25.5 }]), "UNAVAILABLE"],
+    [ok([{ ...option, amountMinor: -1 }]), "UNAVAILABLE"],
+    [ok([{ ...option, amountMinor: "2500" }]), "UNAVAILABLE"],
+    [ok([{ ...option, name: "" }]), "UNAVAILABLE"],
+    [ok([{ ...option, name: "x\u0000y" }]), "UNAVAILABLE"],
+    [ok([{ ...option, name: "y".repeat(201) }]), "UNAVAILABLE"],
+    [ok([{ ...option, insufficientInventory: "no" }]), "UNAVAILABLE"],
+    [ok(Array.from({ length: 21 }, (_, i) => ({ ...option, id: `so_SYN${i}` }))), "UNAVAILABLE"],
+  ];
+  for (const [reply, expected] of cases) {
+    const f = await fixture((_req, res) => send(res, 200, reply));
+    try {
+      if (typeof expected === "string") await assert.rejects(f.run(request), refuses(expected), JSON.stringify(reply).slice(0, 200));
+      else assert.deepEqual(JSON.parse(JSON.stringify(await f.run(request))), expected, JSON.stringify(reply));
+      assert.equal(f.seen[0]!.url, "/store/vynvori/carts/cart_SYN1/shipping-options");
+      assert.deepEqual(Object.keys(f.seen[0]!.body).sort(), ["authIdentityId", "customerId"], "only the actor travels");
+    } finally { await f.close(); }
+  }
+  const missing = await fixture((_req, res) => send(res, 404, { error: { code: "NOT_FOUND" } }));
+  try { await assert.rejects(missing.run(request), refuses("NOT_FOUND")); } finally { await missing.close(); }
+});
