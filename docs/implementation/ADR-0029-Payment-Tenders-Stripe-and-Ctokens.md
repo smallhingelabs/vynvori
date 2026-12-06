@@ -482,3 +482,60 @@ P5 is split (Root, 2026-12-06): P5a is the Medusa route and website BFF; P5b is 
 **Root follow-ups.** M1b re-pin of `private-bridge.ts`, `medusa-proof.ts`, `middlewares.ts` and the other pinned files after merge.
 
 **Rollback.** Revert the step. The S7 checkout contract returns to its single call with a provider id.
+
+## P6: Reconciliation pass and operator refund (implemented)
+
+**Where it runs (Root decision, 2026-12-06, a deviation from the plan's file list).** The plan put the payments pass in M4 S9's `commerce-reconcile`. That reconciler runs in the website and holds neither the Stripe key nor the relics client secret, and it must not get them. So the pass runs inside Medusa, where both already live in the provider configuration. `packages/commerce/src/commerce-reconcile.ts` is unchanged.
+
+**The pass** (`apps/medusa/src/payments/reconcile.ts`, route `POST /admin/vynvori/payments/reconcile`):
+- It runs only under Medusa's native admin authentication, and only on the commerce sandbox Medusa. Elsewhere it answers 404.
+- Every option is required, with no defaults: `mode` (`report` or `apply`), `since` (a window of at most 180 days), `minAgeSeconds`, `maxPages` and `pageSize`. One call is one bounded pass. A listing that hits its bound, or a source that is unreachable, makes the pass `partial` and names what is missing.
+- **It is stateless.** Findings are worked out again from Medusa, Stripe and relics on every run, so a finding stays listed until a human fixes its cause. There is no Neon state, journal or lock key (D10).
+- **Card.**
+  - It searches PaymentIntents by this deployment's `metadata.service` and checks them against Medusa's card payments in both directions.
+  - Findings: `stripe_intent_without_medusa_payment` (money received with no payment; an intent fully refunded by `cancelPayment` compensation counts as settled), `medusa_payment_without_stripe_intent`, `amount_mismatch`, `refund_refused` (Medusa records a refund that Stripe did not make), `unknown_outcome` (the intent has not succeeded) and `dispute_opened`.
+- **ctokens.**
+  - Payments: the captured and refunded ctokens stored by the provider must equal Medusa's captures and refunds.
+  - Sessions without a payment that reached relics: `report` mode makes no relics call and lists them as `unknown_outcome`.
+  - `apply` mode replays authorize with the session's own merchant reference. An `active` hold is **reversed** (`orphan_hold_reversed`, or `orphan_hold_reversal_failed`). A hold that relics already captured is never captured again and never refunded by the pass: it is a finding for a human. A replay that reports another amount or account is `relics_replay_mismatch`.
+  - To mark which sessions reached relics, the provider's authorize now records the authorization id relics derives (`pay_auth_` from client id and reference) when authorize has an unknown outcome. Medusa keeps the data of a `pending` authorize (fact `pay6.pending_authorize_keeps_derived_id`).
+- **Disputes.**
+  - Stripe disputes are pulled; nothing is pushed by webhook, per this ADR's push-ingestion note. Each card payment whose intent checked out gets `payment.metadata.vynvori_dispute = {schemaVersion "payments-dispute.v1", source "stripe", status none|open|won|lost}`.
+  - The marker is written only in `apply` mode and only when it changes. It has no timestamp, so a second run writes nothing.
+  - A dispute listing that stopped early never writes `none`. A dispute state this code does not know folds to `open`.
+- **What it never does.** It never captures, never refunds, and never calls a provider twice for the same thing in one run.
+
+**The service read's `disputeStatus`** (M4 `service-read.ts`, Root grant):
+- `open` for an open or lost dispute.
+- `none` only when every live payment carries a marker without a dispute.
+- `unknown` otherwise. That covers ctokens payments, which have no dispute source, and card payments not yet checked.
+- Payment metadata is read only for the marker and never crosses the boundary (fact `pay6.dispute_marker_service_read`).
+
+**The refund command** (`apps/medusa/src/payments/refund.ts`, route `POST /admin/vynvori/payments/refund`). It runs only under admin authentication and only on the commerce sandbox, so card is in Stripe test mode and ctokens on a development relics. The body is strict: order, tender, a whole amount in minor units, a printable reason and an operator key. Under one lock per order it refuses:
+- `TENDER_MISMATCH`: a tender other than the payment's.
+- `OVER_REFUND`: more than captured minus refunded.
+- `MULTIPLE_PAYMENTS` or `NO_LIVE_PAYMENT`.
+- `RELEASED_ESCALATE`: the order carries the M5 release marker (doc 10 holds and escalates instead).
+- `KEY_REUSED`: the key was used on another payment, or with another amount.
+- `RESUME_WINDOW_PASSED`: a failed attempt under the same key is older than 23 hours, past Stripe's 24-hour idempotency window.
+
+It then runs Medusa's `refundPaymentWorkflow` with `idempotency_key = vyn-op:<key>`. Medusa 2.23.1 matches that key under its payment row lock:
+- A succeeded refund replays with no provider call (`REPLAYED`).
+- A failed one resumes with the same provider key.
+- The captured total is re-checked.
+
+The refund records the operator's user id as `created_by`. Fact `pay6.refund_route`: the refusals call relics for nothing, the refund reaches relics once, the same key replays, and the key with another amount is refused.
+
+**Operator commands.** `scripts/payments-reconcile.mjs` and `scripts/payments-refund.mjs` sign in through `/auth/user/emailpass`:
+- The email comes from `PAYMENTS_OPERATOR_EMAIL`. Root adds that name to `.env.example`.
+- The password comes from standard input only, through a hidden prompt on a terminal. It is never read from an environment variable or an argument (Root condition).
+- The origin comes from `M1B_MEDUSA_ORIGIN`: https, or http on 127.0.0.1.
+- The commands print codes and ids. They never print a token, password or money amount, and they retry nothing.
+
+**Harness section 9** runs the real ctokens provider in Medusa against a fresh fake relics process. That process now has a loopback control server, used to inject faults and read call counts. Section 9 records 7 `pay6.*` facts. The card half of the pass (Stripe search, intents, disputes) is unit-tested with a fake Stripe client. A run against Stripe test mode is P8.
+
+**Root follow-ups.**
+- Add `PAYMENTS_OPERATOR_EMAIL` to `.env.example`.
+- Re-pin M1b if `service-read.ts` or the new admin routes are fingerprinted.
+
+**Rollback.** Revert the step. No data migration is involved. Dispute markers left in `payment.metadata` are inert without this code, and the service read returns to `unknown`.
