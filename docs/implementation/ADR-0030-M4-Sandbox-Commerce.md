@@ -424,6 +424,52 @@ The user-bridge proof (`v1.`) and the service proof never cross: tests sign with
 
 **NOT_RUN in this step:** the database suites and section 8 of the harness count only in CI; every local Postgres result is feedback.
 
+## S10 addendum (refund, cancel and out-of-order, 2026-12-06)
+
+**Grant.** On 2026-12-06 at 14:12Z the coordinator (Root, delegated under the founder's overnight go) granted S10 these files beyond the plan's list:
+- `packages/db/src/commerce-intake.ts` (`recordReversal`);
+- `packages/commerce/src/commerce-reconcile.ts` (routing and pull detection);
+- `apps/web/src/server/commerce-events-runtime.ts` (wiring);
+- `packages/commerce/tests/commerce-reversal.test.ts`;
+- this addendum.
+
+The plan's own files are `commerce-ingest.ts` and `packages/db/tests/commerce-reversal.test.ts`. The grant also carries the planned behaviour below.
+
+Three consequential edits to earlier M4 tests, recorded for review:
+- **S8 static test:** no longer forbids the word `digital_entitlements` in intake. It still forbids creating an entitlement.
+- **S9 tests:** expect refund and cancel hints to be handled rather than parked.
+- **Commerce test fixture allow-list:** gains `reversal`, as its own comment asks.
+
+No migration, journal, lock, env name or contract changed. Commerce `0003` and production `0001` already held everything S10 needs.
+
+**Behaviour.** Every refund or cancel event is only a pointer to an order. `ingestReversal` always fetches the payment state from Medusa first, and the store gets the fetched refund list and cancel flag, never the event's content. A cancel of a captured order arrives as `order.canceled` plus `payment.refund.created` (fact 10), so refunds are always read from the fetched list.
+
+`recordReversal` is one transaction per event:
+- **History:** it appends one `commerce_order_events` row per refund id and one per cancel, each unique, and never erases anything.
+- **Fully reversed** (cancelled, or refunded up to the captured amount the **mirror** verified at intake):
+  - every pending job moves to `cancelled_before_release` through the production definer, with reason `ORDER_CANCELED` or `FULL_REFUND` and a transition row;
+  - every live entitlement moves to `refunded` (money returned) or `revoked`.
+- **Partial refund:** history is recorded and a `PARTIAL_REFUND` finding is raised. The jobs stay pending, held for a human, and M5 re-fetches the payment state at release.
+- **Late refund or cancel on an already cancelled job:** history only. The job does not move again.
+- **Outbox:** one row per newly recorded refund (`commerce.payment_refunded.v1`, key `payment_refunded:{refundId}`) and one per cancel (`commerce.order_canceled.v1`, key `order_canceled:{orderId}`), with producer `vynvori-reconciler`. The S2 contract allows only `vynvori-medusa` or `vynvori-reconciler` for these event types, and S10's facts are reconciled, fetched facts.
+
+**Out of order:**
+- **Before intake:** a reversal for an order not yet ingested parks as `ORDER_NOT_INGESTED`, with one `REVERSAL_BEFORE_INTAKE` finding per order. The reconciler re-checks it only once the order has a mirror, and then the reversal applies.
+- **Nothing captured:** an authorized-only cancel is processed with nothing to reverse.
+- **Pull path:** the pull derives one event per refund (`refund:{refundId}`) and one per cancel (`cancel:{orderId}`). It does not ingest the capture of a reversed order. So an order refunded, even partly, before its capture was ingested gets **no job**: a human decides from the finding. This is a deliberate manual path, for the founder's review.
+- **Manual replay:** `replayStoredEvent` re-dispatches a stored event from its own envelope. A processed or quarantined event answers `duplicate`, and a poison envelope answers `unreadable` without throwing or touching Medusa or the store.
+
+**Security review (fresh context).** No critical findings. All of the following are fixed and tested:
+- **HIGH H1, one order's reversals did not serialize:** two racing events that together refund everything could both judge the order "partial" and leave its jobs pending. Every reversal now locks the inbox row of the event that created the mirror. That row is one the runtime already updates, so no new privilege is needed, and no lock cycle exists. The regression test failed 2 of 2 runs without the lock.
+- **MEDIUM M1, re-checking reversals forever:** a reversal parked before intake was re-checked on every run, even when the order would never be ingested. It is now re-checked only once a mirror exists.
+- **MEDIUM M2, no job for a reversed order:** this is documented above as the manual path.
+- **MEDIUM M3, Medusa not found:** it now parks with a finding instead of quarantining, so a parked event can still be processed when the pull derives the same event id.
+- **LOW L1, pull cancel event not byte-stable:** it now uses a fixed `occurredAt` marker, because the payment state carries no cancel time. A second pull is now a duplicate, not a conflict.
+- **LOW L2, stuck job:** a full reversal that cannot move a job (a `production_exception` job today, or a released state once M5 adds one) raises `REVERSAL_NOT_APPLIED`. No writer of `production_exception` exists yet, so this path is untested.
+- **LOW L3, malformed refund lists:** a duplicate refund id or an unbounded refund list from Medusa parks with a finding.
+
+**NOT_RUN in this step:** database suites count only in CI `db-integration`. Local Postgres runs are feedback only.
+
 ## S11 addendum (cart and sandbox checkout UI, 2026-12-06)
 
 - **Gate closed (every deploy today).** `/cart` renders `CartPreview`, the original page body moved into `components/commerce/cart-preview.tsx`. A test pins the element-tree digest of the pre-S11 page per brand (vynvori, memeskins), and the new component matches both. `/checkout` calls `notFound()`. Both pages are `force-dynamic`, so a build never freezes the D14 gate and a runtime `FLAGS_KILL` still closes it. Two side effects follow and are recorded here. First, the open cart's stylesheet (`commerce.css`, loaded through `cart-styled.tsx`) joins the `/cart` route CSS. Second, Next 16 answers `notFound()` in a dynamic page with HTTP 404, noindex headers and meta, and the not-found boundary, but draws the branded 404 page on the client, as it already does for `/studio/fixtures/[screenId]`. `scripts/browser-commerce.mjs` checks both: the raw response (status, noindex, no checkout markup) and the hydrated page (heading, axe).
@@ -438,6 +484,41 @@ The user-bridge proof (`v1.`) and the service proof never cross: tests sign with
   - `react-reviewer` HIGH: a price showed in price-unavailable and expired states. Fixed. MEDIUM: an empty-bag flash before storage was read, a stale clock, and a tender choice not tied to the offer. All fixed: a busy page until the bag is read, a clock re-read on tab return and at the earliest expiry, and the choice counted only while offered. LOW: an unsafe-integer subtotal now gives no subtotal.
   - Accessibility review HIGH: the natively `disabled` Place order button left the tab order. It is now `aria-disabled` with a reason. MEDIUM: `role="status"` on first-render text and `role="note"` were removed; proof links are disambiguated by version; the fieldset no longer reuses the button's description. LOW: slot text is read as "label: not set yet" without brackets.
 - **CI.** One additive step in the `browser` job (coordinator grant c) runs `scripts/browser-commerce.mjs` on each engine.
+
+## S11b addendum (delivery options for the owner's cart, 2026-12-06)
+
+**Why.** After S11, nothing listed a cart's delivery options. S5 seeds them, and the S6 shipping step and the P5a payment route both *accept* a `shippingOptionId`, but no route, bridge call or BFF route *returned* one. So the cart's `shippingReady` had no source. No M4 step owned the gap. Root (delegated) approved S11b on 2026-12-06 at 18:35Z, as two PRs from main. This addendum covers S11b-1, the server read. S11b-2 wires the bag in the browser.
+
+**Grants (Root, 2026-12-06 18:35Z):**
+- proof allowlist entries in `apps/medusa/src/auth/medusa-proof.ts` and `packages/commerce/src/medusa-proof-core.ts`. The two files stay byte-identical. Root re-pins them after merge, together with `medusa-private.ts` and `customer-access.ts`;
+- an append-only harness section, numbered **10** because payments P6 took 9;
+- a security review for S11b-1, and React and accessibility reviews for S11b-2.
+
+**Design.**
+- `POST /store/vynvori/carts/:id/shipping-options` is a bridge-proofed step through the shared `commerceStep`. Its body is the actor only. Proof, identity, cart owner and channel are all checked before Medusa is asked. A completed cart answers `CART_NOT_OPEN`.
+- It runs Medusa 2.23.1's `listShippingOptionsForCartWorkflow` and registers no hook, keeping to one handler per hook (fact).
+- Only `{ id, name, amountMinor, insufficientInventory }` leaves Medusa. The provider id and data, zones, locations, rules and price lists are dropped.
+- The amount is Medusa's flat price, converted with the one `majorToMinor`. It is never computed or defaulted.
+- These options are left out: non-flat options, tax-inclusive options, options with unsafe names (controls, zero-width or bidi characters), and malformed or duplicate options. A raw list over 200, or more than 20 usable options, answers `COMMERCE_UNAVAILABLE` rather than a partial list.
+- `medusa-private.ts` re-validates every field. Exact keys, id shape, bounds and name characters are checked, and the answered `cartId` must equal the one requested. One bad option fails the whole answer.
+- The BFF route `GET /api/v1/commerce/carts/:id/shipping-options` is a `READ` operation: rate-limited, owner from the session and `no-store`.
+- No ETA is returned or shown. Delivery times stay an unset slot (D15).
+
+**Executed facts** (local probe `p10`, feedback only until CI runs section 10):
+- `s11b.options_are_medusa_flat_amounts_minimal_fields`: the fixture's flat 7 USD lists as 700 minor units, with 4 keys and the provider id dropped.
+- `s11b.options_scoped_to_cart_channel`: the other channel's option is never listed.
+- `s11b.listed_option_sets_same_amount`: setting the listed option creates a method of exactly that amount.
+- `s11b.no_address_listing_recorded`: with no shipping address, Medusa 2.23.1 still lists the zone's option. The website must not read "listed" as "address accepted".
+
+**Security review (fresh context).** No critical or high findings.
+- **MEDIUM-1, the route's own checks were untested:** a route-level test now drives the real route through `commerceStep` with a foreign owner, another channel's cart, another channel's key, a completed cart, an extra body field and a query string. None of them reaches the workflow.
+- **LOW-2, spoofable names:** zero-width, bidi and C1 characters are now refused on both sides.
+- **LOW-3, the bound counted dropped options:** the bound now applies after filtering.
+- **LOW-4, calculated options still resolve:** Medusa still resolves calculated options before the filter. This is recorded, not fixed. The READ rate limit bounds it.
+- **INFO-5, tax-inclusive amounts:** these options are now left out.
+- **INFO-6, stock flag:** the stock flag is shown for the owner's own cart only. This is accepted.
+
+**NOT_RUN in this step:** harness section 10 and every database suite count only in CI `db-integration`.
 
 ## S11c addendum (confirmed total at checkout, order by cart, 2026-12-06)
 

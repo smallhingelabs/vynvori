@@ -126,10 +126,15 @@ export function fulfilmentReleased(orderMetadata: unknown, fulfilledLineIds: rea
   return fulfilledLineIds.every(id => typeof id === "string" && released.has(id));
 }
 
+/** True when a request body carries `key` (compared lower-case) anywhere, at any depth. Pathological nesting counts as carrying it. */
+export function carriesKey(body: unknown, key: string, depth = 0): boolean {
+  if (depth > 32) return true; // pathological nesting: refuse rather than miss a key
+  if (Array.isArray(body)) return body.some(item => carriesKey(item, key, depth + 1));
+  if (!body || typeof body !== "object") return false;
+  return Object.entries(body as Record<string, unknown>).some(([name, value]) => name.toLowerCase() === key.toLowerCase() || carriesKey(value, key, depth + 1));
+}
+
 /** True when a request body carries the marker key anywhere (Admin writes must never set or alter it). */
 export function carriesReleaseMarker(body: unknown, depth = 0): boolean {
-  if (depth > 32) return true; // pathological nesting: refuse rather than miss a key
-  if (Array.isArray(body)) return body.some(item => carriesReleaseMarker(item, depth + 1));
-  if (!body || typeof body !== "object") return false;
-  return Object.entries(body as Record<string, unknown>).some(([key, value]) => key.toLowerCase() === RELEASE_MARKER_KEY || carriesReleaseMarker(value, depth + 1));
+  return carriesKey(body, RELEASE_MARKER_KEY, depth);
 }

@@ -298,6 +298,19 @@ if (failure) throw failure;
   assert.ok(facts.filter(f => f.name.startsWith("pay6.")).length >= 7, "every reconcile fact ran");
 }
 
+// 10. M4 S11b (ADR-0030 D15). Append-only section granted by Root on 2026-12-06 under the founder's delegated go. The delivery-
+//     option read in-process on the same disposable database: the route's own mapping over Medusa's real list workflow, channel
+//     scoping, and that a listed option sets exactly the amount it showed. Its own synthetic channels (ec, bo); every fact is asserted.
+{
+  let s11bFailure;
+  try { await exec("p10-s11b-shipping-options.cjs"); } catch (error) { s11bFailure = error; }
+  await fs.writeFile(path.join(evidence, "runtime.log"), log);
+  await fs.writeFile(path.join(evidence, "facts.json"), JSON.stringify(facts, null, 1));
+  console.log(`S11b facts recorded: ${facts.filter(f => f.name.startsWith("s11b.")).length}`);
+  if (s11bFailure) throw s11bFailure;
+  assert.ok(facts.filter(f => f.name.startsWith("s11b.")).length >= 4, "every S11b fact ran");
+}
+
 // 11. M4 S11c (ADR-0030). Append-only section granted by Root on 2026-12-06 under the founder's delegated go (S11b grants).
 //     The confirmed-total check and the order-by-cart read run inside the section 6 probe (p7), at the one point where a guarded
 //     cart completes; this section asserts that every S11c fact was printed there. No new process or database state.
