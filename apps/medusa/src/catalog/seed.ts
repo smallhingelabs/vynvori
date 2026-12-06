@@ -98,13 +98,15 @@ export async function seedSandboxCatalog(container: MedusaContainer, file: Sandb
   const regionIdByName = new Map<string, string>();
   for (const wanted of file.regions) {
     const providers = [SANDBOX_PAYMENT_PROVIDER, ...regionPaymentProviderIds(wanted.currency, registeredProviders)];
-    const [existing] = await regions.listRegions({ name: wanted.name }, { relations: ["countries", "payment_providers"] });
+    const [existing] = await regions.listRegions({ name: wanted.name }, { relations: ["countries"] });
     if (existing) {
       const countries = (existing.countries ?? []).map(c => c.iso_2);
       if (existing.currency_code !== wanted.currency || !sameSet(countries, wanted.countries)) throw drift(`region ${wanted.name}`);
       regionIdByName.set(wanted.name, existing.id);
       note("region", wanted.name, false);
-      const linked = (existing.payment_providers ?? []).map(provider => provider.id);
+      // Region to payment provider is a module link, so the Region module's own relation is empty: read it through Query.
+      const { data: [regionRow] } = await query.graph({ entity: "region", fields: ["id", "payment_providers.id"], filters: { id: existing.id } }) as { data: Row[] };
+      const linked = ((regionRow?.payment_providers ?? []) as Row[]).map(provider => String(provider.id));
       const missing = providers.filter(id => !linked.includes(id));
       if (missing.length > 0) {
         await updateRegionsWorkflow(container).run({ input: { selector: { id: existing.id }, update: { payment_providers: [...linked, ...missing] } } });
