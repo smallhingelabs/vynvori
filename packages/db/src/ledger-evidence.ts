@@ -118,7 +118,8 @@ const MAX_COST_LINES = 200;
  * DEDICATED vendor-cost read role (ADR-0021 S6 and S9: the runtime role has no SELECT on the table, so a port built on it fails closed). One autocommitted
  * SELECT of one operation's lines, oldest first, which takes no lock, writes nothing, calls no ledger command and reads no other table. Lines are
  * information for a human: nothing here converts an amount into credits or feeds a resolution. More than the cap is DATABASE_ERROR, never a silent cut,
- * so the caller sees the read as unavailable rather than as complete.
+ * so the caller sees the read as unavailable rather than as complete. A caller must treat every LedgerError here (including sqlstate 42501, a role without
+ * SELECT, and the over-cap refusal) as "unavailable" and must never echo `sqlstate` to a client. The query pins no search_path (every name is schema-qualified).
  */
 export async function readVendorCostByOperation(db: LedgerQueryable, operationId: string): Promise<readonly VendorCostLineRecord[]> {
   if (typeof operationId !== "string" || !OPERATION_ID.test(operationId)) throw new LedgerError("INVALID_INPUT");

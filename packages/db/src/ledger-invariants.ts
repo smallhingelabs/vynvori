@@ -600,6 +600,11 @@ const OPERATION_ID_SHAPE = /^[A-Za-z0-9._:-]{1,128}$/;
  * READ ONLY snapshot. Scoped by BOTH the owner id and the operation id, so another customer's reservation for the same operation id can never be
  * counted. A reservation in any other state (not yet dispatched, an operator remedy) contributes nothing, so the answer never claims an outcome that
  * has not happened. It reads no vendor cost, takes no row lock and calls no ledger command. Invalid ids are rejected before any SQL.
+ *
+ * PRIVILEGE (security review SA10, MEDIUM): it needs SELECT on `credit_reservations` for exactly five columns (user_id, operation_id, state, hold_units,
+ * charge_units) and nothing else. The customer hold view must therefore NOT be wired over the S8 checker role (which reads eleven ledger tables, so a bug
+ * in a customer path would expose every customer's wallet and entries): give it a narrow reservations-only reader (proposed for the SA13 grants).
+ * The call costs four round trips (the snapshot wrapper); acceptable for a staff or per-case view, not for a hot path.
  */
 export async function ownerReservationAmounts(db: LedgerDb, ownerUserId: string, operationId: string): Promise<OwnerReservationAmounts> {
   if (typeof ownerUserId !== "string" || !OWNER_UUID.test(ownerUserId) || typeof operationId !== "string" || !OPERATION_ID_SHAPE.test(operationId)) throw new LedgerError("INVALID_INPUT");

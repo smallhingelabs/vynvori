@@ -15,7 +15,7 @@ import { SYNTHETIC_BUNDLE_HOLD, SYNTHETIC_CHARGES, SYNTHETIC_HOLDS, consent, cur
 /**
  * M8a SA10 (ADR-0027 SA10 addendum): the ledger-side read adapters behind the support reconciliation ports: the orphan finder, the owner's own
  * reservation amounts, and the vendor-cost read by operation. Library only, read only. Non-concurrency pool cap 5 (D15); declared peak connections =
- * 5 (pool) + 1 (persistent fixture client) + 3 (restricted-role pools, one connection each) = 9. Every unit and amount is SYNTHETIC. Database tests
+ * 5 (pool) + 1 (persistent fixture client) + 4 (restricted-role pools, one connection each) = 10. Every unit and amount is SYNTHETIC. Database tests
  * count only when CI's db-integration job runs them; a local run is feedback.
  */
 const failure = (code: string) => (error: unknown) => error instanceof LedgerError && error.code === code;
@@ -174,6 +174,15 @@ test("ledger read adapters in disposable PostgreSQL", { skip: ledgerTarget.skip 
       await assert.rejects(readVendorCostByOperation(checker, op), denied, "the checker role has no cost privilege");
       await assert.rejects(readVendorCostByOperation(runtime, op), denied, "the runtime-style role has none either");
       assert.deepEqual(await ownerReservationAmounts(checker, h.user, h.r0.operationId), { heldUnits: H[0], settledUnits: 0, releasedUnits: 0 });
+      // the narrow reservations-only reader the customer hold view should use: column-level SELECT on exactly the five columns the query touches
+      const narrow = `sa10_narrow_${suffix}`;
+      await client.query(`CREATE ROLE ${narrow} NOLOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS`);
+      await client.query(`GRANT USAGE ON SCHEMA vynvori_ledger TO ${narrow}`);
+      await client.query(`GRANT SELECT (user_id, operation_id, state, hold_units, charge_units) ON vynvori_ledger.credit_reservations TO ${narrow}`);
+      const narrowPool = await ledgerPoolAs("readadapters", narrow, { max: 1 });
+      pools.push({ close: () => narrowPool.end() });
+      assert.deepEqual(await ownerReservationAmounts(narrowPool, h.user, h.r0.operationId), { heldUnits: H[0], settledUnits: 0, releasedUnits: 0 }, "five columns are enough");
+      await assert.rejects(readVendorCostByOperation(narrowPool, op), denied);
       assert.ok((await orphanFinderPort(checker).findOrphans(new Date(Date.now() + 3_600_000))).orphans.some(o => o.userId === h.user));
       await assert.rejects(ownerReservationAmounts(reader, h.user, h.r0.operationId), (error: unknown) => error instanceof LedgerError && error.code === "DATABASE_ERROR", "the cost role reads no reservation");
       await assert.rejects(ownerReservationAmounts(runtime, h.user, h.r0.operationId), (error: unknown) => error instanceof LedgerError && error.code === "DATABASE_ERROR");
