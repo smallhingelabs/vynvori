@@ -302,8 +302,8 @@ export async function recordReversal(pool: CommercePool, event: IntakeEvent, rev
     if (inbox.conflict) return { kind: "event_conflict", inboxId: inbox.event.id };
     if (inbox.event.status === "processed" || inbox.event.status === "quarantined") return { kind: "duplicate", inboxId: inbox.event.id, status: inbox.event.status };
     const orderId = reversal.medusaOrderId;
-    const mirror = (await tx.query<{ captured_minor: string }>(
-      `SELECT captured_minor::text AS captured_minor FROM vynvori_commerce.commerce_orders WHERE medusa_order_id = $1`, [orderId])).rows[0];
+    const mirror = (await tx.query<{ captured_minor: string; inbox_id: string }>(
+      `SELECT captured_minor::text AS captured_minor, inbox_id::text AS inbox_id FROM vynvori_commerce.commerce_orders WHERE medusa_order_id = $1`, [orderId])).rows[0];
     if (!mirror) {
       if (reversal.capturedMinor === 0) { await markInboxEvent(tx, inbox.event.id, "processed", null); return { kind: "nothing_captured", inboxId: inbox.event.id }; }
       // Captured, refunded or cancelled, and not ingested (yet): an intake may be in flight, or the capture was quarantined. The
@@ -313,6 +313,11 @@ export async function recordReversal(pool: CommercePool, event: IntakeEvent, rev
         detail: { refundedMinor: reversal.refundedMinor, orderCanceled: reversal.orderCanceled } });
       return { kind: "not_ingested", inboxId: inbox.event.id };
     }
+    // One reversal per order at a time (security review H1): every reversal of this order locks the inbox row of the event that
+    // created the mirror, a row the runtime already updates, so no new privilege is needed. Two reversals that each saw only their
+    // own refund would otherwise both judge the order "partial" under READ COMMITTED and leave its jobs pending. No cycle: a
+    // reversal holds only its own event's row before this, and intake never locks another event's row.
+    await tx.query(`SELECT 1 FROM vynvori_commerce.integration_inbox WHERE id = $1::bigint FOR UPDATE`, [mirror.inbox_id]);
     const correlationId = `${event.producer}:${event.eventId}`.slice(0, 160).replace(/[^A-Za-z0-9._:-]/g, "_");
     let refundsRecorded = 0, canceledRecorded = false;
     const newRefunds: string[] = [];
@@ -356,6 +361,12 @@ export async function recordReversal(pool: CommercePool, event: IntakeEvent, rev
       await markInboxEvent(tx, inbox.event.id, "processed", null);
       if (!moved) throw new CommerceStoreError("CORRUPT_ROW");
       const jobsCancelled = Number(moved.moved);
+      // A job that is neither pending nor cancelled (production_exception today; a released state once M5 adds one) is not
+      // touched by the cancel function: a human is told (security review L2).
+      const stuck = (await tx.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM vynvori_production.production_jobs WHERE medusa_order_id = $1 AND state <> 'cancelled_before_release'`, [orderId])).rows[0];
+      if (stuck && stuck.n > 0) await raiseFinding(tx, { key: `order:${orderId}:reversal_not_applied`, code: "REVERSAL_NOT_APPLIED", medusaOrderId: orderId,
+        inboxId: inbox.event.id, detail: { jobs: stuck.n, orderCanceled: canceled } });
       if (jobsCancelled === 0) return { kind: "recorded", inboxId: inbox.event.id, refundsRecorded, canceledRecorded };
       return { kind: "reversed", inboxId: inbox.event.id, jobsCancelled, refundsRecorded, canceledRecorded };
     }
@@ -418,8 +429,10 @@ export async function releaseReconcileCursor(pool: CommercePool, lease: Reconcil
 export type RecheckEvent = Readonly<{ inboxId: string; event: IntakeEvent }>;
 /**
  * Inbox events that are waiting to be looked at again: `received` (a receiver that crashed after recording, before ingesting)
- * and `parked` for a reason that can change by itself (Medusa unavailable, not captured yet; S10: a refund or cancel that came
- * before intake, and S9's parked `NOT_HANDLED_YET` refund and cancel hints, which S10 now handles). Keyset pages by inbox id, strictly after `afterInboxId`
+ * and `parked` for a reason that can change by itself (Medusa unavailable, not captured yet; S9's parked `NOT_HANDLED_YET` refund
+ * and cancel hints, which S10 now handles; and S10's refund or cancel that came before intake, ONLY once the order has a mirror,
+ * so one that never will (a quarantined capture) is not fetched again on every run: security review M1). The order id is read
+ * from the stored envelope as a pointer only; the re-check fetches Medusa again. Keyset pages by inbox id, strictly after `afterInboxId`
  * (null: from the start), at most `limit` (the caller's page size). Paging, not "the oldest N", so that events which stay parked
  * (an order authorized but never captured) cannot starve newer ones.
  */
@@ -427,7 +440,10 @@ export async function eventsToRecheck(pool: CommercePool, limit: number, afterIn
   check(Number.isSafeInteger(limit) && limit >= 1 && limit <= 500 && (afterInboxId === null || (typeof afterInboxId === "string" && /^[1-9][0-9]{0,18}$/.test(afterInboxId))));
   return withConnection(pool, async db => (await db.query<{ id: string; producer: string; event_id: string; nonce: string; event_type: string; envelope: Record<string, unknown> }>(
     `SELECT id::text AS id, producer, event_id, nonce, event_type, envelope FROM vynvori_commerce.integration_inbox
-      WHERE (status = 'received' OR (status = 'parked' AND status_reason IN ('MEDUSA_UNAVAILABLE', 'NOT_CAPTURED', 'NOT_HANDLED_YET', 'ORDER_NOT_INGESTED'))) AND id > $2::bigint
+      WHERE (status = 'received' OR (status = 'parked' AND (status_reason IN ('MEDUSA_UNAVAILABLE', 'NOT_CAPTURED', 'NOT_HANDLED_YET')
+          OR (status_reason = 'ORDER_NOT_INGESTED' AND EXISTS (SELECT 1 FROM vynvori_commerce.commerce_orders o
+            WHERE o.medusa_order_id = COALESCE(integration_inbox.envelope->>'orderId', integration_inbox.envelope->>'aggregateId'))))))
+        AND id > $2::bigint
       ORDER BY id LIMIT $1`, [limit, afterInboxId ?? "0"])).rows
     .map(row => Object.freeze({ inboxId: row.id, event: Object.freeze({ producer: row.producer, eventId: row.event_id, nonce: row.nonce, eventType: row.event_type, envelope: row.envelope }) })));
 }

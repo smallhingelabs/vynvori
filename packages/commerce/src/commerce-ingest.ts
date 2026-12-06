@@ -71,6 +71,14 @@ export type IngestResult =
   | { outcome: "quarantined" | "parked"; code: IngestCode };
 
 const MEDUSA_ID = /^[A-Za-z0-9_]{1,128}$/;
+/** Same technical bound as the store's (`@vynvori/db/commerce-intake`): refunds of one order in one fetch. */
+const MAX_REFUNDS = 200;
+/**
+ * The payment state carries no cancel time, and a pull event must be byte-stable so that a second pull of the same cancelled
+ * order is a duplicate, not an event conflict (security review L1). The cancel event's `occurredAt` is therefore this fixed
+ * marker, never a fetch time; consumers read the time the outbox row was written.
+ */
+export const PULL_CANCEL_OCCURRED_AT = "1970-01-01T00:00:00.000Z";
 export class IngestInputError extends Error { constructor() { super("INGEST_INPUT_INVALID"); this.name = "IngestInputError"; } }
 
 /** A port that throws is treated exactly like one that answered `unavailable`: it never reads as "no order" or "not paid". */
@@ -220,11 +228,17 @@ export async function ingestReversal(deps: ReversalDeps, input: { medusaOrderId:
   try {
     const fetched = await read(() => deps.medusa.fetchPaymentState(orderId, input.signal));
     if (fetched.kind === "unavailable") throw new Hold("park", "MEDUSA_UNAVAILABLE", { reason: fetched.reason }, fetched.reason === "invalid_response");
-    if (fetched.kind === "not_found") throw quarantine("ORDER_NOT_FOUND");
+    // Not found PARKS with a finding rather than quarantining (security review M3): a refund hint that outruns Medusa's own read
+    // must not be closed for good. A parked event is still processed when the pull derives the same event id later.
+    if (fetched.kind === "not_found") throw new Hold("park", "ORDER_NOT_FOUND", {}, true);
     const parsed = MedusaPaymentStateV1Schema.safeParse(fetched.value);
     if (!parsed.success) throw new Hold("park", "MEDUSA_UNAVAILABLE", { reason: "invalid_response" }, true);
     const payment = parsed.data;
     if (payment.medusaOrderId !== orderId) throw quarantine("ORDER_MISMATCH");
+    // The store refuses a refund id listed twice or an unbounded list; Medusa data that does that is drift, parked with a finding
+    // here instead of failing the store call and leaving the event silently unrecorded (security review L3).
+    if (new Set(payment.refunds.map(refund => refund.medusaRefundId)).size !== payment.refunds.length || payment.refunds.length > MAX_REFUNDS)
+      throw new Hold("park", "MEDUSA_UNAVAILABLE", { reason: "invalid_response" }, true);
     const outcome = await deps.store.recordReversal(input.event, {
       medusaOrderId: orderId, orderCanceled: payment.orderCanceled, capturedMinor: payment.capturedMinor, refundedMinor: payment.refundedMinor,
       refunds: payment.refunds.map(refund => ({ medusaRefundId: refund.medusaRefundId, amountMinor: refund.amountMinor })), verifiedAt: deps.now().toISOString(),
@@ -256,10 +270,10 @@ export function pullRefundEvent(input: { medusaOrderId: string; medusaRefundId: 
 }
 
 /** The pull's event for a cancelled order: `cancel:{orderId}` (one cancel per order). */
-export function pullCancelEvent(input: { medusaOrderId: string; occurredAt: string }): IntakeEvent {
+export function pullCancelEvent(input: { medusaOrderId: string }): IntakeEvent {
   const eventId = `cancel:${input.medusaOrderId}`;
   const envelope = OrderCanceledEventV1Schema.parse({
-    eventId, eventType: "commerce.order_canceled.v1", occurredAt: input.occurredAt, producer: "vynvori-reconciler", schemaVersion: 1,
+    eventId, eventType: "commerce.order_canceled.v1", occurredAt: PULL_CANCEL_OCCURRED_AT, producer: "vynvori-reconciler", schemaVersion: 1,
     aggregateType: "order", aggregateId: input.medusaOrderId, correlationId: eventId, idempotencyKey: eventId, payload: { medusaOrderId: input.medusaOrderId },
   });
   return Object.freeze({ producer: "vynvori-reconciler", eventId, nonce: eventId, eventType: "commerce.order_canceled.v1", envelope: envelope as unknown as Record<string, unknown> });

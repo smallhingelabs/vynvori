@@ -12,7 +12,7 @@ import { commercePool, commerceTarget, dropCommerce, freshIntake, seedFrozenVers
 // M4 S10 (ADR-0030 D10): refund, cancel and out-of-order against disposable PostgreSQL. All values are synthetic test data.
 const code = (c: string) => (e: unknown) => e instanceof CommerceStoreError && e.code === c;
 const NOW = "2026-12-06T15:00:00.000Z";
-const eventFor = (id: string): IntakeEvent => ({ producer: "vynvori-reconciler", eventId: id, nonce: id, eventType: "commerce.payment_refunded.v1", envelope: { id } });
+const eventFor = (id: string, orderId = "order_x"): IntakeEvent => ({ producer: "vynvori-reconciler", eventId: id, nonce: id, eventType: "commerce.payment_refunded.v1", envelope: { id, aggregateId: orderId } });
 type Seed = Awaited<ReturnType<typeof seedFrozenVersion>>;
 const orderFor = (seed: Seed, orderId: string): VerifiedOrder => ({
   medusaOrderId: orderId, ownerUserId: seed.owner, medusaCustomerId: "cus_synthetic", storefrontId: seed.storefront, medusaSalesChannelId: "sc_synthetic",
@@ -113,6 +113,20 @@ test("refund, cancel and out-of-order against disposable PostgreSQL", { skip: co
       assert.equal((await outbox("order_cancel", ORDER_CANCELED_TOPIC)).length, 1);
     });
 
+    await t.test("two refunds that together refund everything, racing as separate events, always end reversed (review H1)", async () => {
+      for (let round = 0; round < 5; round++) {
+        const orderId = `order_split${round}`;
+        await ingest(seed, orderId, 2);
+        const both = reversal(orderId, [400, 600]);
+        // Each event's own fetch saw only its own refund, as two racing hints would: neither alone is a full refund.
+        const first: VerifiedReversal = { ...both, refundedMinor: 400, refunds: [both.refunds[0]!] };
+        const second: VerifiedReversal = { ...both, refundedMinor: 600, refunds: [both.refunds[1]!] };
+        const results = await Promise.all([recordReversal(pool, eventFor(`evt_split${round}_a`), first), recordReversal(pool, eventFor(`evt_split${round}_b`), second)]);
+        assert.deepEqual(results.map(r => r.kind).sort(), ["partial_refund", "reversed"], JSON.stringify(results));
+        assert.deepEqual((await jobStates(orderId)).map(j => j.state), ["cancelled_before_release", "cancelled_before_release"]);
+      }
+    });
+
     await t.test("a cancel with no refund revokes the entitlement", async () => {
       await ingest(seed, "order_revoke", 1); await entitle(seed, "order_revoke");
       const result = await recordReversal(pool, eventFor("evt_revoke"), reversal("order_revoke", [], { orderCanceled: true }));
@@ -122,18 +136,19 @@ test("refund, cancel and out-of-order against disposable PostgreSQL", { skip: co
 
     await t.test("a refund before the capture is ingested parks with one finding per order, is re-checked, and resolves once intake lands", async () => {
       const facts = reversal("order_early", [1000]);
-      assert.equal((await recordReversal(pool, eventFor("evt_early"), facts)).kind, "not_ingested");
-      assert.equal((await recordReversal(pool, eventFor("evt_early_pull"), facts)).kind, "not_ingested");
+      assert.equal((await recordReversal(pool, eventFor("evt_early", "order_early"), facts)).kind, "not_ingested");
+      assert.equal((await recordReversal(pool, eventFor("evt_early_pull", "order_early"), facts)).kind, "not_ingested");
       assert.deepEqual(await inbox("evt_early"), { status: "parked", status_reason: "ORDER_NOT_INGESTED" });
       assert.equal(await count("vynvori_commerce.reconciliation_findings", "medusa_order_id='order_early' AND code='REVERSAL_BEFORE_INTAKE'"), 1);
       assert.equal(await count("vynvori_commerce.commerce_order_events", "medusa_order_id='order_early'"), 0, "no history without a mirror");
-      const waiting = (await eventsToRecheck(pool, 500, null)).map(e => e.event.eventId);
-      assert.ok(waiting.includes("evt_early") && waiting.includes("evt_early_pull"), "the reconciler looks again");
+      const recheckIds = async () => (await eventsToRecheck(pool, 500, null)).map(e => e.event.eventId);
+      assert.ok(!(await recheckIds()).some(id => id.startsWith("evt_early")), "not fetched again on every run while the order has no mirror (review M1)");
       await ingest(seed, "order_early", 1);
-      const resolved = await recordReversal(pool, eventFor("evt_early"), facts);
+      assert.ok((await recheckIds()).includes("evt_early") && (await recheckIds()).includes("evt_early_pull"), "once the mirror exists, the reconciler looks again");
+      const resolved = await recordReversal(pool, eventFor("evt_early", "order_early"), facts);
       assert.equal(resolved.kind, "reversed");
       assert.deepEqual(await inbox("evt_early"), { status: "processed", status_reason: null });
-      assert.equal((await recordReversal(pool, eventFor("evt_early_pull"), facts)).kind, "recorded");
+      assert.equal((await recordReversal(pool, eventFor("evt_early_pull", "order_early"), facts)).kind, "recorded");
       assert.ok(!(await eventsToRecheck(pool, 500, null)).some(e => e.event.eventId.startsWith("evt_early")));
     });
 

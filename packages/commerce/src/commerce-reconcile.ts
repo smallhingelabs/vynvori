@@ -79,7 +79,9 @@ async function recheck(deps: ReversalDeps, event: IntakeEvent, signal: AbortSign
 
 /**
  * One order found by the pull. A refund or cancel (S10) goes to `ingestReversal`, one event per refund and one per cancel, and
- * the capture is not ingested again (a reversed order is never newly ingested; the capture path would only quarantine it).
+ * the capture is not ingested again (a reversed order is never newly ingested; the capture path would only quarantine it). So an
+ * order refunded, even partly, before its capture was ingested gets NO job: the reversal raises REVERSAL_BEFORE_INTAKE and a
+ * human decides (security review M2; a deliberate manual path, never an automatic print).
  * Otherwise the capture is ingested once Medusa shows the order fully captured (before that, nothing is recorded yet).
  */
 async function pullOne(deps: ReversalDeps, orderId: string, signal: AbortSignal): Promise<IngestResult | { outcome: "not_captured" | "not_found" } | "unavailable"> {
@@ -90,7 +92,7 @@ async function pullOne(deps: ReversalDeps, orderId: string, signal: AbortSignal)
   if (state.orderCanceled || state.refunds.length > 0) {
     const events = [
       ...state.refunds.map(refund => pullRefundEvent({ medusaOrderId: orderId, medusaRefundId: refund.medusaRefundId, occurredAt: refund.createdAt })),
-      ...(state.orderCanceled ? [pullCancelEvent({ medusaOrderId: orderId, occurredAt: state.fetchedAt })] : []),
+      ...(state.orderCanceled ? [pullCancelEvent({ medusaOrderId: orderId })] : []),
     ];
     let last: IngestResult = { outcome: "recorded" };
     for (const event of events) {

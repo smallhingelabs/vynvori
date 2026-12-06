@@ -63,13 +63,14 @@ test("a reversal sends the FETCHED refunds and cancel flag to the store, never t
   });
 });
 
-test("Medusa unavailable parks without a finding; an unparseable answer parks with one; not found and a wrong order quarantine", async () => {
+test("Medusa unavailable parks without a finding; unparseable, duplicate-refund and not-found answers park with one; a wrong order quarantines", async () => {
   const cases: [Answer, string, string, boolean | undefined][] = [
     [{ kind: "unavailable", reason: "transport" }, "park", "MEDUSA_UNAVAILABLE", false],
     [{ kind: "unavailable", reason: "invalid_response" }, "park", "MEDUSA_UNAVAILABLE", true],
     [{ kind: "found", value: { ...refunded([5]), refundedMinor: 6 } }, "park", "MEDUSA_UNAVAILABLE", true],
     [{ kind: "found", value: refunded([4000]) }, "park", "MEDUSA_UNAVAILABLE", true],
-    [{ kind: "not_found" }, "quarantine", "ORDER_NOT_FOUND", undefined],
+    [{ kind: "not_found" }, "park", "ORDER_NOT_FOUND", true],
+    [{ kind: "found", value: { ...refunded([300, 300]), refunds: refunded([300, 300]).refunds.map(r => ({ ...r, medusaRefundId: "ref_same" })) } }, "park", "MEDUSA_UNAVAILABLE", true],
     [{ kind: "found", value: state({ medusaOrderId: "order_other" }) }, "quarantine", "ORDER_MISMATCH", undefined],
   ];
   for (const [answer, kind, code, withFinding] of cases) {
@@ -115,7 +116,8 @@ test("the pull finds refunds and cancels: one event per refund and one per cance
 test("manual replay: a stored reconciler refund or cancel re-dispatches from its own envelope; a poison envelope is reported, never thrown", async () => {
   const h = harness(() => ({ kind: "found", value: refunded([3611]) }));
   const refund = pullRefundEvent({ medusaOrderId: "order_r", medusaRefundId: "ref_0", occurredAt: "2026-12-06T11:00:00.000Z" });
-  const cancel = pullCancelEvent({ medusaOrderId: "order_r", occurredAt: "2026-12-06T11:00:00.000Z" });
+  const cancel = pullCancelEvent({ medusaOrderId: "order_r" });
+  assert.deepEqual(pullCancelEvent({ medusaOrderId: "order_r" }), cancel, "a pull cancel event is byte-stable: a second pull is a duplicate, never a conflict");
   assert.deepEqual(await replayStoredEvent(h.deps, refund, signal()), { outcome: "partial_refund" });
   assert.deepEqual(await replayStoredEvent(h.deps, cancel, signal()), { outcome: "partial_refund" });
   const before = h.calls.length;
