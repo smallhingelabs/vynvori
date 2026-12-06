@@ -14,6 +14,8 @@ Conventions (as in [M3-Closure-Checklists.md](M3-Closure-Checklists.md)):
 | Capability | State on `main` (plus the open M4 PRs) | Why |
 |---|---|---|
 | `/cart`, `/checkout` | **Closed.** `/cart` is the preview and `/checkout` is a 404 (S11). | The D14 gate is closed: flag `commerce.sandbox` has no activation row, and the staging identity is not live. |
+| Delivery step, cart summary and confirmed total on `/cart` (S11b, S11c) | **Closed** with `/cart`. Open, the total a customer confirms is Medusa's own cart total, and completion refuses any other. | Same gate; delivery options also need the region (P4) and a seeded shipping option (P1). |
+| "Add to bag" on the proof review page (S11d, PR #185) | **Closed.** The review page renders exactly as in M3 (pinned by tests). | Same gate; a real quote also needs the sandbox quote profile and the catalogue and price values (P4). |
 | Quotes, carts, checkout routes (S7) | **Closed.** 404 when the gate is closed. Each value below unset also closes them. | P4 values unset; P5 and P6 not done. |
 | Event receiver and pull reconciler (S9) | **Closed.** 404 and a refusal to start until every value is set. | P4 values unset; P7 not decided. |
 | Order intake, production jobs (S8, S10) | Code and journals exist; **nothing has run against a real Medusa**. | P1 and P2. |
