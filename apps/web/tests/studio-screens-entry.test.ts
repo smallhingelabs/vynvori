@@ -394,7 +394,7 @@ test("pages: each mounts the screen with the stylesheet, inside the frame, behin
     const source = read(file);
     assert.match(source, new RegExp(`GOLDEN_SCREENS\\["${id}"\\]`), file);
     assert.match(source, /import "@\/studio\/screens\/entry\.css"/, file);
-    assert.match(source, /<SimulationFrame>/, file);
+    assert.match(source, /<SimulationFrame controls=\{<SimControls mode="entry" \/>\}>/, `${file}: inside the frame, with the SM8 simulation controls in its slot`);
     assert.match(source, /studioMockSettings\(process\.env, activeBrand\(\)\)\.open\) notFound\(\)/, file);
     assert.match(source, /privatePageMetadata\(/, file);
   }

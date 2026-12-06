@@ -5,6 +5,7 @@ import { privatePageMetadata } from "@/lib/seo/metadata";
 import { GOLDEN_SCREENS } from "@/studio/fixtures";
 import { SimulationFrame } from "@/studio/frame";
 import { EntryScreen } from "@/studio/screens/entry";
+import { SimControls } from "@/studio/screens/sim-controls";
 import "@/studio/screens/entry.css";
 import { studioMockSettings } from "@/studio/settings";
 
@@ -16,7 +17,7 @@ export const metadata: Metadata = privatePageMetadata("Guide Me (simulation)");
 export default async function StudioGuide({ params }: Readonly<{ params: Promise<Record<string, never>> }>) {
   if (!studioMockSettings(process.env, activeBrand()).open) notFound();
   await params; // no segments; read only after the gate, like every mock page
-  return <SimulationFrame>
+  return <SimulationFrame controls={<SimControls mode="entry" />}>
     <div className="studio-surface st-page"><EntryScreen screen={GOLDEN_SCREENS["ST-01"]!} /></div>
   </SimulationFrame>;
 }
