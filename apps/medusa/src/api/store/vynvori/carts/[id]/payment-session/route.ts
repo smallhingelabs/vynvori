@@ -18,12 +18,17 @@ export const SANDBOX_TENDER = "sandbox";
 const SANDBOX_PROVIDER_ID = "pp_system_default";
 export const PaymentSessionSchema = z.object({ ...actorFields, tender: z.enum(["card", "ctokens", SANDBOX_TENDER]) }).strict();
 
+/** `sandbox` (the system provider, which takes no money) only on the commerce sandbox; the settings are server-registered. */
+export function assertTenderAllowed(tender: string, sandbox: boolean): void {
+  if (tender === SANDBOX_TENDER && sandbox !== true) throw new CommerceStepError(422, "TENDER_UNAVAILABLE");
+}
+
 type Query = { graph(config: { entity: string; fields: string[]; filters: Record<string, unknown> }): Promise<{ data: unknown[] }> };
 
 export async function POST(req: MedusaRequest, res: MedusaResponse) {
   await commerceStep(req, res, { schema: PaymentSessionSchema, step: "payment-session" }, async ({ body, customerId, identity, settings, cart, scope }) => {
     if (cart!.completed_at || cart!.items.length === 0) throw new CommerceStepError(409, "CART_NOT_OPEN");
-    if (body.tender === SANDBOX_TENDER && !settings.sandbox) throw new CommerceStepError(422, "TENDER_UNAVAILABLE");
+    assertTenderAllowed(body.tender, settings.sandbox);
     const query = scope.resolve<Query>(ContainerRegistrationKeys.QUERY);
     const collectionOf = async () => ((await query.graph({ entity: "cart", fields: ["payment_collection.id"], filters: { id: cart!.id } })).data[0] as { payment_collection?: { id?: string } | null } | undefined)?.payment_collection?.id;
     let collectionId = await collectionOf();

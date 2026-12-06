@@ -12,7 +12,7 @@ import { stepError, CommerceStepError } from "../src/api/store/vynvori/commerce-
 import { CreateCartSchema } from "../src/api/store/vynvori/carts/route";
 import { AddPersonalizedLineSchema, parseQuote } from "../src/api/store/vynvori/carts/[id]/personalized-lines/route";
 import { ShippingSchema } from "../src/api/store/vynvori/carts/[id]/shipping/route";
-import { PaymentSessionSchema } from "../src/api/store/vynvori/carts/[id]/payment-session/route";
+import { assertTenderAllowed, PaymentSessionSchema } from "../src/api/store/vynvori/carts/[id]/payment-session/route";
 import { CompleteSchema, parseQuotes } from "../src/api/store/vynvori/carts/[id]/complete/route";
 
 // SYNTHETIC values only (M4 S6).
@@ -105,6 +105,9 @@ test("route bodies are strict flat strings; parsers refuse non-objects", () => {
   for (const bad of [{ ...address, countryCode: "NZ" }, { ...address, city: "a\nb" }, { ...address, city: " x" }, { ...address, metadata: "x" }, { ...address, amount: "0" }])
     assert.equal(ShippingSchema.safeParse(bad).success, false);
   for (const tender of ["card", "ctokens", "sandbox"]) assert.ok(PaymentSessionSchema.safeParse({ ...actor, tender }).success, tender);
+  assert.throws(() => assertTenderAllowed("sandbox", false), (error: unknown) => error instanceof CommerceStepError && error.code === "TENDER_UNAVAILABLE", "no system provider off the sandbox");
+  assertTenderAllowed("sandbox", true);
+  for (const tender of ["card", "ctokens"]) { assertTenderAllowed(tender, false); assertTenderAllowed(tender, true); }
   for (const bad of [{ ...actor, tender: "card", data: "{}" }, { ...actor, tender: "stripe" }, { ...actor, providerId: "pp_system_default" }, { ...actor, tender: "card", providerId: "pp_vynvori-stripe_card" }])
     assert.equal(PaymentSessionSchema.safeParse(bad).success, false, "no browser payment data");
   assert.ok(CompleteSchema.safeParse({ ...actor, ownerUserId: owner, quotes: "[{}]" }).success);

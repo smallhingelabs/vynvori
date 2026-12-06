@@ -16,7 +16,8 @@ const caps = JSON.parse(process.env.VYN_TENDER_CAPS ?? "{}");
 exports.default = async function ({ container }) {
   assert.ok(server && account && issuer, "the tender harness environment is required");
   const { sessionData } = require(path.join(server, "src", "payments", "tender.js"));
-  const { customerSpentTodayCtokens, cartTotalCtokens } = require(path.join(server, "src", "api", "store", "vynvori", "payments-step.js"));
+  const { customerSpentTodayCtokens, cartTotalCtokens, withCtokensCapAtCompletion } = require(path.join(server, "src", "api", "store", "vynvori", "payments-step.js"));
+  const locks = container.resolve("locking");
   const { RelicsClient } = require(path.join(server, "src", "modules", "ctokens", "relics-client.js"));
   const query = container.resolve("query");
   const usd = await seedSyntheticChannel(container, "TND", "pa");
@@ -61,8 +62,15 @@ exports.default = async function ({ container }) {
   assert.equal(stored.data.vynvori.amountCtokens, 3600);
   assert.equal(await balance(), before, "initiate makes no money call");
 
-  // 2. Completion authorizes and captures once; the order holds a captured ctokens payment.
-  const { result: order } = await flows.completeCartWorkflow(container).run({ input: { id: first.cart.id } });
+  // A second cart whose session opens BEFORE the first captures: its snapshot of spent-today is 0, so initiate passes.
+  const early = await readyCart(customer);
+  const { spent: earlySpent } = await openSession(customer, early.cart, early.collection);
+  assert.equal(earlySpent, 0);
+  const completeUnderCap = (cartId) => withCtokensCapAtCompletion(query, locks, cartId, customer.id, 10, caps,
+    async () => (await flows.completeCartWorkflow(container).run({ input: { id: cartId } })).result);
+
+  // 2. Completion (through the route's cap guard) authorizes and captures once; the order holds a captured ctokens payment.
+  const order = await completeUnderCap(first.cart.id);
   const paid = (await query.graph({ entity: "order", fields: ["id", "payment_collections.status", "payment_collections.payments.provider_id", "payment_collections.payments.captured_at", "payment_collections.payments.amount"], filters: { id: order.id } })).data[0];
   const payment = paid.payment_collections[0].payments[0];
   const after = await balance();
@@ -77,6 +85,16 @@ exports.default = async function ({ container }) {
   fact("pay5.spent_today_from_medusa", { customer: spentNow, otherCustomer: spentOther });
   assert.equal(spentNow, 3600);
   assert.equal(spentOther, 0);
+
+  // 3b. Security review P5a HIGH 1: the early cart's completion re-reads the caps under the customer lock and is refused, with
+  //     relics never called; without the guard both carts would capture.
+  let earlyRefused;
+  try { await completeUnderCap(early.cart.id); } catch (error) { earlyRefused = error?.code ?? String(error?.message); }
+  const earlyOrder = (await query.graph({ entity: "cart", fields: ["id", "completed_at"], filters: { id: early.cart.id } })).data[0];
+  fact("pay5.daily_cap_rechecked_at_completion", { refused: earlyRefused, completed: Boolean(earlyOrder.completed_at), balanceUnchanged: (await balance()) === after });
+  assert.equal(earlyRefused, "TENDER_UNAVAILABLE");
+  assert.equal(earlyOrder.completed_at, null);
+  assert.equal(await balance(), after);
 
   // 4. A second cart the same day goes over the daily cap: the session is refused and relics is never called.
   const second = await readyCart(customer);

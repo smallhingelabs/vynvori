@@ -267,5 +267,5 @@ if (failure) throw failure;
   await fs.writeFile(path.join(evidence, "facts.json"), JSON.stringify(facts, null, 1));
   console.log(`Payments tender facts recorded: ${facts.filter(f => f.name.startsWith("pay5.")).length}`);
   if (tenderFailure) throw tenderFailure;
-  assert.ok(facts.filter(f => f.name.startsWith("pay5.")).length >= 5, "every tender fact ran");
+  assert.ok(facts.filter(f => f.name.startsWith("pay5.")).length >= 6, "every tender fact ran");
 }
