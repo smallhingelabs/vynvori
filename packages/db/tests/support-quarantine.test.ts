@@ -126,8 +126,8 @@ test("pure: nothing under apps/ or packages/commerce imports the quarantine modu
       if (info.isDirectory()) { walk(path); continue; }
       if (!/\.(ts|tsx|mjs|js)$/.test(name) || /\.test\.|[\\/]tests[\\/]/.test(path)) continue;
       const text = readFileSync(path, "utf8");
-      // The quarantine module is never imported outside packages/db. The one reviewed runtime (SA10a) may import the other support modules.
-      if (/support-quarantine/.test(text) || (/@vynvori\/db\/support/.test(text) && !/[\\/]apps[\\/]web[\\/]src[\\/]server[\\/]support-runtime\.ts$/.test(path))) offenders.push(path);
+      // Only the one reviewed runtime (SA10, support-runtime.ts) may import the support modules, quarantine included; no other app or commerce file may.
+      if (!/[\\/]apps[\\/]web[\\/]src[\\/]server[\\/]support-runtime\.ts$/.test(path) && /support-quarantine|@vynvori\/db\/support/.test(text)) offenders.push(path);
     }
   };
   for (const root of [here("../../../apps"), here("../../commerce/src")]) walk(root);

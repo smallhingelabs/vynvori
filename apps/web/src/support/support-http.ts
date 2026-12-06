@@ -1,6 +1,7 @@
 import "server-only";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { compositionCookies } from "@vynvori/commerce/composition";
+import { QuarantineReleaseOutcomeV1Schema, SupportCaseStateV1Schema, type QuarantineReleaseOutcomeV1, type SupportCaseStateV1 } from "@vynvori/contracts/support-internal";
 
 /**
  * M8a SA10a: the framework-independent HTTP boundary for the CUSTOMER support routes (ADR-0027 D11; plan SA10). Next route files only forward `Request` and path
@@ -29,9 +30,10 @@ const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
 
 export type SupportHttpErrorCode =
   | "DISABLED" | "NOT_CONFIGURED" | "AUTH_REQUIRED" | "FORBIDDEN" | "INVALID_REQUEST" | "PAYLOAD_TOO_LARGE" | "RATE_LIMITED" | "NOT_FOUND"
-  | "IDEMPOTENCY_CONFLICT" | "CASE_CLOSED" | "LIMIT_EXCEEDED" | "UNAVAILABLE";
+  | "IDEMPOTENCY_CONFLICT" | "CASE_CLOSED" | "LIMIT_EXCEEDED" | "CONFLICT" | "REFUSED" | "UNAVAILABLE";
+/** `reason` is a fixed library code and `currentRevision` a number: both are staff-route detail only (a customer route never sets them). */
 export class SupportHttpError extends Error {
-  constructor(readonly code: SupportHttpErrorCode) { super(code); this.name = "SupportHttpError"; }
+  constructor(readonly code: SupportHttpErrorCode, readonly detail: Readonly<{ reason?: string; currentRevision?: number }> = {}) { super(code); this.name = "SupportHttpError"; }
 }
 const statuses: Readonly<Record<SupportHttpErrorCode, readonly [number, string, boolean]>> = Object.freeze({
   DISABLED: [503, "Support is not available.", false],
@@ -45,6 +47,8 @@ const statuses: Readonly<Record<SupportHttpErrorCode, readonly [number, string, 
   IDEMPOTENCY_CONFLICT: [409, "This request key was already used for a different request.", false],
   CASE_CLOSED: [409, "This case is closed.", false],
   LIMIT_EXCEEDED: [422, "That is longer than we can accept.", false],
+  CONFLICT: [409, "The case changed. Reload it and try again.", false],
+  REFUSED: [409, "The request cannot be applied in the current state.", false],
   UNAVAILABLE: [503, "Support is temporarily unavailable.", true],
 });
 
@@ -71,7 +75,50 @@ export interface SupportCasesPort {
   listCases(ownerProfileId: string, page: Readonly<{ limit: number; after?: Readonly<{ createdAt: string; caseId: string }> | undefined }>): Promise<CustomerCaseListOutcome>;
   listNotices(ownerProfileId: string, page: Readonly<{ limit: number; after?: Readonly<{ createdAt: string; noticeId: string }> | undefined; caseId?: string | undefined }>): Promise<CustomerNoticeListOutcome>;
 }
-export type SupportRateOperation = "CASE_OPEN" | "CASE_READ";
+// ---- staff ports (SA10b). The database decides authority on every call; these routes only carry the verified session profile as the actor. ----------------------------
+export type StaffFailure = Readonly<{ ok: false; code: string; currentRevision?: number | undefined }>;
+type StaffOk<T> = Readonly<{ ok: true }> & T;
+export type StaffCaseRow = Readonly<{
+  caseId: string; ownerProfileId: string; storefrontId: string; kind: string; state: string; revision: number; subjectRef: string; projectId: string | null; packageId: string | null;
+  sourceKind: string; sourceRef: string | null; previousCaseId: string | null; assigneeProfileId: string | null; createdAt: string; updatedAt: string;
+}>;
+export type StaffInboxRow = Readonly<{ caseId: string; kind: string; state: string; revision: number; assigneeProfileId: string | null; createdAt: string; updatedAt: string }>;
+export type StaffEventRow = Readonly<{ seq: number; eventKind: string; fromState: string | null; toState: string; actorKind: string; actorRef: string; reasonCode: string; at: string }>;
+export type StaffEvidenceRow = Readonly<{ evidenceId: string; eventSeq: number; kind: string; visibility: string; body: string | null; sha256: string | null; addedByKind: string; addedByRef: string; at: string }>;
+export type StaffNoticeRow = Readonly<{
+  noticeId: string; eventSeq: number; templateKey: string; templateVersion: number; noticeClass: string | null; heldUnits: number | null; settledUnits: number | null; releasedUnits: number | null;
+  enqueuedByKind: string; createdAt: string; deliveryState: string; attempts: readonly Readonly<{ attemptNo: number; state: string; reasonCode: string; at: string }>[];
+}>;
+export type StaffRemedyDecisionRow = Readonly<{
+  remedyDecisionId: string; remedyKind: string; status: string; originalPackageId: string; originalFinalVersionId: string; noticePlanId: string; consentId: string | null; creditUnits: number | null;
+  orderLineId: string | null; refundMinorUnits: number | null; refundCurrency: string | null; replacementSourceVersionId: string | null; replacementSourceSha256: string | null; policyVersion: string; termsVersion: string; authorizedAt: string;
+}>;
+type Actor = Readonly<{ actorProfileId: string; storefrontId: string; correlationId: string }>;
+type CaseActor = Actor & Readonly<{ caseId: string }>;
+type Page<C> = Readonly<{ limit: number; after?: C | undefined }>;
+export type RemedyPayload =
+  | Readonly<{ remedyKind: "credit_adjustment"; creditUnits: number }>
+  | Readonly<{ remedyKind: "monetary_refund"; medusaOrderLineId: string; refundAmountMinorUnits: number; refundCurrency: string }>
+  | Readonly<{ remedyKind: "replacement_service"; replacementSourceVersionId: string; replacementSourceSha256: string }>;
+export interface SupportStaffPort {
+  inbox(input: Actor & Readonly<{ state: SupportCaseStateV1 | null; assigneeProfileId: string | null; page: Page<Readonly<{ createdAt: string; caseId: string }>> }>): Promise<StaffOk<{ items: readonly StaffInboxRow[]; next: Readonly<{ createdAt: string; caseId: string }> | null }> | StaffFailure>;
+  readCase(input: CaseActor & Readonly<{ includeEvidence: boolean }>): Promise<StaffOk<{ detail: Readonly<{ case: StaffCaseRow; events: readonly StaffEventRow[]; evidence: readonly StaffEvidenceRow[] | null }> }> | StaffFailure>;
+  assign(input: CaseActor & Readonly<{ assigneeProfileId: string; expectedRevision: number; commandKey: string }>): Promise<CaseCommandOutcome>;
+  transition(input: CaseActor & Readonly<{ toState: SupportCaseStateV1; expectedRevision: number; reasonCode: string; commandKey: string }>): Promise<CaseCommandOutcome>;
+  addNote(input: CaseActor & Readonly<{ kind: "staff_note"; body: string; commandKey: string }>, limits: Readonly<{ messageMaxChars?: number | undefined; attachmentMax?: number | undefined }>): Promise<CaseCommandOutcome>;
+  notices(input: CaseActor): Promise<StaffOk<{ items: readonly StaffNoticeRow[] }> | StaffFailure>;
+  readRemedy(input: CaseActor): Promise<StaffOk<{ remedy: Readonly<{ caseId: string; caseState: string; caseRevision: number; termsInForce: boolean; decision: StaffRemedyDecisionRow | null; dryRuns: readonly Readonly<{ dryRunId: string; intendedEffect: string; recordedAt: string }>[] }> }> | StaffFailure>;
+  authorizeRemedy(input: CaseActor & Readonly<{
+    remedyDecisionId: string; idempotencyScope: string; idempotencyKey: string; expectedRevision: number; originalPackageId: string; originalFinalVersionId: string; customerNoticePlanId: string;
+    customerConsentId: string | null; remedy: RemedyPayload; stepUpAt: string | null;
+  }>): Promise<StaffOk<{ caseId: string; remedyDecisionId: string; remedyKind: string; status: string; replayed: boolean }> | StaffFailure>;
+  dryRunRemedy(input: CaseActor & Readonly<{ remedyDecisionId: string; commandKey: string; stepUpAt: string | null }>): Promise<StaffOk<{ caseId: string; remedyDecisionId: string; dryRunId: string; intendedEffect: string; replayed: boolean }> | StaffFailure>;
+  decideQuarantine(input: CaseActor & Readonly<{ outcome: QuarantineReleaseOutcomeV1; reasonCode: string; expectedRevision: number; commandKey: string; stepUpAt: string | null }>): Promise<StaffOk<{ caseId: string; state: string; revision: number; decisionId: string; outcome: string; replayed: boolean }> | StaffFailure>;
+}
+/** The step-up marker of the verified session (ISO time of the last fresh authentication), or null. No source exists in M1b yet, so the runtime passes none and every step-up permission is denied by the database. */
+export interface SupportStepUpPort { current(sessionSecret: string): Promise<string | null> }
+
+export type SupportRateOperation = "CASE_OPEN" | "CASE_READ" | "STAFF_READ" | "STAFF_WRITE";
 export type RatePolicy = Readonly<{ windowSeconds: number; max: number }>;
 /** A shared, database-clock limiter: true admits the request, false refuses it. Any failure is a throw, which closes the route. */
 export interface SupportLimiterPort {
@@ -88,13 +135,13 @@ export type SupportHttpConfig = Readonly<{
   rates: Readonly<Partial<Record<SupportRateOperation, RatePolicy>>>;
   evidenceLimits: Readonly<{ messageMaxChars?: number | undefined; attachmentMax?: number | undefined }>;
 }>;
-export type SupportHttpDeps = Readonly<{ sessions: SupportSessionPort; cases: SupportCasesPort | null; limiter: SupportLimiterPort | null }>;
+export type SupportHttpDeps = Readonly<{ sessions: SupportSessionPort; cases: SupportCasesPort | null; limiter: SupportLimiterPort | null; staff?: SupportStaffPort | null; stepUp?: SupportStepUpPort | null }>;
 
 const baseHeaders = () => new Headers({ "cache-control": "private, no-store, max-age=0", pragma: "no-cache", vary: "Cookie", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" });
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: baseHeaders() });
-const errorBody = (code: SupportHttpErrorCode, correlationId: string) => {
+const errorBody = (code: SupportHttpErrorCode, correlationId: string, detail: SupportHttpError["detail"] = {}) => {
   const [, message, retryable] = statuses[code];
-  return { error: { code: `SUPPORT_${code}`, message, retryable, correlationId } };
+  return { error: { code: `SUPPORT_${code}`, message, retryable, correlationId, ...(detail.reason === undefined ? {} : { reason: detail.reason }), ...(detail.currentRevision === undefined ? {} : { currentRevision: detail.currentRevision }) } };
 };
 
 function cookie(request: Request, name: string): string | null {
@@ -143,6 +190,41 @@ function strictBody(value: unknown, required: Readonly<Record<string, Rule>>, op
 }
 const matches = (pattern: RegExp): Rule => value => pattern.test(value);
 
+const STEP_UP_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/;
+const REASON = /^[a-z][a-z0-9_]{0,63}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+const INT4_MAX = 2_147_483_647;
+/** Fixed library codes a staff caller may see as the reason a command was refused. Anything else is a plain 503. */
+const STAFF_REFUSALS: ReadonlySet<string> = new Set([
+  "ILLEGAL_TRANSITION", "NOT_REMEDY_PENDING", "NOT_REMEDIABLE_CASE", "PACKAGE_MISMATCH", "REMEDY_EXISTS", "TERMS_NOT_APPROVED", "KIND_NOT_ALLOWED", "CONSENT_REQUIRED", "NO_REMEDY",
+  "NOT_QUARANTINE_CASE", "NOT_QUARANTINED", "CONFIRMED_THREAT", "ALREADY_DECIDED", "RELEASE_NOT_PERMITTED", "TEMPLATE_MISMATCH",
+  "INVALID_ASSIGNEE", "ALREADY_ASSIGNED", "USE_ASSIGN", "USE_RECONCILIATION",
+]);
+
+type Field =
+  | Readonly<{ kind: "string"; rule: Rule; optional?: boolean; nullable?: boolean }>
+  | Readonly<{ kind: "int"; max: number }>;
+/** A strict typed body: exactly the listed keys, no extras, no prototype tricks; a string must pass its rule, an int must be a safe integer in 1..max. Optional keys may be absent; nullable ones may be null. */
+function typedBody(value: unknown, spec: Readonly<Record<string, Field>>): Record<string, string | number | null> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new SupportHttpError("INVALID_REQUEST");
+  const record = value as Record<string, unknown>, out: Record<string, string | number | null> = Object.create(null);
+  for (const key of Object.keys(record)) if (!Object.hasOwn(spec, key)) throw new SupportHttpError("INVALID_REQUEST");
+  for (const [key, field] of Object.entries(spec)) {
+    if (!Object.hasOwn(record, key)) { if (field.kind === "string" && (field.optional || field.nullable)) { out[key] = null; continue; } throw new SupportHttpError("INVALID_REQUEST"); }
+    const item = record[key];
+    if (field.kind === "int") {
+      if (typeof item !== "number" || !Number.isSafeInteger(item) || item < 1 || item > field.max) throw new SupportHttpError("INVALID_REQUEST");
+      out[key] = item;
+    } else if (item === null && field.nullable) out[key] = null;
+    else if (typeof item === "string" && field.rule(item)) out[key] = item;
+    else throw new SupportHttpError("INVALID_REQUEST");
+  }
+  return out;
+}
+const uuidRule: Rule = value => UUID.test(value);
+const sRule = (pattern: RegExp): Field => ({ kind: "string", rule: matches(pattern) });
+const revision: Field = { kind: "int", max: INT4_MAX };
+
 /** Opaque page cursor: base64url of `<instant>|<id>`. A cursor that is not exactly that is INVALID_REQUEST (never a different page). */
 export function encodeCursor(first: string, id: string): string { return Buffer.from(`${first}|${id}`, "utf8").toString("base64url"); }
 export function decodeCursor(raw: string): { first: string; id: string } {
@@ -164,6 +246,25 @@ function noticeView(row: CustomerNoticeRow) {
     rendered: row.rendered === null ? null : { title: row.rendered.title, body: row.rendered.body, brandName: row.rendered.brandName, legalEntityLine: row.rendered.legalEntityLine, text: row.rendered.text },
   };
 }
+
+
+/** Staff allow-lists, rebuilt field by field. A reference to private storage, a command key, a grant or audit id and any provider field never pass. */
+const staffCase = (c: StaffCaseRow) => ({
+  caseId: c.caseId, ownerProfileId: c.ownerProfileId, storefrontId: c.storefrontId, kind: c.kind, state: c.state, revision: c.revision, subjectRef: c.subjectRef, projectId: c.projectId, packageId: c.packageId,
+  sourceKind: c.sourceKind, sourceRef: c.sourceRef, previousCaseId: c.previousCaseId, assigneeProfileId: c.assigneeProfileId, createdAt: c.createdAt, updatedAt: c.updatedAt,
+});
+const staffInboxItem = (c: StaffInboxRow) => ({ caseId: c.caseId, kind: c.kind, state: c.state, revision: c.revision, assigneeProfileId: c.assigneeProfileId, createdAt: c.createdAt, updatedAt: c.updatedAt });
+const staffEvent = (e: StaffEventRow) => ({ seq: e.seq, eventKind: e.eventKind, fromState: e.fromState, toState: e.toState, actorKind: e.actorKind, actorRef: e.actorKind === "staff" ? null : e.actorRef, reasonCode: e.reasonCode, at: e.at });
+const staffEvidence = (e: StaffEvidenceRow) => ({ evidenceId: e.evidenceId, eventSeq: e.eventSeq, kind: e.kind, visibility: e.visibility, body: e.body, sha256: e.sha256, addedByKind: e.addedByKind, addedByRef: e.addedByKind === "staff" ? null : e.addedByRef, at: e.at });
+const staffNotice = (n: StaffNoticeRow) => ({
+  noticeId: n.noticeId, eventSeq: n.eventSeq, templateKey: n.templateKey, templateVersion: n.templateVersion, noticeClass: n.noticeClass, heldUnits: n.heldUnits, settledUnits: n.settledUnits, releasedUnits: n.releasedUnits,
+  enqueuedByKind: n.enqueuedByKind, createdAt: n.createdAt, deliveryState: n.deliveryState, attempts: n.attempts.map(a => ({ attemptNo: a.attemptNo, state: a.state, reasonCode: a.reasonCode, at: a.at })),
+});
+const staffDecision = (d: StaffRemedyDecisionRow) => ({
+  remedyDecisionId: d.remedyDecisionId, remedyKind: d.remedyKind, status: d.status, originalPackageId: d.originalPackageId, originalFinalVersionId: d.originalFinalVersionId, noticePlanId: d.noticePlanId, consentId: d.consentId,
+  creditUnits: d.creditUnits, orderLineId: d.orderLineId, refundMinorUnits: d.refundMinorUnits, refundCurrency: d.refundCurrency, replacementSourceVersionId: d.replacementSourceVersionId,
+  replacementSourceSha256: d.replacementSourceSha256, policyVersion: d.policyVersion, termsVersion: d.termsVersion, authorizedAt: d.authorizedAt,
+});
 
 /** A library code to the fixed HTTP code. Anything not listed (including DENIED, which a customer command never answers) is UNAVAILABLE. */
 function fromCode(code: string): SupportHttpError {
@@ -188,7 +289,7 @@ export function supportHttpHandlers(config: SupportHttpConfig, deps?: SupportHtt
     if (!supplied || !stored || !opaque.test(supplied) || !opaque.test(stored) || supplied.length !== stored.length || !timingSafeEqual(Buffer.from(supplied), Buffer.from(stored))) throw new SupportHttpError("FORBIDDEN");
   }
   /** Gate, then (for a mutation) origin and CSRF, then the session owner. Guests never reach support. */
-  async function owner(request: Request, mutating: boolean): Promise<string> {
+  async function identity(request: Request, mutating: boolean): Promise<{ userId: string; session: string }> {
     if (!cfg.gateOpen || !deps) throw new SupportHttpError("DISABLED");
     if (mutating) guardMutation(request);
     const session = cookie(request, compositionCookies.session);
@@ -199,8 +300,9 @@ export function supportHttpHandlers(config: SupportHttpConfig, deps?: SupportHtt
       throw new SupportHttpError((error as { code?: unknown } | null)?.code === "unavailable" ? "UNAVAILABLE" : "AUTH_REQUIRED");
     }
     if (!UUID.test(userId)) throw new SupportHttpError("UNAVAILABLE");
-    return userId;
+    return { userId, session };
   }
+  const owner = async (request: Request, mutating: boolean): Promise<string> => (await identity(request, mutating)).userId;
   function configured<T>(value: T | null | undefined): T {
     if (value === null || value === undefined) throw new SupportHttpError("NOT_CONFIGURED");
     return value;
@@ -238,12 +340,63 @@ export function supportHttpHandlers(config: SupportHttpConfig, deps?: SupportHtt
     return { limit, after: params.get("after"), params };
   }
   const fromFailure = (error: unknown): SupportHttpError => (error instanceof SupportHttpError ? error : new SupportHttpError("UNAVAILABLE"));
-  function wrapped(handler: (request: Request, params: Record<string, string>) => Promise<Response>) {
+  function wrapped(handler: (request: Request, params: Record<string, string>, correlationId: string) => Promise<Response>) {
     return async (request: Request, params: Record<string, string> = {}): Promise<Response> => {
-      try { return await handler(request, params); }
-      catch (error) { const failure = fromFailure(error); return json(errorBody(failure.code, randomUUID()), statuses[failure.code][0]); }
+      const correlationId = randomUUID();
+      try { return await handler(request, params, correlationId); }
+      catch (error) {
+        const failure = fromFailure(error);
+        // Operability without leakage: a fixed code and the correlation id only (the same id is in the database audit row), never the error object.
+        if (failure.code === "UNAVAILABLE") console.error(JSON.stringify({ event: "support_route_unavailable", correlationId }));
+        return json(errorBody(failure.code, correlationId, failure.detail), statuses[failure.code][0]);
+      }
     };
   }
+
+  // ---- staff (SA10b) -----------------------------------------------------------------------------------------------------------------------------------------
+  /** The actor is ONLY the verified session profile. Authority is the database's: a caller with no grant gets DENIED (403) from the first staff function, audited there. */
+  async function staffActor(request: Request, mutating: boolean, rate: "STAFF_READ" | "STAFF_WRITE", correlationId: string) {
+    // A staff read writes an audit row, and the session cookie is SameSite=Lax, so a hostile page could force one by navigation. Refuse a cross-site or prefetch read before the session is read.
+    if (!mutating && cfg.gateOpen) {
+      const site = request.headers.get("sec-fetch-site"), purpose = `${request.headers.get("sec-purpose") ?? ""} ${request.headers.get("purpose") ?? ""}`;
+      if ((site !== null && site !== "same-origin" && site !== "none") || /prefetch|prerender/i.test(purpose)) throw new SupportHttpError("FORBIDDEN");
+    }
+    const { userId, session } = await identity(request, mutating);
+    const port = configured(deps!.staff);
+    await admit(rate, userId);
+    return { port, session, base: { actorProfileId: userId, storefrontId: cfg.storefrontId, correlationId } as const };
+  }
+  async function stepUpAt(session: string): Promise<string | null> {
+    const port = deps!.stepUp;
+    if (!port) return null;
+    let value: string | null;
+    try { value = await port.current(session); } catch { throw new SupportHttpError("UNAVAILABLE"); }
+    return value !== null && STEP_UP_AT.test(value) && !Number.isNaN(Date.parse(value)) ? value : null;
+  }
+  const staffQuery = (request: Request, allowed: readonly string[]) => {
+    const params = new URL(request.url).searchParams;
+    for (const key of params.keys()) if (!allowed.includes(key) || params.getAll(key).length !== 1) throw new SupportHttpError("INVALID_REQUEST");
+    return params;
+  };
+  /** A staff command result: every refusal is a fixed code. Staff may see which rule refused (a fixed library code), never a message from the database. */
+  function staffFail(code: string, currentRevision?: number): SupportHttpError {
+    switch (code) {
+      case "DENIED": return new SupportHttpError("FORBIDDEN");
+      case "NOT_FOUND": case "REMEDY_NOT_FOUND": case "ASSET_NOT_FOUND": return new SupportHttpError("NOT_FOUND");
+      case "INVALID_REQUEST": return new SupportHttpError("INVALID_REQUEST");
+      case "IDEMPOTENCY_CONFLICT": return new SupportHttpError("IDEMPOTENCY_CONFLICT");
+      case "CASE_CLOSED": return new SupportHttpError("CASE_CLOSED");
+      case "LIMITS_UNSET": return new SupportHttpError("NOT_CONFIGURED");
+      case "LIMIT_EXCEEDED": return new SupportHttpError("LIMIT_EXCEEDED");
+      case "STALE_REVISION": return new SupportHttpError("CONFLICT", currentRevision === undefined ? {} : { currentRevision });
+      default: return STAFF_REFUSALS.has(code) ? new SupportHttpError("REFUSED", { reason: code }) : new SupportHttpError("UNAVAILABLE");
+    }
+  }
+  function staffOk<T extends { ok: boolean }>(result: T): Extract<T, { ok: true }> {
+    if (!result.ok) { const failure = result as unknown as StaffFailure; throw staffFail(failure.code, failure.currentRevision); }
+    return result as Extract<T, { ok: true }>;
+  }
+  const command = (result: Extract<CaseCommandOutcome, { ok: true }>) => ({ caseId: result.caseId, state: result.state, revision: result.revision, replayed: result.replayed });
 
   return Object.freeze({
     /**
@@ -309,6 +462,115 @@ export function supportHttpHandlers(config: SupportHttpConfig, deps?: SupportHtt
       const listed = await cases.listNotices(ownerProfileId, { limit: page.limit, after, caseId: caseId ?? undefined });
       if (!listed.ok) throw fromCode(listed.code);
       return json({ notices: listed.items.map(noticeView), next: listed.next === null ? null : encodeCursor(listed.next.createdAt, listed.next.noticeId) });
+    }),
+
+    // ---- staff routes (SA10b): /api/v1/support/staff/** -------------------------------------------------------------------------------------------------------
+    /** GET /staff/cases?limit&after&state&assignee: the deploy's brand queue. The database checks `case:read` for this storefront on every call. */
+    staffInbox: wrapped(async (request, _params, correlationId) => {
+      const { port, base } = await staffActor(request, false, "STAFF_READ", correlationId);
+      const page = pageQuery(request, ["limit", "after", "state", "assignee"]);
+      const stateRaw = page.params.get("state"), assigneeRaw = page.params.get("assignee");
+      const state = stateRaw === null ? null : SupportCaseStateV1Schema.safeParse(stateRaw);
+      if (state !== null && !state.success) throw new SupportHttpError("INVALID_REQUEST");
+      if (assigneeRaw !== null && !UUID.test(assigneeRaw)) throw new SupportHttpError("INVALID_REQUEST");
+      const after = page.after === null ? undefined : (() => { const c = decodeCursor(page.after); return { createdAt: c.first, caseId: c.id }; })();
+      const result = staffOk(await port.inbox({ ...base, state: state === null ? null : state.data, assigneeProfileId: assigneeRaw, page: { limit: page.limit, after } }));
+      return json({ cases: result.items.map(staffInboxItem), next: result.next === null ? null : encodeCursor(result.next.createdAt, result.next.caseId) });
+    }),
+    /** GET /staff/cases/:caseId?evidence=true: the case and its events; evidence rows only with `evidence=true` (the database then needs `case:read_evidence` and audits it as its own read). */
+    staffReadCase: wrapped(async (request, params, correlationId) => {
+      const { port, base } = await staffActor(request, false, "STAFF_READ", correlationId);
+      const caseId = pathId(params, "caseId"), query = staffQuery(request, ["evidence"]), flag = query.get("evidence");
+      if (flag !== null && flag !== "true" && flag !== "false") throw new SupportHttpError("INVALID_REQUEST");
+      const result = staffOk(await port.readCase({ ...base, caseId, includeEvidence: flag === "true" }));
+      if (result.detail.case.caseId !== caseId) throw new SupportHttpError("UNAVAILABLE");
+      return json({ case: staffCase(result.detail.case), events: result.detail.events.map(staffEvent), evidence: result.detail.evidence === null ? null : result.detail.evidence.map(staffEvidence) });
+    }),
+    /** POST /staff/cases/:caseId/assign `{ assigneeProfileId, expectedRevision }` + Idempotency-Key. The database needs `case:assign` and a current `case:read` grant for the assignee. */
+    staffAssign: wrapped(async (request, params, correlationId) => {
+      const { port, base } = await staffActor(request, true, "STAFF_WRITE", correlationId);
+      const caseId = pathId(params, "caseId"), commandKey = idempotencyKey(request);
+      const input = typedBody(await body(request), { assigneeProfileId: { kind: "string", rule: uuidRule }, expectedRevision: revision });
+      const result = staffOk(await port.assign({ ...base, caseId, assigneeProfileId: input.assigneeProfileId as string, expectedRevision: input.expectedRevision as number, commandKey }));
+      return json({ case: command(result) }, result.replayed ? 200 : 201);
+    }),
+    /** POST /staff/cases/:caseId/transition `{ toState, reasonCode, expectedRevision }` + Idempotency-Key. Routing, decide and close are the database's graph and grants (`assigned` only through assign). */
+    staffTransition: wrapped(async (request, params, correlationId) => {
+      const { port, base } = await staffActor(request, true, "STAFF_WRITE", correlationId);
+      const caseId = pathId(params, "caseId"), commandKey = idempotencyKey(request);
+      const input = typedBody(await body(request), { toState: { kind: "string", rule: value => SupportCaseStateV1Schema.safeParse(value).success }, reasonCode: sRule(REASON), expectedRevision: revision });
+      const result = staffOk(await port.transition({ ...base, caseId, toState: input.toState as SupportCaseStateV1, reasonCode: input.reasonCode as string, expectedRevision: input.expectedRevision as number, commandKey }));
+      return json({ case: command(result) }, result.replayed ? 200 : 201);
+    }),
+    /** POST /staff/cases/:caseId/notes `{ kind: "staff_note", body }` + Idempotency-Key. Internal only; the length limit is the founder's (unset refuses). References to private storage are not accepted here. */
+    staffAddNote: wrapped(async (request, params, correlationId) => {
+      const { port, base } = await staffActor(request, true, "STAFF_WRITE", correlationId);
+      const caseId = pathId(params, "caseId"), commandKey = idempotencyKey(request);
+      const input = typedBody(await body(request), { kind: { kind: "string", rule: value => value === "staff_note" }, body: { kind: "string", rule: value => value.length >= 1 } });
+      const result = staffOk(await port.addNote({ ...base, caseId, kind: "staff_note", body: input.body as string, commandKey }, cfg.evidenceLimits));
+      return json({ case: command(result) }, result.replayed ? 200 : 201);
+    }),
+    /** GET /staff/cases/:caseId/notices: delivery metadata of the case's notices. No recipient and no rendered text. */
+    staffNotices: wrapped(async (request, params, correlationId) => {
+      const { port, base } = await staffActor(request, false, "STAFF_READ", correlationId);
+      const caseId = pathId(params, "caseId");
+      staffQuery(request, []);
+      const result = staffOk(await port.notices({ ...base, caseId }));
+      return json({ notices: result.items.map(staffNotice) });
+    }),
+    /** GET /staff/cases/:caseId/remedy: the recorded remedy decision and its dry runs (needs `case:read_evidence`; audited). */
+    staffReadRemedy: wrapped(async (request, params, correlationId) => {
+      const { port, base } = await staffActor(request, false, "STAFF_READ", correlationId);
+      const caseId = pathId(params, "caseId");
+      staffQuery(request, []);
+      const result = staffOk(await port.readRemedy({ ...base, caseId }));
+      const r = result.remedy;
+      return json({ remedy: { caseId: r.caseId, caseState: r.caseState, caseRevision: r.caseRevision, termsInForce: r.termsInForce, decision: r.decision === null ? null : staffDecision(r.decision),
+        dryRuns: r.dryRuns.map(d => ({ dryRunId: d.dryRunId, intendedEffect: d.intendedEffect, recordedAt: d.recordedAt })) } });
+    }),
+    /**
+     * POST /staff/cases/:caseId/remedy: authorize ONE remedy decision. The body names the kind and exactly that kind's fields; the caller supplies `remedyDecisionId` (a replay with the same
+     * Idempotency-Key must carry the same id). Step-up comes from the session (none exists yet, so the database denies until M1b supplies one). Terms and policy versions are unset today:
+     * the database answers TERMS_NOT_APPROVED. Nothing here executes a remedy.
+     */
+    staffAuthorizeRemedy: wrapped(async (request, params, correlationId) => {
+      const { port, session, base } = await staffActor(request, true, "STAFF_WRITE", correlationId);
+      const caseId = pathId(params, "caseId"), key = idempotencyKey(request);
+      const raw = await body(request);
+      const kind = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>).remedyKind : undefined;
+      const common: Record<string, Field> = {
+        remedyKind: sRule(/^(credit_adjustment|monetary_refund|replacement_service)$/), remedyDecisionId: { kind: "string", rule: uuidRule }, expectedRevision: revision,
+        originalPackageId: sRule(REF), originalFinalVersionId: sRule(REF), customerNoticePlanId: sRule(REF), customerConsentId: { kind: "string", rule: matches(REF), nullable: true },
+      };
+      const kindFields: Record<string, Field> = kind === "credit_adjustment" ? { creditUnits: { kind: "int", max: INT4_MAX } }
+        : kind === "monetary_refund" ? { medusaOrderLineId: sRule(REF), refundAmountMinorUnits: { kind: "int", max: Number.MAX_SAFE_INTEGER }, refundCurrency: sRule(/^[A-Z]{3}$/) }
+        : kind === "replacement_service" ? { replacementSourceVersionId: sRule(REF), replacementSourceSha256: sRule(SHA256) } : {};
+      const input = typedBody(raw, { ...common, ...kindFields });
+      const remedy: RemedyPayload = kind === "credit_adjustment" ? { remedyKind: "credit_adjustment", creditUnits: input.creditUnits as number }
+        : kind === "monetary_refund" ? { remedyKind: "monetary_refund", medusaOrderLineId: input.medusaOrderLineId as string, refundAmountMinorUnits: input.refundAmountMinorUnits as number, refundCurrency: input.refundCurrency as string }
+        : { remedyKind: "replacement_service", replacementSourceVersionId: input.replacementSourceVersionId as string, replacementSourceSha256: input.replacementSourceSha256 as string };
+      const result = staffOk(await port.authorizeRemedy({
+        ...base, caseId, remedyDecisionId: input.remedyDecisionId as string, idempotencyScope: `support-staff:remedy:${caseId}`, idempotencyKey: key, expectedRevision: input.expectedRevision as number,
+        originalPackageId: input.originalPackageId as string, originalFinalVersionId: input.originalFinalVersionId as string, customerNoticePlanId: input.customerNoticePlanId as string,
+        customerConsentId: input.customerConsentId as string | null, remedy, stepUpAt: await stepUpAt(session),
+      }));
+      return json({ remedy: { caseId: result.caseId, remedyDecisionId: result.remedyDecisionId, remedyKind: result.remedyKind, status: result.status, replayed: result.replayed } }, result.replayed ? 200 : 201);
+    }),
+    /** POST /staff/cases/:caseId/remedy/dry-run `{ remedyDecisionId }` + Idempotency-Key: records the effect a live executor WOULD have. Changes no ledger, entitlement, package or Medusa state. */
+    staffDryRunRemedy: wrapped(async (request, params, correlationId) => {
+      const { port, session, base } = await staffActor(request, true, "STAFF_WRITE", correlationId);
+      const caseId = pathId(params, "caseId"), commandKey = idempotencyKey(request);
+      const input = typedBody(await body(request), { remedyDecisionId: { kind: "string", rule: uuidRule } });
+      const result = staffOk(await port.dryRunRemedy({ ...base, caseId, remedyDecisionId: input.remedyDecisionId as string, commandKey, stepUpAt: await stepUpAt(session) }));
+      return json({ dryRun: { caseId: result.caseId, remedyDecisionId: result.remedyDecisionId, dryRunId: result.dryRunId, intendedEffect: result.intendedEffect, replayed: result.replayed } }, result.replayed ? 200 : 201);
+    }),
+    /** POST /staff/cases/:caseId/quarantine-decision `{ outcome, reasonCode, expectedRevision }` + Idempotency-Key: one human decision per quarantine case (step-up required). */
+    staffDecideQuarantine: wrapped(async (request, params, correlationId) => {
+      const { port, session, base } = await staffActor(request, true, "STAFF_WRITE", correlationId);
+      const caseId = pathId(params, "caseId"), commandKey = idempotencyKey(request);
+      const input = typedBody(await body(request), { outcome: { kind: "string", rule: value => QuarantineReleaseOutcomeV1Schema.safeParse(value).success }, reasonCode: sRule(REASON), expectedRevision: revision });
+      const result = staffOk(await port.decideQuarantine({ ...base, caseId, outcome: input.outcome as QuarantineReleaseOutcomeV1, reasonCode: input.reasonCode as string, expectedRevision: input.expectedRevision as number, commandKey, stepUpAt: await stepUpAt(session) }));
+      return json({ decision: { caseId: result.caseId, state: result.state, revision: result.revision, decisionId: result.decisionId, outcome: result.outcome, replayed: result.replayed } }, result.replayed ? 200 : 201);
     }),
   });
 }
