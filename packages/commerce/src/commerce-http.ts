@@ -37,7 +37,7 @@ export type CommerceHttpErrorCode =
   | "DISABLED" | "NOT_CONFIGURED" | "AUTH_REQUIRED" | "FORBIDDEN" | "INVALID_REQUEST" | "PAYLOAD_TOO_LARGE" | "RATE_LIMITED"
   | "IDEMPOTENCY_CONFLICT" | "IDEMPOTENCY_IN_PROGRESS" | "NOT_FOUND" | "QUOTE_EXPIRED" | "QUOTE_STALE" | "QUOTE_REJECTED"
   | "COMPOSITION_INVALID" | "PRINT_PROFILE_UNAPPROVED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE"
-  | "STEP_REFUSED" | "REAUTH_REQUIRED" | "UNAVAILABLE";
+  | "STEP_REFUSED" | "REAUTH_REQUIRED" | "COMMERCE_SETUP_REQUIRED" | "UNAVAILABLE";
 export class CommerceHttpError extends Error {
   constructor(readonly code: CommerceHttpErrorCode) { super(code); this.name = "CommerceHttpError"; }
 }
@@ -62,6 +62,7 @@ const statuses: Readonly<Record<CommerceHttpErrorCode, readonly [number, string,
   CART_NOT_COMPLETABLE: [422, "This cart cannot be checked out. Review it and try again.", false],
   STEP_REFUSED: [422, "The store refused this change.", false],
   REAUTH_REQUIRED: [401, "Sign in again to continue.", false],
+  COMMERCE_SETUP_REQUIRED: [409, "Finish setting up your account to check out.", false],
   UNAVAILABLE: [503, "Checkout is temporarily unavailable.", true],
 });
 
@@ -88,7 +89,7 @@ export type ShippingInput = Readonly<{
   province?: string; postalCode: string; countryCode: string; phone?: string;
 }>;
 /** Fixed outcome codes a bridge call may raise; anything else is UNAVAILABLE. */
-export type CommerceBridgeErrorCode = "NOT_FOUND" | "QUOTE_REJECTED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE" | "STEP_REFUSED" | "REAUTH_REQUIRED" | "UNAVAILABLE";
+export type CommerceBridgeErrorCode = "NOT_FOUND" | "QUOTE_REJECTED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE" | "STEP_REFUSED" | "REAUTH_REQUIRED" | "COMMERCE_SETUP_REQUIRED" | "UNAVAILABLE";
 export class CommerceBridgeError extends Error {
   constructor(readonly code: CommerceBridgeErrorCode) { super(code); this.name = "CommerceBridgeError"; }
 }
@@ -282,7 +283,7 @@ export function commerceHttpHandlers(config: CommerceHttpConfig, deps?: Commerce
     try { result = await work(); }
     catch (error) {
       const failure = fromBridge(error), status = statuses[failure.code][0];
-      if (failure.code === "REAUTH_REQUIRED" || failure.code === "NOT_CONFIGURED") await store.abandon({ token: begun.token });
+      if (failure.code === "REAUTH_REQUIRED" || failure.code === "COMMERCE_SETUP_REQUIRED" || failure.code === "NOT_CONFIGURED") await store.abandon({ token: begun.token });
       else if (status < 500) await store.finish({ token: begun.token, status, body: errorBody(failure.code, randomUUID()) });
       throw failure;
     }
