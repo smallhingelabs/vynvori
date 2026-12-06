@@ -576,3 +576,21 @@ Root split P5b on 2026-12-06 (18:34Z). P5b-1 is the payment states (PR #174). P5
 A cart completes at most once, so the order it became answers an unclear attempt. While a sent attempt is kept, the payment step reads `GET /api/v1/commerce/carts/:id/order` (M4 S11c, owner-only, rate-limited as READ): once when a reload restores the attempt, and before each "check again" re-sends it. A 200 naming an `order_…` id is paid and drops the kept attempt; any other answer (`order: null`, a refusal, no answer) proves nothing and leaves the page on checking, after which "check again" re-sends the same request with the same key as before. The read is a GET with no CSRF token or idempotency key and never releases the attempt, so it cannot open a second payment.
 
 With the card form still open (`card_checking`), the intent decides and the order is not read first. If this tab's card was charged while the cart became an order through another tab's attempt (attempts are kept per tab), the order read would show paid and hide the extra charge; the checkout replay answers `charged_no_order` instead, and the orphaned intent is left to the P6 reconciliation pass. After a reload the card form is gone, the page is on "checking", and the order read does apply: in that cross-tab case it shows the placed order, and the extra intent is still found by P6. Not verified by a running hook test (the web tests render server-side only, where effects do not run); the ordering is pinned by a source test.
+
+## P8: Evidence, founder checklists and TCM patch briefs (docs)
+
+Coordinator go 2026-12-06 22:46Z: P8 without P7, as a docs PR. It adds three documents and changes no code, flag or acceptance row.
+- [Payments-Evidence.md](Payments-Evidence.md): what CI ran for P0 to P6 and P5b, with job and log-line citations, what did not run, and the proposed ACC effects. Rows that depend on P7 read `BLOCKED (TP-2)`.
+- [Payments-Sandbox-Checklists.md](Payments-Sandbox-Checklists.md): the founder's Stripe test-mode and relics development steps, with expected results and rollback.
+- [TCM-Patch-Briefs.md](TCM-Patch-Briefs.md): one brief per TP-1 to TP-8, as input for each patch's own council, grilling and plan.
+
+**The acceptance suite (second P8 PR, Root grant 2026-12-06 22:52Z).** It is harness section 13 rather than the plan's `apps/medusa/tests/payments-acceptance*` name. The files are `apps/medusa/tests/payments-surface/acceptance-probes.cjs`, `fake-stripe.cjs` and `fake-card-provider/`, and `tender-harness.mjs` gains `card: true`.
+- Both real providers run on two brands: `vynvori-stripe` with only its Stripe transport replaced by an in-process fake (test mode, no real key), and `ctokens` against the fake relics.
+- Nine `pay8.*` facts are recorded: card orders and ctokens orders per brand, completion replay is inert, an open card confirmation is not paid, card partial then full refund, ctokens partial refund, foreign-service webhook ignored, one clean reconcile pass, and no Stripe Customer for a card buyer (below).
+- Real Stripe and real relics stay `NOT_RUN` (the founder checklists), and buying ctokens stays `BLOCKED (TP-2)`.
+
+**Decided (found by the suite).** For a card session that names a Medusa customer, Medusa's stock Stripe base created a Stripe Customer (`createAccountHolder`). It sent the customer's email, and their name, phone and billing address when present, to the shared account.
+- The founder chose "Turn it off" on 2026-12-07.
+- The suite PR overrides `createAccountHolder`, `updateAccountHolder`, `deleteAccountHolder` and `listPaymentMethods` in `vynvori-stripe` to answer empty without a Stripe call. Medusa therefore keeps no account holder for the card provider.
+- `savePaymentMethod` and `deletePaymentMethod` refuse.
+- Card payments are unchanged: the PaymentIntent never named a Stripe customer.
