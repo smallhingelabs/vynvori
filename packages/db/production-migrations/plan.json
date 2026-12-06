@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "purpose": "vynvori-production",
+  "requires": ["vynvori_identity", "vynvori_composition"],
+  "journalSchema": "vynvori_production_migrations",
+  "migrations": [
+    { "file": "0001_production_jobs_intake.sql", "sha256": "89a7ba5b5298c3675a1fced237b7db8e3784cbeef51a024f936f041199b3ecca" }
+  ]
+}
