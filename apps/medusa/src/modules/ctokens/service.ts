@@ -21,7 +21,7 @@
 import { inspect } from "node:util";
 import { AbstractPaymentProvider, BigNumber, MedusaError, PaymentActions, PaymentSessionStatus } from "@medusajs/framework/utils";
 import { PAYMENT_BRAND_IDS, type PaymentBrandId } from "../../payments/config";
-import { RelicsClient, type RelicsClientConfig, type RelicsTransport } from "./relics-client";
+import { RelicsClient, relicsAuthorizationId, type RelicsClientConfig, type RelicsTransport } from "./relics-client";
 import type { RelicsClientError } from "./relics-errors";
 
 export const CTOKENS_IDENTIFIER = "ctokens";
@@ -192,7 +192,9 @@ class CtokensProviderService extends AbstractPaymentProvider<CtokensProviderOpti
     if (!held.ok) {
       if (held.error.kind === "unknown_outcome") {
         this.#finding("unknown_outcome", stored.sessionId, "authorize outcome unknown", held.error);
-        return done(PaymentSessionStatus.PENDING);
+        // The id relics derives from client id and merchant reference marks the session as having reached relics, so the
+        // P6 pass replays it (Medusa stores the session data of a pending authorize).
+        return done(PaymentSessionStatus.PENDING, { authorizationId: relicsAuthorizationId(this.#options.relics.clientId ?? "", stored.merchantReference) });
       }
       return done(PaymentSessionStatus.ERROR);
     }

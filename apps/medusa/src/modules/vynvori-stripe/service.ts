@@ -25,6 +25,7 @@ import { MedusaError, PaymentActions, PaymentSessionStatus } from "@medusajs/fra
 import StripeProviderService from "@medusajs/payment-stripe/dist/services/stripe-provider";
 import { getSmallestUnit } from "@medusajs/payment-stripe/dist/utils/get-smallest-unit";
 import { PAYMENT_BRAND_IDS, type PaymentBrandId } from "../../payments/config";
+import type { CardDisputeView, CardIntentView, Fetched, StripeReconcilePort } from "../../payments/reconcile";
 
 export const VYNVORI_STRIPE_IDENTIFIER = "vynvori-stripe";
 /** The data key every server-owned payment value lives under (contracts PAYMENT_DATA_KEY; pinned by a test). */
@@ -63,9 +64,33 @@ type StripeLike = {
     create(params: Data, options: { idempotencyKey?: string }): Promise<Data>;
     retrieve(id: string, params?: Data): Promise<Data>;
     cancel(id: string, params: undefined, options: { idempotencyKey?: string }): Promise<Data>;
+    search(params: Data): Promise<{ data: Data[]; has_more: boolean; next_page?: string | null }>;
   };
   refunds: { create(params: Data, options: { idempotencyKey?: string }): Promise<Data> };
+  disputes: { list(params: Data): Promise<{ data: Data[]; has_more: boolean }> };
 };
+
+const INTENT_ID = /^pi_[A-Za-z0-9]{1,255}$/;
+const PAGE_LIMIT = 100;
+
+/** The P6 view of one PaymentIntent: ids, states and minor amounts only, never a client secret or a card detail. */
+export function intentView(intent: Data): CardIntentView | null {
+  if (typeof intent.id !== "string" || !INTENT_ID.test(intent.id) || typeof intent.status !== "string" || typeof intent.currency !== "string") return null;
+  const metadata = isRecord(intent.metadata) ? intent.metadata : {};
+  const charge = isRecord(intent.latest_charge) ? intent.latest_charge : null;
+  const whole = (value: unknown) => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null);
+  const received = whole(intent.amount_received ?? 0);
+  // An unexpanded or missing charge has refunded nothing only when nothing was received.
+  const refunded = charge ? whole(charge.amount_refunded) : received === 0 ? 0 : null;
+  const created = whole(intent.created);
+  if (received === null || refunded === null || created === null) return null;
+  return {
+    id: intent.id, status: intent.status, currency: intent.currency.toLowerCase(),
+    service: typeof metadata.service === "string" ? metadata.service : null,
+    sessionId: typeof metadata.session_id === "string" && SESSION_ID.test(metadata.session_id) ? metadata.session_id : null,
+    receivedMinor: received, refundedMinor: refunded, createdAt: new Date(created * 1000),
+  };
+}
 
 function refuse(message: string): never {
   throw new MedusaError(MedusaError.Types.NOT_ALLOWED, message);
@@ -218,6 +243,64 @@ class VynvoriStripeProviderService extends StripeProviderService {
       throw new MedusaError(MedusaError.Types.UNEXPECTED_STATE, "Card compensation refund failed");
     }
     return { data: { ...data, vyn_compensation_refunded: true, [PAYMENT_DATA_KEY]: stored } };
+  }
+
+  /**
+   * Payments P6: the read calls of the reconciliation pass. Intents are searched by this deployment's service tag only (the tag
+   * pattern has no quote, so it cannot break out of the search string). One call per page, page count bounded by the caller; a
+   * failed call answers `{ ok: false }` and the pass reports itself partial. Nothing here writes to Stripe.
+   */
+  reconcilePort(): StripeReconcilePort {
+    const tag = this.vyn.serviceTag;
+    const client = this.client;
+    const unix = (at: Date) => Math.floor(at.getTime() / 1000);
+    return {
+      listServiceIntents: async (since, maxPages): Promise<Fetched<{ intents: CardIntentView[]; complete: boolean }>> => {
+        const intents: CardIntentView[] = [];
+        let page: string | undefined;
+        try {
+          for (let count = 0; count < maxPages; count++) {
+            const result = await client.paymentIntents.search({
+              query: `metadata['service']:'${tag}' AND created>=${unix(since)}`, limit: PAGE_LIMIT, expand: ["data.latest_charge"], ...(page ? { page } : {}),
+            });
+            for (const raw of result.data) {
+              const view = intentView(raw);
+              if (!view) return { ok: false };
+              if (view.service === tag) intents.push(view);
+            }
+            if (!result.has_more || !result.next_page) return { ok: true, value: { intents, complete: true } };
+            page = result.next_page;
+          }
+        } catch { return { ok: false }; }
+        return { ok: true, value: { intents, complete: false } };
+      },
+      retrieveIntent: async (id): Promise<Fetched<CardIntentView | null>> => {
+        if (!INTENT_ID.test(id)) return { ok: true, value: null };
+        try {
+          const view = intentView(await client.paymentIntents.retrieve(id, { expand: ["latest_charge"] }));
+          return view ? { ok: true, value: view } : { ok: false };
+        } catch (error) {
+          return (error as { statusCode?: unknown })?.statusCode === 404 ? { ok: true, value: null } : { ok: false };
+        }
+      },
+      listDisputes: async (since, maxPages): Promise<Fetched<{ disputes: CardDisputeView[]; complete: boolean }>> => {
+        const disputes: CardDisputeView[] = [];
+        let after: string | undefined;
+        try {
+          for (let count = 0; count < maxPages; count++) {
+            const result = await client.disputes.list({ created: { gte: unix(since) }, limit: PAGE_LIMIT, ...(after ? { starting_after: after } : {}) });
+            for (const raw of result.data) {
+              if (typeof raw.id !== "string" || typeof raw.status !== "string") return { ok: false };
+              if (typeof raw.payment_intent === "string") disputes.push({ paymentIntentId: raw.payment_intent, status: raw.status });
+            }
+            const last = result.data.at(-1);
+            if (!result.has_more || !last) return { ok: true, value: { disputes, complete: true } };
+            after = String(last.id);
+          }
+        } catch { return { ok: false }; }
+        return { ok: true, value: { disputes, complete: false } };
+      },
+    };
   }
 
   // biome-ignore lint/suspicious/noExplicitAny: Medusa's provider input types
