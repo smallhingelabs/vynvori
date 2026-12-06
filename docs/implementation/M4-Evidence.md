@@ -15,13 +15,15 @@ This record approves nothing and changes no flag. It does not edit the acceptanc
 | S4 | Quote core and service | #146 | merged 2026-12-06 08:09Z | 12/12 green |
 | S6 | Medusa personalization and boundary | #147 | merged 2026-12-06 09:09Z | 12/12 green |
 | S7 | BFF commerce routes, journal `0002` | #149 | merged 2026-12-06 10:23Z | 12/12 green |
-| (fix) | `insertQuote` race under concurrent identical create | #153 | open, assigned to the founder | 12/12 green on `a0ae25d` |
-| S8 | Order intake: commerce `0003`, production `0001` | #154 | open, assigned to the founder | 12/12 green on `df5ab55` |
-| S9 | Signed events and pull reconciler, commerce `0004` | not opened | ready locally. Opens from `main` after #154 merges (never stacked) | `PENDING` |
-| S10 | Refund, cancel, out of order | not opened | ready locally. Opens from `main` after S9 merges | `PENDING` |
-| S11 | Cart and sandbox checkout UI | #156 | open, assigned to the founder | `PENDING` at writing (browser chromium, firefox and webkit green on `1dae99c`) |
+| (fix) | `insertQuote` race under concurrent identical create | #153 | merged 2026-12-06 15:38Z | 12/12 green on `a0ae25d` |
+| S8 | Order intake: commerce `0003`, production `0001` | #154 | merged 2026-12-06 15:38Z | 12/12 green on `df5ab55` |
+| S9 | Signed events and pull reconciler, commerce `0004` | #159 | merged 2026-12-06 17:55Z | 12/12 green on `72ed6fc` ([db-integration](https://github.com/smallhingelabs/vynvori/actions/runs/47680188372/job/146179274790): `# pass 1336`, `# fail 0`, 11 S9 harness facts) |
+| S10 | Refund, cancel, out of order | #171 | merged 2026-12-06 19:14Z | 12/12 green on `c0f623a` ([db-integration](https://github.com/smallhingelabs/vynvori/actions/runs/47682511706/job/146186837781): `# pass 1380`, `# fail 0`, 7 reversal subtests). The last head `2982063` (main merged in) was green on every S10 job; its browser and brand jobs were red from main's #143 analytics script, fixed by #178 |
+| S11 | Cart and sandbox checkout UI | #156 | merged 2026-12-06 18:32Z | 12/12 green on `8ad85bd` |
+| S11b-1 | Delivery options for the owner's cart (ADR-0030 D15, added 2026-12-06 by Root) | #176 | merged 2026-12-06 19:14Z | see the PR |
+| S11c | Confirmed total at checkout, order by cart (added 2026-12-06 by Root) | #177 | open, assigned to the founder | `PENDING` |
 | S12 | Digital-export intake (optional) | none | **Parked** (section 3) | n/a |
-| S13 | This record, the founder checklists, `packages/db/tests/commerce-acceptance.test.ts` | this PR | opens after S10 merges | `PENDING` |
+| S13 | This record, the founder checklists, `packages/db/tests/commerce-acceptance.test.ts` | this PR | open, assigned to the founder | `PENDING` until this PR's CI runs |
 
 ## 2. What CI has executed so far
 
@@ -87,11 +89,12 @@ M4 is **not** proposed PASSED. Every sandbox gate stays closed. `commerce.sandbo
 | Any live or persistent sandbox (Medusa host, Neon, Vercel staging) | `NOT_RUN` | founder-only cloud work, checklist P1, P2 and P6 |
 | A human click-through of a sandbox order | `NOT_RUN` | needs P1 to P8 |
 | axe on the open-gate cart states in a browser | `NOT_RUN` | no server-backed open path exists (ruling QA). The states are covered by S11 component tests |
-| Medusa-side acceptance probes beyond S1, S6 and S9 harness facts | `NOT_RUN` | another harness section needs an append-only grant. The intake path is covered against PostgreSQL by S13 |
+| Medusa-side acceptance probes beyond the S1, S6, S9, S11b-1 and S11c harness facts | `NOT_RUN` | another harness section needs an append-only grant. The intake path is covered against PostgreSQL by S13 |
 | Real payment processor, tax, carriers, legal entity | n/a | explicitly out of M4 scope (plan section 8) |
 
 ## 6. Owed after merges (Root)
 
 - M1b fingerprint re-pin of `apps/medusa/src/auth/medusa-proof.ts`, `packages/commerce/src/medusa-proof-core.ts`, `packages/commerce/src/medusa-private.ts` and `packages/commerce/package.json`, after S9 merges.
 - Registry: commerce `0003` = S8 order intake (swapped with S7's `0002`), commerce `0004` = S9 reconcile cursor, production `0001` with lock 6 = S8, and S12 parked.
+- Root's #173 (merged 2026-12-06) carried a re-pin and records for #156 to #172. Whatever it did not cover stays owed: the re-pins after S11b-1 (#176) and S11c (#177) touch the same proof files plus `customer-access.ts`.
 - After the merges, update this record's `PENDING` rows with the CI job links of each merged head.
