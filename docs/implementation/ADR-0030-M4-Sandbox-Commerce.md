@@ -424,6 +424,21 @@ The user-bridge proof (`v1.`) and the service proof never cross: tests sign with
 
 **NOT_RUN in this step:** the database suites and section 8 of the harness count only in CI; every local Postgres result is feedback.
 
+## S11 addendum (cart and sandbox checkout UI, 2026-12-06)
+
+- **Gate closed (every deploy today).** `/cart` renders `CartPreview`, the original page body moved into `components/commerce/cart-preview.tsx`. A test pins the element-tree digest of the pre-S11 page per brand (vynvori, memeskins), and the new component matches both. `/checkout` calls `notFound()`. Both pages are `force-dynamic`, so a build never freezes the D14 gate and a runtime `FLAGS_KILL` still closes it. Two side effects follow and are recorded here. First, the open cart's stylesheet (`commerce.css`, loaded through `cart-styled.tsx`) joins the `/cart` route CSS. Second, Next 16 answers `notFound()` in a dynamic page with HTTP 404, noindex headers and meta, and the not-found boundary, but draws the branded 404 page on the client, as it already does for `/studio/fixtures/[screenId]`. `scripts/browser-commerce.mjs` checks both: the raw response (status, noindex, no checkout markup) and the hydrated page (heading, axe).
+- **Gate open.** `cartCapabilities(env)` is server-only and returns null while the gate is closed. When open, it reports `regionReady` and `priceReady` from the S7 configuration, `shippingReady: false` and `tenders: []`. No server source exists yet for delivery options or tenders. The payments plan's P5b supplies tenders as the generic `card | ctokens`, never a provider id. Every view comes from one pure `deriveCartState`. Precedence: placed order, then sign-in, unavailable, empty, region, price, expired quote, ready. A line price shows only in a ready bag and only for a live quote. Delivery, duties and taxes, and the total are always slots. Place order is `aria-disabled` with a stated reason in every state.
+- **Bag source.** The bag is held in `sessionStorage` (`vynvori.bag.v1`) and is untrusted. Each line is re-validated against `CommerceQuoteViewV1Schema` and the deploy's brand, de-duplicated, and capped at 50 lines. A stored order id is ignored. A placed order shows only from the server's answer to placing it, which a later step wires.
+- **No network call in S11.** The open cart makes no request. This removed the need for the smoke-script `fetch(` allowlist entry (coordinator grant b, unused). `scripts/browser-commerce.mjs` uses `node:http` for readiness and for the raw response.
+- **Gaps carried forward.**
+  - No proof-thumbnail endpoint exists for an owned frozen version. Each line shows the tee illustration and links to the approved proof's review page.
+  - No server-backed cart contents, delivery options or tenders exist yet, so checkout cannot complete.
+  - The open states are proved by component tests with synthetic state (ruling QA). Their axe check in a browser is NOT_RUN until a server-backed path exists.
+- **Reviews.**
+  - `react-reviewer` HIGH: a price showed in price-unavailable and expired states. Fixed. MEDIUM: an empty-bag flash before storage was read, a stale clock, and a tender choice not tied to the offer. All fixed: a busy page until the bag is read, a clock re-read on tab return and at the earliest expiry, and the choice counted only while offered. LOW: an unsafe-integer subtotal now gives no subtotal.
+  - Accessibility review HIGH: the natively `disabled` Place order button left the tab order. It is now `aria-disabled` with a reason. MEDIUM: `role="status"` on first-render text and `role="note"` were removed; proof links are disambiguated by version; the fieldset no longer reuses the button's description. LOW: slot text is read as "label: not set yet" without brackets.
+- **CI.** One additive step in the `browser` job (coordinator grant c) runs `scripts/browser-commerce.mjs` on each engine.
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.
