@@ -2,9 +2,10 @@ import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { Client, Pool } from "pg";
 import { applyCommerceMigrations, commerceMigrationPlan, COMMERCE_TEST_DATABASE } from "../src/commerce-migrations";
+import { applyProductionMigrations, productionMigrationPlan } from "../src/production-migrations";
 
 /** Fixture allow-list (ADR-0030 S3 addendum). Later M4 steps append their file's name here. */
-export const COMMERCE_TEST_NAMES = ["migrations", "store", "bff"] as const;
+export const COMMERCE_TEST_NAMES = ["migrations", "store", "bff", "production", "intake"] as const;
 export type CommerceTestName = (typeof COMMERCE_TEST_NAMES)[number];
 export const databaseFor = (name: CommerceTestName) => `vynvori_m4_${name}_test`;
 
@@ -74,6 +75,13 @@ export async function freshPrerequisitesOnly(name: CommerceTestName, connection 
 export async function freshCommerce(name: CommerceTestName, connection = commerceTarget.url): Promise<Client> {
   const { client, database } = await freshPrerequisitesOnly(name, connection);
   try { await applyCommerceMigrations(client, { database, role: "synthetic", planSha256: commerceMigrationPlan().digest }); } catch (error) { await client.end().catch(() => undefined); throw error; }
+  return client;
+}
+
+/** Fresh database with identity, composition, the commerce plan and the production plan (M4 S8 order intake). */
+export async function freshIntake(name: CommerceTestName, connection = commerceTarget.url): Promise<Client> {
+  const client = await freshCommerce(name, connection);
+  try { await applyProductionMigrations(client, { database: databaseFor(name), role: "synthetic", planSha256: productionMigrationPlan().digest }); } catch (error) { await client.end().catch(() => undefined); throw error; }
   return client;
 }
 

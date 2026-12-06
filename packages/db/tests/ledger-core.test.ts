@@ -242,7 +242,7 @@ test("wallet, command log and ledger enforce their invariants in disposable Post
         await raw(client, "ROLLBACK TO SAVEPOINT s");
       } finally { await raw(client, "ROLLBACK"); }
       assert.equal((await raw(client, "SELECT count(*)::int AS n FROM pg_constraint WHERE conname IN ('ledger_entries_s5_kinds','ledger_entries_reservation_fk')")).rows[0].n, 1, "the reservation FK is back after the rollback (0006 dropped ledger_entries_s5_kinds; the binding trigger lists the kinds)");
-      assert.equal((await raw(client, "SELECT count(*)::int AS n FROM pg_trigger WHERE tgrelid='vynvori_ledger.ledger_entries'::regclass AND tgname IN ('ledger_entries_bind_reservation','ledger_entries_apply_to_reservation') AND tgenabled = 'O'")).rows[0].n, 2, "both S5 entry triggers are enabled again");
+      assert.equal((await raw(client, "SELECT count(*)::int AS n FROM pg_trigger WHERE tgrelid='vynvori_ledger.ledger_entries'::regclass AND tgname IN ('ledger_entries_bind_reservation','ledger_entries_apply_to_reservation') AND tgenabled = 'A'")).rows[0].n, 2, "both S5 entry triggers are enabled again");
       const big = await syntheticProfileWithWallet(client);
       await grantSyntheticCredits(pool, { userId: big, grantSourceId: source, sourceRef: "big-1", units: 9007199254740991 });
       await assert.rejects(grantSyntheticCredits(pool, { userId: big, grantSourceId: source, sourceRef: "big-2", units: 1 }), (e: unknown) => e instanceof LedgerError && e.code === "DATABASE_REJECTED" && e.sqlstate === "23514", "available would exceed 2^53-1");

@@ -289,7 +289,7 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
         assert.equal((await admin.query("SELECT pg_has_role($1, 'pg_write_all_data', 'member') AS x", [rt])).rows[0].x, false, "the base runtime role holds no broad write role");
         // A role that OWNS the tables can DISABLE TRIGGER and bypass everything: the owner must be distinct from the runtime role.
         await admin.query(`SET ROLE ${q(owner)}`);
-        try { await admin.query("ALTER TABLE vynvori_ledger.wallets DISABLE TRIGGER wallets_update_guard"); await admin.query("ALTER TABLE vynvori_ledger.wallets ENABLE TRIGGER wallets_update_guard"); } finally { await admin.query("RESET ROLE"); }
+        try { await admin.query("ALTER TABLE vynvori_ledger.wallets DISABLE TRIGGER wallets_update_guard"); await admin.query("ALTER TABLE vynvori_ledger.wallets ENABLE ALWAYS TRIGGER wallets_update_guard"); } finally { await admin.query("RESET ROLE"); }
       });
 
       await t.test("S9 step: re-owning ONLY the apply function to a dedicated NOLOGIN role keeps the legitimate path working and blocks everyone else (old table owner, runtime, superuser)", async () => {
@@ -565,8 +565,8 @@ test("privilege model B: a non-superuser runtime role cannot move wallet balance
           `DROP FUNCTION ${APPLY_RESERVATION} CASCADE`, `ALTER FUNCTION ${APPLY_RESERVATION} OWNER TO ${q(rt)}`, `ALTER TABLE vynvori_ledger.credit_reservations OWNER TO ${q(rt)}`,
           "DROP TABLE vynvori_ledger.credit_reservations",
         ]) await assert.rejects(rtPool.query(sql), code("42501"), sql);
-        const triggers = (await admin.query("SELECT c.relname, count(*)::int n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND NOT t.tgisinternal AND t.tgenabled = 'O' AND c.relname IN ('credit_reservations','ledger_authorizations','ledger_packages') GROUP BY 1 ORDER BY 1")).rows;
-        assert.deepEqual(triggers, [{ relname: "credit_reservations", n: 6 }, { relname: "ledger_authorizations", n: 4 }, { relname: "ledger_packages", n: 4 }], "every S5 trigger present and enabled (S7 swapped the package trigger for its delete guard and owner-checked update guard; S10 added the dispatch-marker guard)");
+        const triggers = (await admin.query("SELECT c.relname, count(*)::int n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = 'vynvori_ledger'::regnamespace AND NOT t.tgisinternal AND t.tgenabled = 'A' AND c.relname IN ('credit_reservations','ledger_authorizations','ledger_packages') GROUP BY 1 ORDER BY 1")).rows;
+        assert.deepEqual(triggers, [{ relname: "credit_reservations", n: 6 }, { relname: "ledger_authorizations", n: 4 }, { relname: "ledger_packages", n: 4 }], "every S5 trigger present and ENABLE ALWAYS (0013; S7 swapped the package trigger for its delete guard and owner-checked update guard; S10 added the dispatch-marker guard)");
       });
 
       await t.test("S9 step for S5: re-owning ONLY the reservation definer to a dedicated role with EXACTLY USAGE + SELECT + UPDATE(state) on credit_reservations keeps the path working, fails when any one is removed, and blocks the old owner and a superuser", async () => {

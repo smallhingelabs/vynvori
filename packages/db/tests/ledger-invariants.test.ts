@@ -7,7 +7,7 @@ import { checkWalletInvariants, findOrphanedReservations, type InvariantFinding,
 import { claimPromo } from "../src/ledger-promo";
 import { authorizeQuote, recordWorkflowRef, releaseReservation } from "../src/ledger-reservations";
 import { holdReservation, settleReservation } from "../src/ledger-settlement";
-import { dropLedger, freshLedger, grantSyntheticCredits, ledgerPool, ledgerTarget, registerSyntheticGrantSource, syntheticProfileWithWallet } from "./ledger-fixture";
+import { disableLedgerTriggers, dropLedger, freshLedger, restoreLedgerTriggers, grantSyntheticCredits, ledgerPool, ledgerTarget, registerSyntheticGrantSource, syntheticProfileWithWallet } from "./ledger-fixture";
 import { SYNTHETIC_BUNDLE_HOLD, consent, currentPricePolicy, eligibilityPort, issueTestQuote, releaseEvidence } from "./ledger-reservation-fixture";
 
 /**
@@ -141,16 +141,17 @@ test("ledger invariants and orphan detection in disposable PostgreSQL", { skip: 
     const added = async () => (await checkWalletInvariants(pool)).findings.filter(f => !baselineKeys.has(identity(f)));
     const summary = (findings: readonly InvariantFinding[]) => findings.map(identity).sort();
     const want = (...items: [string, string | null, string | null][]) => items.map(([invariant, userId, subjectId]) => identity({ invariant: invariant as never, userId, subjectId })).sort();
-    /** Runs `work` as one transaction with triggers bypassed (replica role), as only a superuser can. The checker never has this. */
+    /** Runs `work` as one transaction with every ledger trigger disabled (0013 made replica mode useless: they are ENABLE ALWAYS), as only a superuser can. The checker never has this. */
     const asSuperuser = async (work: (c: Client) => Promise<unknown>) => {
       await client.query("BEGIN");
-      try { await client.query("SET LOCAL session_replication_role = replica"); await work(client); await client.query("COMMIT"); } catch (error) { await client.query("ROLLBACK"); throw error; }
+      try { await disableLedgerTriggers(client); await work(client); await restoreLedgerTriggers(client); await client.query("COMMIT"); } catch (error) { await client.query("ROLLBACK"); throw error; }
     };
     const one = async (sql: string, values: unknown[] = []) => (await client.query(sql, values)).rows[0] as Record<string, string>;
     const find = (findings: readonly InvariantFinding[], invariant: string) => findings.find(f => f.invariant === invariant);
     const ensureBaseline = async (label: string) => assert.deepEqual(summary((await checkWalletInvariants(pool)).findings), summary(baseline.findings), `${label}: restored state reports exactly the baseline`);
     const constraintDef = async (table: string, name: string) => (await one("SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = $1 AND conrelid = $2::regclass", [name, `vynvori_ledger.${table}`]))["def"]!;
-    const triggerDef = async (table: string, name: string) => (await one("SELECT pg_get_triggerdef(t.oid) AS def FROM pg_trigger t WHERE t.tgname = $1 AND t.tgrelid = $2::regclass", [name, `vynvori_ledger.${table}`]))["def"]!;
+    /** The statements that recreate a trigger as the migrations leave it: since 0013 that includes ENABLE ALWAYS (pg_get_triggerdef does not carry the firing mode). */
+    const triggerDef = async (table: string, name: string) => (await one("SELECT pg_get_triggerdef(t.oid) AS def FROM pg_trigger t WHERE t.tgname = $1 AND t.tgrelid = $2::regclass", [name, `vynvori_ledger.${table}`]))["def"]! + `; ALTER TABLE vynvori_ledger.${table} ENABLE ALWAYS TRIGGER ${name}`;
 
     await t.test("populated through ordinary commands, the only finding is the registered synthetic grant source (D12), with its grant count and units", async () => {
       assert.equal(baseline.ok, false);
@@ -188,7 +189,7 @@ test("ledger invariants and orphan detection in disposable PostgreSQL", { skip: 
         const f = find(got, "WALLET_BUCKET_MISMATCH")!;
         assert.equal(f.detail["availableExpected"], "11"); assert.equal(f.detail["availableActual"], "0"); assert.equal(f.detail["revisionExpected"], "1"); assert.equal(f.detail["revisionActual"], "0");
         assert.equal(find(got, "TRIGGER_DISABLED")!.detail["state"], "D");
-      } finally { await client.query("ALTER TABLE vynvori_ledger.ledger_entries ENABLE TRIGGER ledger_entries_apply_to_wallet"); }
+      } finally { await client.query("ALTER TABLE vynvori_ledger.ledger_entries ENABLE ALWAYS TRIGGER ledger_entries_apply_to_wallet"); }
       assert.deepEqual(summary(await added()), want(["WALLET_BUCKET_MISMATCH", user, user]), "re-enabling the trigger clears only the trigger finding; the lost wallet movement stays visible");
       await asSuperuser(c => c.query("UPDATE vynvori_ledger.wallets SET available_units = 11, revision = 1 WHERE user_id = $1", [user]));
       await ensureBaseline("disabled apply trigger");
@@ -205,23 +206,29 @@ test("ledger invariants and orphan detection in disposable PostgreSQL", { skip: 
       }
     });
 
-    await t.test("a trigger enabled only for replicas, one of a different shape or function, an extra trigger and a rewrite rule are each reported; 'always' is accepted", async () => {
+    await t.test("a trigger enabled only for replicas, one of a different shape or function, an extra trigger and a rewrite rule are each reported; 'always' is the only accepted mode; the default mode is TRIGGER_NOT_ALWAYS", async () => {
       await client.query("ALTER TABLE vynvori_ledger.wallets ENABLE REPLICA TRIGGER wallets_update_guard");
       try {
         const got = await added();
         assert.deepEqual(summary(got), want(["TRIGGER_DISABLED", null, "wallets.wallets_update_guard"]));
         assert.equal(got[0]!.detail["state"], "R");
-      } finally { await client.query("ALTER TABLE vynvori_ledger.wallets ENABLE TRIGGER wallets_update_guard"); }
-      await client.query("ALTER TABLE vynvori_ledger.wallets ENABLE ALWAYS TRIGGER wallets_update_guard");
-      try { await ensureBaseline("enable always"); } finally { await client.query("ALTER TABLE vynvori_ledger.wallets ENABLE TRIGGER wallets_update_guard"); }
+      } finally { await client.query("ALTER TABLE vynvori_ledger.wallets ENABLE ALWAYS TRIGGER wallets_update_guard"); }
+      // 0013: the default mode ('O', what a plain ENABLE TRIGGER restores after a correction) does not fire under session_replication_role = replica, so it is reported.
+      await client.query("ALTER TABLE vynvori_ledger.wallets ENABLE TRIGGER wallets_update_guard");
+      try {
+        const got = await added();
+        assert.deepEqual(summary(got), want(["TRIGGER_NOT_ALWAYS", null, "wallets.wallets_update_guard"]));
+        assert.equal(got[0]!.detail["state"], "O");
+      } finally { await client.query("ALTER TABLE vynvori_ledger.wallets ENABLE ALWAYS TRIGGER wallets_update_guard"); }
+      await ensureBaseline("enable always");
 
       const def = await triggerDef("ledger_entries", "ledger_entries_check_command");
       await client.query("DROP TRIGGER ledger_entries_check_command ON vynvori_ledger.ledger_entries");
-      await client.query("CREATE TRIGGER ledger_entries_check_command AFTER INSERT ON vynvori_ledger.ledger_entries FOR EACH ROW EXECUTE FUNCTION vynvori_ledger.ledger_entries_check_command()");
+      await client.query("CREATE TRIGGER ledger_entries_check_command AFTER INSERT ON vynvori_ledger.ledger_entries FOR EACH ROW EXECUTE FUNCTION vynvori_ledger.ledger_entries_check_command(); ALTER TABLE vynvori_ledger.ledger_entries ENABLE ALWAYS TRIGGER ledger_entries_check_command");
       try { assert.deepEqual(summary(await added()), want(["TRIGGER_MISMATCH", null, "ledger_entries.ledger_entries_check_command"]), "BEFORE became AFTER"); }
       finally { await client.query("DROP TRIGGER ledger_entries_check_command ON vynvori_ledger.ledger_entries"); await client.query(def); }
       await client.query("DROP TRIGGER ledger_entries_check_command ON vynvori_ledger.ledger_entries");
-      await client.query("CREATE TRIGGER ledger_entries_check_command BEFORE INSERT ON vynvori_ledger.ledger_entries FOR EACH ROW EXECUTE FUNCTION vynvori_ledger.reject_mutation()");
+      await client.query("CREATE TRIGGER ledger_entries_check_command BEFORE INSERT ON vynvori_ledger.ledger_entries FOR EACH ROW EXECUTE FUNCTION vynvori_ledger.reject_mutation(); ALTER TABLE vynvori_ledger.ledger_entries ENABLE ALWAYS TRIGGER ledger_entries_check_command");
       try {
         const got = await added();
         assert.deepEqual(summary(got), want(["TRIGGER_MISMATCH", null, "ledger_entries.ledger_entries_check_command"]), "same name, wrong function");
@@ -397,9 +404,9 @@ test("ledger invariants and orphan detection in disposable PostgreSQL", { skip: 
     await t.test("a changed trigger WHEN clause or UPDATE OF list, and a replaced function body, are caught although name, type and function are unchanged", async () => {
       const def = await triggerDef("wallets", "wallets_update_guard");
       await client.query("DROP TRIGGER wallets_update_guard ON vynvori_ledger.wallets");
-      await client.query("CREATE TRIGGER wallets_update_guard BEFORE UPDATE ON vynvori_ledger.wallets FOR EACH ROW WHEN (false) EXECUTE FUNCTION vynvori_ledger.wallets_update_guard()");
+      await client.query("CREATE TRIGGER wallets_update_guard BEFORE UPDATE ON vynvori_ledger.wallets FOR EACH ROW WHEN (false) EXECUTE FUNCTION vynvori_ledger.wallets_update_guard(); ALTER TABLE vynvori_ledger.wallets ENABLE ALWAYS TRIGGER wallets_update_guard");
       try { assert.deepEqual(summary(await added()), want(["TRIGGER_MISMATCH", null, "wallets.wallets_update_guard"]), "WHEN (false)"); } finally { await client.query("DROP TRIGGER wallets_update_guard ON vynvori_ledger.wallets"); }
-      await client.query("CREATE TRIGGER wallets_update_guard BEFORE UPDATE OF user_id ON vynvori_ledger.wallets FOR EACH ROW EXECUTE FUNCTION vynvori_ledger.wallets_update_guard()");
+      await client.query("CREATE TRIGGER wallets_update_guard BEFORE UPDATE OF user_id ON vynvori_ledger.wallets FOR EACH ROW EXECUTE FUNCTION vynvori_ledger.wallets_update_guard(); ALTER TABLE vynvori_ledger.wallets ENABLE ALWAYS TRIGGER wallets_update_guard");
       try { assert.deepEqual(summary(await added()), want(["TRIGGER_MISMATCH", null, "wallets.wallets_update_guard"]), "UPDATE OF user_id"); } finally { await client.query("DROP TRIGGER wallets_update_guard ON vynvori_ledger.wallets"); await client.query(def); }
       await ensureBaseline("trigger restored");
       const original = (await one("SELECT pg_get_functiondef('vynvori_ledger.reject_mutation()'::regprocedure) AS def"))["def"]!;

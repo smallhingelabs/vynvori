@@ -474,7 +474,7 @@ export interface ReopenBundleInput extends BundleCommandInput {
 /**
  * System command `bundle_reopen` (doc 06 C-02): closure_pending -> open_for_refinements after a verified-uncharged first final. The
  * ledger derives the guard's context from its OWN rows, never from the caller: `first_final` iff the final began on an open package,
- * `verified_uncharged` iff the reservation is released by a verified_zero_charge_failure entry, `releaseReceiptDurable` iff that entry
+ * `verified_uncharged` iff the reservation is released by a verified_zero_charge_failure entry (a `release`, or the attested `hold_release` of a resolved reconciliation hold, migration 0013), `releaseReceiptDurable` iff that entry
  * exists. Root's `canTransitionPlaneCBundle` then decides. Unused slots stay exactly as they were (no slot is recreated); a package that
  * is `closed` (a later revision after a delivered final) has no such edge and is rejected by the guard and again by the database.
  */
@@ -485,7 +485,7 @@ export async function reopenBundleAfterUnchargedFinal(db: LedgerDb, input: Reope
     const bundle = await lockBundle(tx, packageId); await lockSlots(tx, packageId);
     const r = (await tx.query(`SELECT state, pre_attempt_package_state FROM ${S}.credit_reservations WHERE reservation_id = $1 AND user_id = $2 AND original_package_id = $3 AND operation_kind IN ('final_standard', 'final_premium')`, [finalReservationId, userId, packageId])).rows[0] as { state: string; pre_attempt_package_state: string | null } | undefined;
     if (!r) throw new LedgerError("NOT_FOUND");
-    const release = (await tx.query(`SELECT 1 FROM ${S}.ledger_entries WHERE reservation_id = $1 AND user_id = $2 AND entry_kind = 'release' AND evidence_kind = 'verified_zero_charge_failure'`, [finalReservationId, userId])).rows.length === 1;
+    const release = (await tx.query(`SELECT 1 FROM ${S}.ledger_entries WHERE reservation_id = $1 AND user_id = $2 AND entry_kind IN ('release', 'hold_release') AND evidence_kind = 'verified_zero_charge_failure'`, [finalReservationId, userId])).rows.length === 1;
     // The same preconditions the 0007 binding trigger enforces, checked first so a refusal is a persisted INVALID_TRANSITION, not a bare database error.
     const began = (await tx.query(`SELECT 1 FROM ${S}.ledger_package_events pe WHERE pe.package_id = $1 AND pe.user_id = $2 AND pe.to_state = 'closure_pending' AND pe.begin_reason = 'final_authorized' AND pe.final_reservation_id = $3
       AND NOT EXISTS (SELECT 1 FROM ${S}.ledger_package_events pl WHERE pl.package_id = pe.package_id AND pl.user_id = pe.user_id AND pl.to_state = 'closure_pending' AND pl.created_at > pe.created_at)`, [packageId, userId, finalReservationId])).rows.length > 0;

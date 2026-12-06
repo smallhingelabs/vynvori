@@ -261,7 +261,7 @@ test("ledger quotes: DDL + store behaviour in disposable PostgreSQL", { skip: le
       await client.query("ALTER TABLE vynvori_ledger.ledger_quotes DISABLE TRIGGER ledger_quotes_immutable");
       try {
         await client.query("UPDATE vynvori_ledger.ledger_quotes SET content_sha256 = repeat('b', 64) WHERE quote_version_id = $1", [quoteId + "-v1"]);
-      } finally { await client.query("ALTER TABLE vynvori_ledger.ledger_quotes ENABLE TRIGGER ledger_quotes_immutable"); }
+      } finally { await client.query("ALTER TABLE vynvori_ledger.ledger_quotes ENABLE ALWAYS TRIGGER ledger_quotes_immutable"); }
       const assessment = await assessQuoteForAuthorization(client, { userId, quoteVersionId: quoteId + "-v1", now: insertedAt(), pricePolicy: alwaysCurrentPricePolicy });
       assert.deepEqual(assessment, { ok: false, code: "DATABASE_ERROR" });
     });
