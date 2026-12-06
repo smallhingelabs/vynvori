@@ -21,9 +21,9 @@ import type { StudioActionContext } from "./registry";
 const API = "/api/v1/studio";
 const CSRF_HEADER = "x-vynvori-studio-mock-csrf";
 
-/** The only way a request URL is made: a path under /api/v1/studio/, no scheme, no host, no dot segment, no query. */
+/** The only way a request URL is made: a path under /api/v1/studio/, no scheme, no host, no dot segment (also percent-encoded: any "%" is refused), no query. */
 export function endpoint(path: string): string {
-  if (!path.startsWith("/") || path.includes("//") || path.includes("..") || path.includes("?") || path.includes("#") || path.includes("\\")) throw new Error("Invalid studio path");
+  if (!path.startsWith("/") || path.includes("//") || path.includes("..") || path.includes("?") || path.includes("#") || path.includes("\\") || path.includes("%")) throw new Error("Invalid studio path");
   return `${API}${path}`;
 }
 

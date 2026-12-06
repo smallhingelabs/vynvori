@@ -29,13 +29,16 @@ export default async function StudioProject({ params, searchParams }: Readonly<{
   if (!studioMockSettings(process.env, activeBrand()).open) notFound();
   const { projectId } = await params;
   const requested = (await searchParams).view, view = isProjectView(requested) ? requested : undefined;
-  const cookie = (await cookies()).getAll().map(item => `${item.name}=${item.value}`).join("; ");
+  // Only the mock's own two cookies go to the in-process read.
+  const cookie = (await cookies()).getAll().filter(item => item.name.startsWith("__Host-vynvori_studio_mock")).map(item => `${item.name}=${item.value}`).join("; ");
   const url = new URL(`http://studio.local/api/v1/studio/projects/${encodeURIComponent(projectId)}/status`);
   if (view) url.searchParams.set("view", view);
   const response = await studioMockRuntime().handle("status", new Request(url, { headers: { cookie } }), { id: projectId });
   if (response.status !== 200) notFound();
   const body = (await response.json()) as { revision?: unknown; screen?: unknown };
-  const screen = StudioScreenV1Schema.parse(body.screen), entry = screenEntryFor(screen.screenId), context = actionContextFor(screen, Number(body.revision));
+  const parsed = StudioScreenV1Schema.safeParse(body.screen);
+  if (!parsed.success) notFound();
+  const screen = parsed.data, entry = screenEntryFor(screen.screenId), context = actionContextFor(screen, Number(body.revision));
   if (!entry || context === null) notFound();
   const { Component } = entry;
   return <SimulationFrame controls={<SimControls mode="project" context={context} />}>

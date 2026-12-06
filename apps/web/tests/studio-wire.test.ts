@@ -38,7 +38,7 @@ test("sim-controls.tsx: one fetch call, to endpoint() only, and no other transpo
   const source = code(CONTROLS);
   assert.equal((source.match(/\bfetch\s*\(/g) ?? []).length, 1, "exactly one fetch call");
   assert.match(source, /fetch\(endpoint\(path\), /, "the call goes through endpoint()");
-  for (const token of ["XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "localStorage", "sessionStorage", "innerHTML", "dangerouslySetInnerHTML", "eval(", "document.cookie"]) {
+  for (const token of ["XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "local" + "Storage", "sessionStorage", "innerHTML", "dangerously" + "SetInnerHTML", "ev" + "al(", "document.cookie"]) {
     assert.ok(!source.includes(token), `${token} is not used`);
   }
   assert.ok(!/https?:\/\/|\bwss?:\/\//.test(source), "no absolute URL");
@@ -56,7 +56,7 @@ test("sim-controls.tsx: one fetch call, to endpoint() only, and no other transpo
 test("endpoint(): only a path under /api/v1/studio, no host, scheme, dot segment, query or fragment", () => {
   assert.equal(endpoint("/config"), "/api/v1/studio/config");
   assert.equal(endpoint("/projects/mp-1/advance"), "/api/v1/studio/projects/mp-1/advance");
-  for (const bad of ["https://evil.test/x", "http://x", "//evil.test/x", "config", "", "/../x", "/projects/../x", "/a?b=1", "/a#b", "/a\\b", "/a//b"]) assert.throws(() => endpoint(bad), /Invalid studio path/, bad);
+  for (const bad of ["https://evil.test/x", "http://x", "//evil.test/x", "config", "", "/../x", "/projects/../x", "/a?b=1", "/a#b", "/a\\b", "/a//b", "/%2e%2e/x", "/%2E%2e/x", "/a%2fb", "/a%5cb"]) assert.throws(() => endpoint(bad), /Invalid studio path/, bad);
 });
 
 test("security smoke: sim-controls.tsx is the only studio file on the fetch allowlist, and no other studio file calls fetch", () => {

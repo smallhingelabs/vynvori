@@ -21,11 +21,14 @@ export const metadata: Metadata = privatePageMetadata("Studio history (simulatio
 export default async function StudioProjectHistory({ params }: Readonly<{ params: Promise<{ projectId: string }> }>) {
   if (!studioMockSettings(process.env, activeBrand()).open) notFound();
   const { projectId } = await params;
-  const cookie = (await cookies()).getAll().map(item => `${item.name}=${item.value}`).join("; ");
+  // Only the mock's own two cookies go to the in-process read.
+  const cookie = (await cookies()).getAll().filter(item => item.name.startsWith("__Host-vynvori_studio_mock")).map(item => `${item.name}=${item.value}`).join("; ");
   const response = await studioMockRuntime().handle("status", new Request(`http://studio.local/api/v1/studio/projects/${encodeURIComponent(projectId)}/status?view=history`, { headers: { cookie } }), { id: projectId });
   if (response.status !== 200) notFound();
   const body = (await response.json()) as { revision?: unknown; screen?: unknown };
-  const screen = StudioScreenV1Schema.parse(body.screen), entry = screenEntryFor(screen.screenId), context = actionContextFor(screen, Number(body.revision));
+  const parsed = StudioScreenV1Schema.safeParse(body.screen);
+  if (!parsed.success) notFound();
+  const screen = parsed.data, entry = screenEntryFor(screen.screenId), context = actionContextFor(screen, Number(body.revision));
   // With no saved version the engine answers the project's current screen instead of the history; that is not this page.
   if (screen.screenId !== "ST-17" || !entry || context === null) notFound();
   const { Component } = entry;
