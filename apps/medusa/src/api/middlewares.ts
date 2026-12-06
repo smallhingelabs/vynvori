@@ -1,5 +1,8 @@
 import { defineMiddlewares, validateAndTransformBody, type MedusaRequest, type MedusaResponse, type MedusaNextFunction } from "@medusajs/framework/http";
 import { ProvisionSchema, ExchangeSchema, OwnedSchema } from "../auth/provision-schema";
+import { carriesReleaseMarker } from "../workflows/vynvori/commerce-guards";
+/** Store read routes that leak other channels' products on 2.23.1 (ADR-0030 fact 15, issue #18112). No VYNVORI page uses them (D6). */
+export const CROSS_CHANNEL_LEAK_ROUTES = ["/store/collections", "/store/product-categories", "/store/product-tags", "/store/product-types"] as const;
 export function foundationBoundary(req: MedusaRequest, res: MedusaResponse, next: MedusaNextFunction) {
   // CORS is not authorization. Explicitly block provisioning and ALL Store writes.
   // Express global mounts can trim req.path; retain the original path and match case-insensitively.
@@ -9,6 +12,9 @@ export function foundationBoundary(req: MedusaRequest, res: MedusaResponse, next
   const enrolled = req.scope?.hasRegistration("vynvoriTcmBridge") === true;
   const privateProvision = req.method === "POST" && ["/auth/customer/tcm/provision", "/auth/customer/tcm/exchange", "/auth/customer/tcm/owned"].includes(req.originalUrl) && enrolled;
   const stockCustomer = ["/store/customers", "/store/orders", "/store/carts"].some(prefix => path.startsWith(prefix));
+  if (CROSS_CHANNEL_LEAK_ROUTES.some(prefix => path === prefix || path.startsWith(`${prefix}/`))) {
+    res.status(403).json({ code: "M2_OPERATION_DISABLED" }); return;
+  }
   if (stockCustomer && ["GET", "HEAD"].includes(req.method)) {
     // Preserve M2's unauthorized response while keeping cached customer/admin tokens outside the private bridge.
     res.status(401).json({ code: "UNAUTHORIZED" }); return;
@@ -21,7 +27,18 @@ export function foundationBoundary(req: MedusaRequest, res: MedusaResponse, next
   }
   next();
 }
+/**
+ * Plan D12: the fulfilment release marker has one writer, M5 S12, and it writes through the order module, never through the
+ * Admin HTTP API. So any Admin write whose body names the marker key, at any depth, is refused before a route runs.
+ */
+export function releaseMarkerWriteGuard(req: MedusaRequest, res: MedusaResponse, next: MedusaNextFunction) {
+  if (!["GET", "HEAD", "OPTIONS"].includes(req.method) && carriesReleaseMarker(req.body)) {
+    res.status(403).json({ code: "RELEASE_MARKER_READ_ONLY" }); return;
+  }
+  next();
+}
 export default defineMiddlewares({ routes: [{ matcher: "/*", middlewares: [foundationBoundary] },
+  { matcher: "/admin/*", middlewares: [releaseMarkerWriteGuard] },
   { matcher: "/auth/customer/tcm/provision", method: "POST", bodyParser: { sizeLimit: "2kb" }, middlewares: [validateAndTransformBody(ProvisionSchema)] },
   { matcher: "/auth/customer/tcm/exchange", method: "POST", bodyParser: { sizeLimit: "2kb" }, middlewares: [validateAndTransformBody(ExchangeSchema)] },
   { matcher: "/auth/customer/tcm/owned", method: "POST", bodyParser: { sizeLimit: "2kb" }, middlewares: [validateAndTransformBody(OwnedSchema)] }] });
