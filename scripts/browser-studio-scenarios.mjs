@@ -14,12 +14,19 @@
 //  - no assertion is filtered, skipped or loosened to pass on one engine. A WebKit RSC prefetch race is handled the same way as in browser-web.mjs:
 //    wait for the prefetches to settle before a hard navigation, never ignore the error.
 //
-// The browser reaches the server as http://localhost:PORT. The server listens on 127.0.0.1, but Next.js reports the request origin as localhost, and
-// the mock's mutation guard compares the Origin header with that origin and refuses anything else (a 127.0.0.1 page is a 403).
+// The browser reaches the server as https://localhost:PORT. WebKit does not store Secure `__Host-` cookies over http://localhost (Chromium and Firefox do),
+// so the mock is served over TLS by scripts/browser-studio-https-server.mjs (Next.js's own server inside an https server, so Next.js reports the https
+// localhost origin itself): a throwaway self-signed certificate made at run time in a temporary directory outside the checkout (never committed, removed
+// at stop), trusted only by the contexts and requests of THIS file. The mock's mutation guard compares the Origin header with that origin and refuses
+// anything else (a 127.0.0.1 page is a 403).
+// Coordinator ruling C of 2026-12-06 (Root grant): no skip, no cookie-guard change, no CSP change.
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
 import { AXE_TAGS, until } from "./browser-editor-scenarios.mjs";
 
 export const STUDIO_VIEWPORTS = [[320, 480], [390, 568], [390, 844]];
@@ -34,23 +41,48 @@ async function freePort() {
   return port;
 }
 
-/** Starts the mock server: the same build, the mock switch open on THIS process only. Returns its origin and a stop function. */
+/** A throwaway self-signed certificate for localhost in a fresh temporary directory (outside the checkout). Returns the directory, the public certificate and a remover. */
+function throwawayCertificate() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "VYNVORI-studio-tls-"));
+  try {
+    execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", path.join(directory, "key.pem"), "-out", path.join(directory, "cert.pem"),
+      "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"], { stdio: "ignore" });
+    return { directory, cert: fs.readFileSync(path.join(directory, "cert.pem")), remove: () => fs.rmSync(directory, { recursive: true, force: true }) };
+  } catch (error) { fs.rmSync(directory, { recursive: true, force: true }); throw error; }
+}
+
+/** A GET over the throwaway certificate (Node's fetch would reject it): returns { status, headers, text }. Trusts only this run's certificate. */
+function tlsGet(url, ca) {
+  return new Promise((resolve, reject) => {
+    https.get(url, { ca }, response => {
+      const chunks = [];
+      response.on("data", chunk => chunks.push(chunk));
+      response.on("end", () => { const body = Buffer.concat(chunks).toString("utf8"); resolve({ status: response.statusCode, ok: response.statusCode >= 200 && response.statusCode < 300, headers: { get: name => { const value = response.headers[name.toLowerCase()]; return Array.isArray(value) ? value.join(", ") : value ?? null; } }, text: async () => body }); });
+    }).on("error", reject);
+  });
+}
+
+/** Starts the mock server: the same build, the mock switch open on THIS process only, served over TLS with a throwaway certificate. Returns its https origin, a GET helper and a stop function. */
 export async function startStudioServer(root, extraEnv = {}) {
   const port = await freePort();
-  const child = spawn(process.execPath, [path.join(root, "scripts/web.mjs"), "start", "--port", String(port), "--hostname", "127.0.0.1"], {
-    cwd: root, env: { ...process.env, ...extraEnv, NEXT_TELEMETRY_DISABLED: "1", M6A_STUDIO_MOCK: "true" }, stdio: ["ignore", "pipe", "pipe"],
+  const tls = throwawayCertificate();
+  const files = { key: path.join(tls.directory, "key.pem"), cert: path.join(tls.directory, "cert.pem") };
+  const child = spawn(process.execPath, [path.join(root, "scripts/browser-studio-https-server.mjs"), String(port), files.key, files.cert], {
+    cwd: root, env: { ...process.env, ...extraEnv, NEXT_TELEMETRY_DISABLED: "1", M6A_STUDIO_MOCK: "true", NODE_PATH: [path.join(root, "apps/web/node_modules"), path.join(root, "node_modules"), process.env.NODE_PATH].filter(Boolean).join(path.delimiter) },
+    stdio: ["ignore", "pipe", "pipe"],
   });
   let log = "";
   child.stdout.on("data", bytes => { log += bytes; });
   child.stderr.on("data", bytes => { log += bytes; });
   let ready = false;
   for (let attempt = 0; attempt < 150 && !ready; attempt++) {
-    if (child.exitCode !== null) throw new Error(`Studio mock server exited: ${log}`);
-    try { ready = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { /* still starting */ }
+    if (child.exitCode !== null) { tls.remove(); throw new Error(`Studio mock server exited: ${log}`); }
+    try { ready = (await tlsGet(`https://localhost:${port}/api/health`, tls.cert)).ok; } catch { /* still starting */ }
     if (!ready) await new Promise(resolve => setTimeout(resolve, 200));
   }
+  if (!ready) { child.kill("SIGTERM"); tls.remove(); }
   assert(ready, "Studio mock server startup timed out");
-  return { base: `http://localhost:${port}`, log: () => log, stop: () => { child.kill("SIGTERM"); } };
+  return { base: `https://localhost:${port}`, get: url => tlsGet(url, tls.cert), log: () => log, stop: () => { child.kill("SIGTERM"); tls.remove(); } };
 }
 
 export async function runStudioScenarios({ browser, engine, root, check, result, axe, mainPath = false }) {
@@ -66,7 +98,7 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
   try {
     // ---------- one session = one context ----------
     async function open({ width = 1280, height = 800, scenario = null, refusals = [] } = {}) {
-      const context = await browser.newContext({ viewport: { width, height } });
+      const context = await browser.newContext({ viewport: { width, height }, ignoreHTTPSErrors: true });
       await context.exposeFunction("__vynvoriReportCsp", violation => { result.cspViolations.push(violation); });
       await context.addInitScript(() => {
         document.addEventListener("securitypolicyviolation", event => {
@@ -289,7 +321,7 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
     }
 
     // ---------- the scenarios ----------
-    await run("Studio mock: the __Host- session cookies are accepted over http://localhost and the session is present", async () => {
+    await run("Studio mock: the __Host- session cookies are accepted over https://localhost and the session is present", async () => {
       const s = await open();
       try {
         const cookies = await s.context.cookies(base);
@@ -302,9 +334,9 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
     });
 
     await full("Studio mock: an unknown project is 404 and the open pages are noindex", async () => {
-      const response = await fetch(`${base}/studio/projects/not-a-project`);
+      const response = await server.get(`${base}/studio/projects/not-a-project`);
       assert.equal(response.status, 404);
-      const guide = await fetch(`${base}/studio/guide`);
+      const guide = await server.get(`${base}/studio/guide`);
       assert.equal(guide.status, 200);
       assert.match(guide.headers.get("x-robots-tag") ?? "", /noindex/);
       assert.match(await guide.text(), /<meta name="robots" content="noindex/);
@@ -606,9 +638,12 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
       try {
         await s.page.goto(`${base}/studio/guide`, { waitUntil: "networkidle" }); await ready(s.page);
         const active = () => s.page.evaluate(() => { const a = document.activeElement; return { tag: a?.tagName ?? "", name: a?.getAttribute?.("name") ?? "", action: a?.getAttribute?.("data-action") ?? "", nav: a?.getAttribute?.("data-nav") ?? "", sim: a?.getAttribute?.("data-st-sim") ?? "", st: a?.getAttribute?.("data-st-action") ?? "", value: a?.getAttribute?.("value") ?? "" }; });
-        async function tabTo(predicate, describe, max = 80) {
+        // `key` is Tab, or Shift+Tab for a control that sits BEFORE the focused heading in the page order. The simulation bar is in the frame above the
+        // screen, so from the new heading it is the previous stop, not a stop reached only after Tab wraps round the whole document (Chromium and Firefox
+        // do not wrap the same way, and a test must not depend on that).
+        async function tabTo(predicate, describe, max = 80, key = "Tab") {
           const seen = [];
-          for (let step = 0; step < max; step++) { await s.page.keyboard.press("Tab"); const a = await active(); seen.push(`${a.tag}:${a.name || a.nav || a.action || a.st || a.sim}`); if (predicate(a)) return a; }
+          for (let step = 0; step < max; step++) { await s.page.keyboard.press(key); const a = await active(); seen.push(`${a.tag}:${a.name || a.nav || a.action || a.st || a.sim}`); if (predicate(a)) return a; }
           throw new Error(`Tab never reached ${describe}; visited ${seen.join(", ")}`);
         }
         const focusedText = () => s.page.evaluate(() => document.activeElement?.textContent ?? "");
@@ -622,7 +657,7 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
         await tabTo(a => a.action === "resume", "the Director link"); await s.page.keyboard.press("Enter");
         await onScreen(s.page, "ST-04");
         await until(async () => /Preparing three creative directions/.test(await focusedText()), "focus moves to the new heading (ST-04)", 5000);
-        await tabTo(a => a.sim === "advance", "Advance simulation"); await s.page.keyboard.press("Enter");
+        await tabTo(a => a.sim === "advance", "Advance simulation (the previous stop before the heading)", 80, "Shift+Tab"); await s.page.keyboard.press("Enter");
         await onScreen(s.page, "ST-05");
         await until(async () => /Review your three directions/.test(await focusedText()), "focus moves to the new heading (ST-05)", 5000);
         await tabTo(a => a.st === "approve_plan", "Approve"); await s.page.keyboard.press("Enter");
