@@ -68,7 +68,7 @@ process.stdout.write(JSON.stringify({
 }));
 `;
 const rendered = () => JSON.parse(execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", RENDER, JSON.stringify({ C: COMPOSITION, V: VERSION, projection: PROJECTION })],
-  { cwd: web, env: { ...process.env, NODE_OPTIONS: "" }, encoding: "utf8" })) as { closed: Record<string, string>; open: Record<string, string> };
+  { cwd: web, env: { ...process.env, NODE_OPTIONS: "" }, encoding: "utf8" })) as { closed: Record<keyof typeof GOLDEN | "loadingFalse", string>; open: Record<"clean" | "blocked" | "mismatch" | "loading" | "unavailable", string> };
 const text = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/&#x27;/g, "'").replace(/&amp;/g, "&").replace(/\s+/g, " ");
 
 test("review closed: every state renders main's M3 review byte-for-byte (no prop, or commerce false)", () => {
@@ -96,19 +96,22 @@ test("review open: sizes from the projection, sandbox disclosed, add disabled on
   const { open } = rendered();
   const clean = text(open.clean);
   assert.match(open.clean, /<legend class="ed-h">Size<\/legend>/);
-  assert.match(open.clean, /<label for="proof-size-variant_SYNM">SYNM<\/label>/);
-  assert.match(open.clean, /id="proof-size-variant_SYNL"[^>]*disabled=""/, "an unavailable size cannot be chosen");
+  assert.match(open.clean, /<fieldset role="radiogroup" aria-required="true">/);
+  assert.match(open.clean, /<label><input type="radio" name="proof-size" value="variant_SYNM"[^>]*\/> SYNM<\/label>/, "the whole row is the radio's label");
+  assert.match(open.clean, /<input type="radio" disabled="" name="proof-size" value="variant_SYNL"\/>/, "an unavailable size cannot be chosen");
   assert.match(clean, /SYNL \(not available\)/);
   assert.match(clean, /Add to bag/);
   assert.doesNotMatch(clean, /Order — not available yet/);
   assert.match(clean, /Sandbox: no real payment is taken, and a person checks every print/);
   assert.doesNotMatch(clean, /\$\d/, "no price is shown before a quote exists");
   assert.match(text(open.blocked), /This version has blocking issues/);
-  assert.match(open.blocked, /aria-disabled="true"/);
+  assert.match(open.blocked, /aria-disabled="true" aria-describedby="proof-bag-blocked"/, "the blocked button names its reason");
   assert.match(text(open.mismatch), /does not match the version you opened/);
-  assert.match(open.loading, /role="status">Loading sizes\.</);
+  assert.match(open.loading, /<p class="sr-only" role="status"><\/p>/, "one status region, present before anything is said");
+  assert.match(text(open.loading), /Loading sizes…/);
   assert.match(text(open.unavailable), /Adding to the bag is not available right now\./);
   assert.doesNotMatch(open.unavailable, /Add to bag/);
+  assert.match(open.unavailable, /role="status"/, "the status region is the same element in every state");
 });
 
 test("sizes: only an exact catalogue projection; closed, unconfigured or malformed answers are unavailable", () => {

@@ -60,19 +60,28 @@ export function Review({ compositionId, versionId, commerce = false }: Readonly<
   }, [commerce, invalid]);
   // One Idempotency-Key per size, kept only while there was no answer, so a retry after a lost answer replays the same quote
   // instead of issuing a second one; any answer frees it, and the next press is a new quote (a second, separate line).
+  // Keyed by composition, version and size, so a key never replays for another version (react review HIGH-2).
   const keys = useRef(new Map<string, string>());
+  const latest = useRef({ compositionId, versionId });
+  useEffect(() => { latest.current = { compositionId, versionId }; }, [compositionId, versionId]);
   const onAdd = useCallback(async (medusaVariantId: string, sizeLabel: string): Promise<AddResult> => {
     const csrf = await call("/api/auth/csrf", { method: "GET" });
-    const token = csrf?.status === 200 && csrf.body && typeof csrf.body === "object" ? (csrf.body as { csrfToken?: unknown }).csrfToken : null;
+    if (csrf === null) return { kind: "failed", code: "UNAVAILABLE" };
+    const token = csrf.status === 200 && csrf.body && typeof csrf.body === "object" ? (csrf.body as { csrfToken?: unknown }).csrfToken : null;
     if (typeof token !== "string" || token.length === 0) return { kind: "failed", code: "AUTH_REQUIRED" };
-    let key = keys.current.get(medusaVariantId);
-    if (!key) { key = crypto.randomUUID(); keys.current.set(medusaVariantId, key); }
+    const action = `${compositionId}:${versionId}:${medusaVariantId}`;
+    let key = keys.current.get(action);
+    if (!key) { key = crypto.randomUUID(); keys.current.set(action, key); }
     const answer = await call(`/api/v1/compositions/${compositionId}/quote`, {
       method: "POST", headers: { "content-type": "application/json", "x-vynvori-csrf": token, "idempotency-key": key },
       body: JSON.stringify({ compositionVersionId: versionId, medusaVariantId }),
     });
-    if (answer !== null) keys.current.delete(medusaVariantId);
+    // The key is freed only by a definite answer: a readable body below 500. No answer, a 5xx or an unreadable body keeps it, so
+    // the next press replays the same quote instead of issuing a second one (react review MEDIUM-7).
+    if (answer !== null && answer.status < 500 && answer.body !== null) keys.current.delete(action);
     if (answer?.status !== 200 && answer?.status !== 201) return { kind: "failed", code: addFailure(answer) };
+    // The page moved to another version while this was in flight: never write the old version's line (react review HIGH-3).
+    if (latest.current.compositionId !== compositionId || latest.current.versionId !== versionId) return { kind: "failed", code: "QUOTE_STALE" };
     const quote = quoteFor(answer, versionId, medusaVariantId);
     if (!quote) return { kind: "failed", code: "MISMATCH" };
     try {
@@ -138,7 +147,7 @@ export function ReviewView({ compositionId, versionId, invalid, state, commerce 
               ? <ul className="ed-issues">{ready.issues.map((issue, index) => <li key={index} data-severity={issue.severity}>{issue.code}{issue.layerId ? ` (${issue.layerId})` : ""}</li>)}</ul>
               : <p className="ed-issues-none">No issues reported for this version.</p>}
           </section>
-          {commerce && <AddToBag sizes={commerce.sizes} onAdd={commerce.onAdd}
+          {commerce && <AddToBag key={versionId} sizes={commerce.sizes} onAdd={commerce.onAdd}
             blocked={identity.compositionVersionId !== versionId ? "This proof does not match the version you opened. Reload the page."
               : validation?.state === "blocked" ? "This version has blocking issues. Fix them in the editor first." : null} />}
           <div className="proof-actions">
