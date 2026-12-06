@@ -7,6 +7,8 @@ import {
   BAG_STORAGE_KEY, EMPTY_BAG, deriveCartState, formatMoney, parseBag, shortVersion,
   type Bag, type BagLine, type CartCapabilities, type CartState, type Tender,
 } from "./cart-model";
+import type { CardHandle } from "@/lib/commerce/card-sdk";
+import { CardForm } from "./card-form";
 import { PaymentPanel, usePayment, type PaymentControl } from "./payment-panel";
 import type { CartSummary } from "./cart-flow";
 import { DeliveryPanel, summaryMoney, useCheckoutFlow, type CheckoutFlow } from "./delivery-panel";
@@ -47,7 +49,8 @@ function Line({ line, expired, priced }: { line: BagLine; expired: boolean; pric
   </li>;
 }
 
-function Summary({ state, onTender, tender, payment, flow = null }: { state: CartState; tender: Tender | null; onTender: (tender: Tender) => void; payment: PaymentControl | null; flow?: CheckoutFlow | null }) {
+type CardSlot = Readonly<{ clientSecret: string | null; onHandle: (handle: CardHandle | null) => void }>;
+function Summary({ state, onTender, tender, payment, flow = null, card = null }: { state: CartState; tender: Tender | null; onTender: (tender: Tender) => void; payment: PaymentControl | null; flow?: CheckoutFlow | null; card?: CardSlot | null }) {
   const ready = state.kind === "ready" ? state : null;
   // A choice counts only while the server still offers it.
   const chosen = ready && tender !== null && ready.tenders.includes(tender) ? tender : null;
@@ -79,10 +82,13 @@ function Summary({ state, onTender, tender, payment, flow = null }: { state: Car
       </fieldset>
       : <p className="meta bag-note">Pay with: <Slot>payment methods</Slot></p>}
     {ready && ready.checkout === "allowed" && flow && <DeliveryPanel flow={flow} locked={pending} />}
+    {chosen === "card" && card && <CardForm clientSecret={card.clientSecret} onHandle={card.onHandle} />}
     {payment && <PaymentPanel phase={payment.phase} onCheckAgain={payment.checkAgain} />}
     {/* aria-disabled, not disabled: the button stays in the tab order and announces why it does nothing. */}
     {live && payment.phase.kind === "ctokens_ready"
       ? <Button onClick={payment.pay}>Pay {new Intl.NumberFormat("en").format(payment.phase.figures.totalCtokens)} ctokens</Button>
+      : live && payment.phase.kind === "card_ready"
+      ? <Button onClick={payment.pay}>Pay by card</Button>
       : <><Button aria-disabled="true" aria-describedby="bag-off" onClick={event => event.preventDefault()}>Place order</Button>
         <p className="meta bag-note" id="bag-off">{pending ? "Your payment is in progress." : reason ?? "Placing an order is not connected yet."}</p></>}
     <p className="meta bag-note">Every order is checked by a person against your approved proof before it is printed.</p>
@@ -90,7 +96,7 @@ function Summary({ state, onTender, tender, payment, flow = null }: { state: Car
 }
 
 /** Presentational: one derived state, no network. Exported for the component-state tests. */
-export function CartStateView({ state, tender = null, onTender = () => {}, onRetry, payment = null, flow = null }: { state: CartState; tender?: Tender | null; onTender?: (tender: Tender) => void; flow?: CheckoutFlow | null; onRetry?: () => void; payment?: PaymentControl | null }) {
+export function CartStateView({ state, tender = null, onTender = () => {}, onRetry, payment = null, flow = null, card = null }: { state: CartState; tender?: Tender | null; onTender?: (tender: Tender) => void; flow?: CheckoutFlow | null; onRetry?: () => void; payment?: PaymentControl | null; card?: CardSlot | null }) {
   if (state.kind === "order_placed") return <section className="bag-page" aria-labelledby="bag-h">
     <div className="bag-head">
       <p className="meta">Bag · order placed</p>
@@ -128,7 +134,7 @@ export function CartStateView({ state, tender = null, onTender = () => {}, onRet
           </div></div>
           : <ul className="bag-line-list">{lines.map(line => <Line key={line.quote.quoteId} line={line} expired={expired.has(line.quote.quoteId)} priced={state.kind === "ready"} />)}</ul>}
       </div>
-      <Summary state={state} tender={tender} onTender={onTender} payment={payment} flow={flow} />
+      <Summary state={state} tender={tender} onTender={onTender} payment={payment} flow={flow} card={card} />
     </div>
   </section>;
 }
@@ -143,6 +149,7 @@ export function CartView({ capabilities, storefrontId }: { capabilities: CartCap
   const [bag, setBag] = useState<Bag | null>(null);
   const [tender, setTender] = useState<Tender | null>(null);
   const [now, setNow] = useState(0);
+  const [cardHandle, setCardHandle] = useState<CardHandle | null>(null);
   useEffect(() => {
     const load = (again: boolean) => {
       let stored: string | null = null;
@@ -188,6 +195,7 @@ export function CartView({ capabilities, storefrontId }: { capabilities: CartCap
     total: ready && flow.phase.kind === "confirm" ? { amountMinor: flow.phase.summary.totalMinor, currency: flow.phase.summary.currencyCode } : null,
     // The tender the payment session was opened for (the flow falls back to delivery if the choice changes).
     tender: ready && flow.phase.kind === "confirm" && ready.tenders.includes(flow.phase.tender as Tender) ? flow.phase.tender as Tender : null,
+    card: cardHandle,
   });
   paying.current = payment?.phase.kind === "paying" || payment?.phase.kind === "checking";
   if (!bag) return <section className="bag-page" aria-labelledby="bag-h" aria-busy="true">
@@ -196,5 +204,7 @@ export function CartView({ capabilities, storefrontId }: { capabilities: CartCap
   // A placed order shows only from the server's own answer to placing it.
   if (payment?.phase.kind === "paid") return <CartStateView state={{ kind: "order_placed", orderId: payment.phase.orderId }} />;
   if (placed) return <CartStateView state={{ kind: "order_placed", orderId: placed }} />;
-  return <CartStateView state={state!} tender={tender} onTender={setTender} payment={payment} flow={ready ? flow : null} />;
+  // P5b-2: the card form opens only with the client secret the payment step answered for this cart (page state only, never stored).
+  const clientSecret = flow.phase.kind === "confirm" ? flow.phase.cardClientSecret : null;
+  return <CartStateView state={state!} tender={tender} onTender={setTender} payment={payment} flow={ready ? flow : null} card={{ clientSecret, onHandle: setCardHandle }} />;
 }
