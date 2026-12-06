@@ -564,3 +564,59 @@ export async function findOrphanedReservations(db: LedgerDb, options: FindOrphan
     };
   });
 }
+
+// ---- SA10 read adapters for the support reconciliation ports (ADR-0027 SA10 addendum) ----------------------------------------------------
+
+/**
+ * The shape the support reconciliation library's `OrphanFinderPort` asks for. The library imports no ledger module (ledger isolation, ADR-0021 D13 and S6),
+ * so the production wiring is `orphanFinderPort(ledgerReadDb)` here, over a connection of the S8 checker role (ADR-0021 S9 grants proposal: USAGE on
+ * vynvori_ledger, SELECT on the ledger tables, no write privilege, no vendor-cost privilege). It reports and repairs nothing: it is exactly
+ * `findOrphanedReservations`, with the cut-off still REQUIRED (no default) and the page cap still reported as `truncated`.
+ */
+export interface OrphanFinderAdapter {
+  findOrphans(olderThan: Date): Promise<{ readonly orphans: readonly OrphanedReservation[]; readonly truncated: boolean }>;
+}
+export function orphanFinderPort(db: LedgerDb): OrphanFinderAdapter {
+  return Object.freeze({
+    findOrphans: async (olderThan: Date) => {
+      const report = await findOrphanedReservations(db, { olderThan });
+      return { orphans: report.orphans, truncated: report.truncated };
+    },
+  });
+}
+
+/** The owner's own reservation amounts for one operation, in credit units (never money), already classified. */
+export interface OwnerReservationAmounts {
+  /** Units frozen on the owner's reservations of this operation that are still waiting for a human resolution. */
+  readonly heldUnits: number;
+  /** Units actually consumed by the owner's settled reservations of this operation (the frozen charge, never an inferred vendor amount). */
+  readonly settledUnits: number;
+  /** Units returned to the owner's available balance: the unused part of a settled hold plus every released reservation. */
+  readonly releasedUnits: number;
+}
+const OWNER_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const OPERATION_ID_SHAPE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/**
+ * Owner-scoped read for the customer's hold view: three sums over the reservations of ONE user and ONE operation, computed by the database in one
+ * READ ONLY snapshot. Scoped by BOTH the owner id and the operation id, so another customer's reservation for the same operation id can never be
+ * counted. A reservation in any other state (not yet dispatched, an operator remedy) contributes nothing, so the answer never claims an outcome that
+ * has not happened. It reads no vendor cost, takes no row lock and calls no ledger command. Invalid ids are rejected before any SQL.
+ *
+ * PRIVILEGE (security review SA10, MEDIUM): it needs SELECT on `credit_reservations` for exactly five columns (user_id, operation_id, state, hold_units,
+ * charge_units) and nothing else. The customer hold view must therefore NOT be wired over the S8 checker role (which reads eleven ledger tables, so a bug
+ * in a customer path would expose every customer's wallet and entries): give it a narrow reservations-only reader (proposed for the SA13 grants).
+ * The call costs four round trips (the snapshot wrapper); acceptable for a staff or per-case view, not for a hot path.
+ */
+export async function ownerReservationAmounts(db: LedgerDb, ownerUserId: string, operationId: string): Promise<OwnerReservationAmounts> {
+  if (typeof ownerUserId !== "string" || !OWNER_UUID.test(ownerUserId) || typeof operationId !== "string" || !OPERATION_ID_SHAPE.test(operationId)) throw new LedgerError("INVALID_INPUT");
+  return readSnapshot(db, async q => {
+    const row = (await q.query(`
+      SELECT coalesce(sum(r.hold_units) FILTER (WHERE r.state = 'reconciliation_hold'), 0)::text AS held_units,
+        coalesce(sum(r.charge_units) FILTER (WHERE r.state = 'settled'), 0)::text AS settled_units,
+        (coalesce(sum(r.hold_units - r.charge_units) FILTER (WHERE r.state = 'settled'), 0) + coalesce(sum(r.hold_units) FILTER (WHERE r.state = 'released'), 0))::text AS released_units
+      FROM ${S}.credit_reservations r WHERE r.user_id = $1::uuid AND r.operation_id = $2`, [ownerUserId, operationId])).rows[0];
+    if (!row) throw new LedgerError("DATABASE_ERROR");
+    return { heldUnits: parseSafeUnits(row["held_units"]), settledUnits: parseSafeUnits(row["settled_units"]), releasedUnits: parseSafeUnits(row["released_units"]) };
+  });
+}

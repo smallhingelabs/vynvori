@@ -559,7 +559,7 @@ test("SA9 quarantine release across composition 0005 and support 0008 under dedi
       await admin.query(SUPPORT_0008_DOWN());
       assert.equal((await admin.query("SELECT to_regclass('vynvori_support.quarantine_decisions') AS t")).rows[0].t, null);
       assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND proname LIKE 'support_quarantine_%'")).rows[0].n, 0);
-      assert.deepEqual((await admin.query("SELECT file FROM vynvori_support_migrations.applied ORDER BY file")).rows.map(row => row.file), ["0001_support_schema.sql", "0002_staff_grants.sql", "0003_cases.sql", "0004_policy_versions.sql", "0005_notifications.sql"]);
+      assert.deepEqual((await admin.query("SELECT file FROM vynvori_support_migrations.applied ORDER BY file")).rows.map(row => row.file), ["0001_support_schema.sql", "0002_staff_grants.sql", "0003_cases.sql", "0004_policy_versions.sql", "0005_notifications.sql", "0006_reconciliation.sql", "0007_remedies.sql"]);
       await assert.rejects(admin.query(SUPPORT_0008_DOWN()), sqlMessage(/is not applied/));
       ({ staff, qaProfile, qaGrant } = await seedPeople());
       await admin.query(COMPOSITION_0005_DOWN());

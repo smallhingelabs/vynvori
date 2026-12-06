@@ -391,7 +391,7 @@ When something fails, nothing is created and nothing corrects itself:
 **Go and grants.** S9 runs under the founder's overnight go of 2026-12-06 12:54Z. The coordinator (Root, delegated) granted the following, all recorded here and in the S9 pull request:
 - **13:29Z:** commented `.env.example` names `M4_EVENT_SIGNING_KEYS_JSON`, `M4_EVENT_TIMESTAMP_SKEW_SECONDS`, `M4_EVENT_MAX_BYTES`, `M4_EVENT_RECEIVER_URL`, `M4_RECONCILE_PAGE_SIZE`; option A (a bridge-proofed Medusa internal read route, its proof allowlist entries in `apps/medusa/src/auth/medusa-proof.ts` and `packages/commerce/src/medusa-proof-core.ts`, and the `medusa-private.ts` RPC); commerce journal `0004_reconcile_cursor`, lock `742110/5`.
 - **13:30Z:** the service-read proof (below), with conditions: this addendum, a fresh-context security review that covers cross-domain replay and minimal fields, tests that a service proof fails on every user route and a user proof fails on the service routes, env names commented only, and the service key read only in the receiver and reconciler paths.
-- **13:42Z:** an append-only section 7 in `scripts/test-medusa-commerce.mjs` and the probe `apps/medusa/tests/commerce-surface/probes/p8-s9-events.cjs`.
+- **13:42Z:** an append-only section in `scripts/test-medusa-commerce.mjs` and the probe `apps/medusa/tests/commerce-surface/probes/p8-s9-events.cjs`. The payments P4/P5a section merged first as section 7, so S9 runs as section 8 (renumbered on merge, content unchanged).
 
 Root re-pins the M1b fingerprints of `medusa-proof.ts`, `medusa-proof-core.ts`, `medusa-private.ts` and `packages/commerce/package.json` in its own pull request after review. This step does not touch the policy file.
 
@@ -403,7 +403,7 @@ The user-bridge proof (`v1.`) and the service proof never cross: tests sign with
 
 **Coordinator decision 2026-12-06 13:31Z (delegated), for the founder's review: hint-only subscribers.** Medusa subscribes to `order.placed`, `payment.capture.created`, `payment.captured`, `payment.refund.created` and `order.canceled`, and posts an HMAC-signed, ids-only hint (`medusa-hint.v1`, producer `vynvori-medusa`, header `x-vynvori-event-signature: e1.<keyId>.<unix seconds>.<base64url>`, domain `vynvori.commerce-event.v1\n`). The receiver never trusts a hint's content: it always re-fetches the order through the service read. Refund and cancel hints park as `NOT_HANDLED_YET` until S10. The pull reconciler is the delivery guarantee (D8): a lost hint costs only latency. Publishing is off while both hint settings are unset.
 
-**Executed facts (local probe, feedback only until CI runs section 7):**
+**Executed facts (local probe, feedback only until CI runs section 8):**
 - `s9.capture_moves_order_updated_at` = false: a capture after placement does not move `order.updated_at` in Medusa 2.23.1. A pull keyed on the order row would never see a late capture whose hint was lost.
 - So the changed listing is keyed on an order's **activity**: the latest of the order row, its live payments, and their captures and refunds, truncated to milliseconds, with the id as tie-break (`s9.capture_moves_order_activity`, `s9.refund_returns_order_to_pull`, `s9.changed_orders_cursor_exact`). These table names are Medusa 2.23.1 internals: recheck at every Medusa upgrade.
 - `s9.changed_orders_channel_scoped`, `s9.changed_orders_horizon_holds`, `s9.service_read_route`, `s9.hint_events_on_place_and_capture`, `s9.subscriber_hints_resolve_order`, `s9.cancel_refund_hints_and_read`, `s9.subscriber_off_when_unset`.
@@ -422,7 +422,7 @@ The user-bridge proof (`v1.`) and the service proof never cross: tests sign with
   - **Exposure:** the `/vynvori/internal/*` routes sit outside the foundation boundary; they are protected by the service proof and, in staging, by Cloud Run IAM.
   - **INFO:** the activity query scans the channel's orders; parked `NOT_CAPTURED` events accumulate until S10 handles them.
 
-**NOT_RUN in this step:** the database suites and section 7 of the harness count only in CI; every local Postgres result is feedback.
+**NOT_RUN in this step:** the database suites and section 8 of the harness count only in CI; every local Postgres result is feedback.
 
 ## Resources
 

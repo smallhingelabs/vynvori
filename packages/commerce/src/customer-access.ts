@@ -21,12 +21,23 @@ export type CommerceStepRequest =
   | Readonly<{ step: "create-cart"; publishableKey: string; input: Readonly<{ storefrontId: string; regionId: string }> }>
   | Readonly<{ step: "personalized-lines"; publishableKey: string; cartId: string; input: Readonly<{ ownerUserId: string; quote: string }> }>
   | Readonly<{ step: "shipping"; publishableKey: string; cartId: string; input: Readonly<Record<string, string>> }>
-  | Readonly<{ step: "payment-session"; publishableKey: string; cartId: string; input: Readonly<{ providerId: string }> }>
+  | Readonly<{ step: "payment-session"; publishableKey: string; cartId: string; input: Readonly<{ tender: PaymentTender }> }>
+  | Readonly<{ step: "ctokens-balance"; publishableKey: string; cartId: string; input: Readonly<Record<string, never>> }>
   | Readonly<{ step: "complete"; publishableKey: string; cartId: string; input: Readonly<{ ownerUserId: string; quotes: string }> }>;
-/** Only ids leave a step; anything else in Medusa's answer is dropped by the transport. */
-export type CommerceStepResult = Readonly<{ cartId?: string; lineId?: string; paymentCollectionId?: string; orderId?: string }>;
+/** Payments P5a (ADR-0029 D1): the closed tender set. `sandbox` is the M4 sandbox's system provider (ADR-0030 D7). */
+export const PAYMENT_TENDERS = ["card", "ctokens", "sandbox"] as const;
+export type PaymentTender = (typeof PAYMENT_TENDERS)[number];
+/** The ctokens confirmation figures (P5a), whole ctokens, read on the server for the proven owner. */
+export type CtokensBalanceView = Readonly<{ totalCtokens: number; balanceCtokens: number; afterCtokens: number; sufficient: boolean; withinCaps: boolean }>;
+/**
+ * Only ids, the payment-session tender and card client secret, and the ctokens confirmation figures leave a step; anything
+ * else in Medusa's answer is dropped by the transport.
+ */
+export type CommerceStepResult = Readonly<{
+  cartId?: string; lineId?: string; paymentCollectionId?: string; orderId?: string; tender?: PaymentTender; cardClientSecret?: string; ctokens?: CtokensBalanceView;
+}>;
 /** The fixed S6 refusal codes the website maps (D16). Anything unrecognised is `UNAVAILABLE`. */
-export type CommerceStepErrorCode = "NOT_FOUND" | "QUOTE_REJECTED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE" | "STEP_REFUSED" | "REAUTH_REQUIRED" | "UNAVAILABLE";
+export type CommerceStepErrorCode = "NOT_FOUND" | "QUOTE_REJECTED" | "LINE_CONFLICT" | "CART_NOT_OPEN" | "CART_NOT_COMPLETABLE" | "STEP_REFUSED" | "TENDER_UNAVAILABLE" | "REAUTH_REQUIRED" | "UNAVAILABLE";
 export class CommerceStepError extends Error {
   constructor(readonly code: CommerceStepErrorCode) { super(code); this.name = "CommerceStepError"; }
 }

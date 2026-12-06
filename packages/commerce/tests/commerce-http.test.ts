@@ -53,7 +53,8 @@ function world() {
       cart.lines.push(quote.quoteId as string); return { cartId, lineId: "cali_" + cart.lines.length };
     },
     async setShipping(secret, cartId) { calls.push("setShipping"); owned(secret, cartId); },
-    async createPaymentSession(secret, cartId) { calls.push("createPaymentSession"); owned(secret, cartId); },
+    async createPaymentSession(secret, cartId, tender) { calls.push(`createPaymentSession:${tender}`); owned(secret, cartId); return tender === "card" ? { tender, cardClientSecret: CARD_CLIENT_SECRET } : { tender }; },
+    async readCtokensBalance(secret, cartId) { calls.push("readCtokensBalance"); owned(secret, cartId); return { totalCtokens: 3699, balanceCtokens: 5000, afterCtokens: 1301, sufficient: true, withinCaps: true }; },
     async complete(secret, cartId, input) {
       calls.push("complete"); const cart = owned(secret, cartId);
       if (cart.completed) throw new CommerceBridgeError("CART_NOT_OPEN");
@@ -127,8 +128,13 @@ async function quoteFor(http: Http, session = ALICE_SESSION) {
 async function cartFor(http: Http, session = ALICE_SESSION) {
   return (await read(await http.createCart(call("/api/v1/commerce/carts", { session, body: {} })))).body.cart.cartId as string;
 }
-const checkoutBody = (quoteIds: string[]) => ({ quoteIds, shippingOptionId: "so_SYN1", paymentProviderId: "pp_system_default", firstName: "Syn", lastName: "Thetic",
+const checkoutBody = (quoteIds: string[]) => ({ quoteIds });
+const paymentBody = (tender = "sandbox") => ({ tender, shippingOptionId: "so_SYN1", firstName: "Syn", lastName: "Thetic",
   address1: "1 Synthetic Way", city: "Testville", postalCode: "0000", countryCode: "au" });
+const CARD_CLIENT_SECRET = "pi_SYNTHETIC1_secret_SYNTHETIC2";
+async function paid(http: Http, cartId: string, tender = "sandbox", session = ALICE_SESSION) {
+  return read(await http.preparePayment(call("/x", { session, body: paymentBody(tender) }), { id: cartId }));
+}
 
 test("closed gate: every route answers 503 COMMERCE_DISABLED before reading the session, with no dependencies at all", async () => {
   const http = commerceHttpHandlers({ ...CONFIG, gateOpen: false });
@@ -136,6 +142,7 @@ test("closed gate: every route answers 503 COMMERCE_DISABLED before reading the 
     ["quote", call("/x", { session: ALICE_SESSION, body: {} }), { id: COMP }], ["createCart", call("/x", { session: ALICE_SESSION, body: {} }), {}],
     ["readCart", call("/x", { session: ALICE_SESSION }), { id: "cart_1" }], ["addItem", call("/x", { session: ALICE_SESSION, body: {} }), { id: "cart_1" }],
     ["checkout", call("/x", { session: ALICE_SESSION, body: {} }), { id: "cart_1" }], ["readOrder", call("/x"), { id: "order_1" }],
+    ["preparePayment", call("/x", { session: ALICE_SESSION, body: {} }), { id: "cart_1" }], ["readCtokensBalance", call("/x", { session: ALICE_SESSION }), { id: "cart_1" }],
   ];
   for (const [name, request, params] of routes) {
     const { status, body } = await read(await http[name](request, params));
@@ -190,11 +197,12 @@ test("sandbox journey: quote, cart, add item, checkout, read own order; replays 
   assert.deepEqual(calls.filter(c => c.startsWith("addPersonalizedLine")), [`addPersonalizedLine:${ALICE}`], "Medusa called once, with the session's own owner");
   const conflict = await read(await http.addItem(call(itemPath, { session: ALICE_SESSION, body: { quoteId: randomUUID() }, key }), { id: cartId }));
   assert.equal(conflict.status, 409); assert.equal(conflict.body.error.code, "COMMERCE_IDEMPOTENCY_CONFLICT");
+  assert.equal((await paid(http, cartId)).status, 200);
   const checkoutKey = nextKey(), checkoutPath = `/api/v1/commerce/carts/${cartId}/checkout`;
   const done = await read(await http.checkout(call(checkoutPath, { session: ALICE_SESSION, body: checkoutBody([quoteId]), key: checkoutKey }), { id: cartId }));
   assert.equal(done.status, 201);
   const orderId = done.body.order.orderId as string;
-  assert.deepEqual(calls.slice(-3), ["setShipping", "createPaymentSession", "complete"]);
+  assert.deepEqual(calls.slice(-3), ["setShipping", "createPaymentSession:sandbox", "complete"]);
   const again = await read(await http.checkout(call(checkoutPath, { session: ALICE_SESSION, body: checkoutBody([quoteId]), key: checkoutKey }), { id: cartId }));
   assert.deepEqual(again, done, "a retried checkout replays; it never completes twice");
   assert.equal(calls.filter(c => c === "complete").length, 1);
@@ -295,11 +303,12 @@ test("Medusa refusals map to fixed D16 codes; a known refusal is stored, an unkn
   // Security review: once an earlier step of the request acted, a later reauth must not release the key.
   const late = setup({}, { bridge: { ...world().deps.bridge!, async setShipping() {}, async createPaymentSession() { throw new CommerceBridgeError("REAUTH_REQUIRED"); } } });
   const lateQuote = (await quoteFor(late.http)).body.quote.quoteId as string, lateCart = await cartFor(late.http);
+  void lateQuote;
   const lateKey = nextKey();
-  assert.equal((await late.http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([lateQuote]), key: lateKey }), { id: lateCart })).status, 401);
-  const lateReplay = await read(await late.http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([lateQuote]), key: lateKey }), { id: lateCart }));
-  assert.equal(lateReplay.status, 401, "the refusal after shipping acted is stored, so the same key never runs checkout again");
-  assert.equal(late.idem.size, 1 + 1, "cart key plus checkout key are both kept");
+  assert.equal((await late.http.preparePayment(call("/x", { session: ALICE_SESSION, body: paymentBody(), key: lateKey }), { id: lateCart })).status, 401);
+  const lateReplay = await read(await late.http.preparePayment(call("/x", { session: ALICE_SESSION, body: paymentBody(), key: lateKey }), { id: lateCart }));
+  assert.equal(lateReplay.status, 401, "the refusal after shipping acted is stored, so the same key never runs the payment step again");
+  assert.equal(late.idem.size, 1 + 1, "cart key plus payment key are both kept");
 
   // Security review: if storing the outcome fails after Medusa acted, the caller still learns the order id.
   const lost = setup({}, { idempotency: { ...world().deps.idempotency!, async finish() { throw new Error("db down"); } } });
@@ -307,6 +316,7 @@ test("Medusa refusals map to fixed D16 codes; a known refusal is stored, an unkn
   const lostCart = (await read(await lost.http.createCart(call("/x", { session: ALICE_SESSION, body: {} })))).body.cart.cartId as string;
   assert.match(lostCart, /^cart_/, "a created cart is answered even when its outcome could not be stored");
   await lost.http.addItem(call("/x", { session: ALICE_SESSION, body: { quoteId: lostQuote } }), { id: lostCart });
+  await paid(lost.http, lostCart);
   const done = await read(await lost.http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([lostQuote]) }), { id: lostCart }));
   assert.equal(done.status, 201); assert.match(done.body.order.orderId, /^order_/);
 });
@@ -318,6 +328,8 @@ test("no Medusa credential, customer token or signature reaches the browser in a
   const quoteId = (await q.clone().json()).quote.quoteId; responses.push(q);
   const cartResponse = await http.createCart(call("/x", { session: ALICE_SESSION, body: {} })); const cartId = (await cartResponse.clone().json()).cart.cartId; responses.push(cartResponse);
   responses.push(await http.addItem(call("/x", { session: ALICE_SESSION, body: { quoteId } }), { id: cartId }));
+  responses.push(await http.preparePayment(call("/x", { session: ALICE_SESSION, body: paymentBody("ctokens") }), { id: cartId }));
+  responses.push(await http.readCtokensBalance(call("/x", { session: ALICE_SESSION }), { id: cartId }));
   responses.push(await http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([quoteId]) }), { id: cartId }));
   responses.push(await http.readCart(call("/x", { session: BOB_SESSION }), { id: cartId }));
   for (const response of responses) {
@@ -335,4 +347,38 @@ test("the payload sent to Medusa is exactly the signed fields plus the signature
   const payload = signedQuotePayload(record);
   assert.equal("idempotencyKey" in payload, false);
   assert.equal(payload.signature, "e".repeat(64)); assert.equal(payload.contentSha256, "f".repeat(64));
+});
+
+test("Payments P5a: the tender comes from the closed set; card answers its client secret once; the balance is the owner's only", async () => {
+  const { http, calls } = setup();
+  const cartId = await cartFor(http), bobCart = await cartFor(http, BOB_SESSION);
+  for (const body of [paymentBody("stripe"), { ...paymentBody("card"), paymentProviderId: "pp_vynvori-stripe_card" }, { ...paymentBody("card"), amount: 1 },
+    { ...paymentBody("ctokens"), spentTodayCtokens: 0 }, { ...paymentBody("ctokens"), subject: "0123456789abcdef01234567" }, (({ tender: _t, ...rest }) => rest)(paymentBody())])
+    assert.equal((await http.preparePayment(call("/x", { session: ALICE_SESSION, body }), { id: cartId })).status, 400, JSON.stringify(body));
+  assert.equal(calls.filter(c => c.startsWith("createPaymentSession")).length, 0, "a refused body never reaches Medusa");
+  const key = nextKey();
+  const card = await read(await http.preparePayment(call("/x", { session: ALICE_SESSION, body: paymentBody("card"), key }), { id: cartId }));
+  assert.equal(card.status, 200); assert.deepEqual(card.body.payment, { tender: "card", cardClientSecret: CARD_CLIENT_SECRET });
+  const replay = await read(await http.preparePayment(call("/x", { session: ALICE_SESSION, body: paymentBody("card"), key }), { id: cartId }));
+  assert.deepEqual(replay.body.payment, { tender: "card", cardClientSecretOmitted: true }, "the stored replay never holds the client secret");
+  assert.equal(calls.filter(c => c === "createPaymentSession:card").length, 1);
+  const ctokens = await read(await http.preparePayment(call("/x", { session: ALICE_SESSION, body: paymentBody("ctokens") }), { id: cartId }));
+  assert.deepEqual(ctokens.body.payment, { tender: "ctokens" });
+  const balance = await read(await http.readCtokensBalance(call("/x", { session: ALICE_SESSION }), { id: cartId }));
+  assert.deepEqual(balance.body, { ctokens: { totalCtokens: 3699, balanceCtokens: 5000, afterCtokens: 1301, sufficient: true, withinCaps: true } });
+  for (const response of [await http.preparePayment(call("/x", { session: BOB_SESSION, body: paymentBody("ctokens") }), { id: cartId }),
+    await http.readCtokensBalance(call("/x", { session: BOB_SESSION }), { id: cartId })]) {
+    const { status, body } = await read(response); assert.equal(status, 404); assert.equal(body.error.code, "COMMERCE_NOT_FOUND");
+  }
+  void bobCart;
+  const closed = setup({}, { bridge: { ...world().deps.bridge!, async readCtokensBalance() { throw new CommerceBridgeError("TENDER_UNAVAILABLE"); },
+    async createPaymentSession() { throw new CommerceBridgeError("TENDER_UNAVAILABLE"); } } });
+  const closedCart = await cartFor(closed.http);
+  for (const response of [await closed.http.readCtokensBalance(call("/x", { session: ALICE_SESSION }), { id: closedCart }),
+    await closed.http.preparePayment(call("/x", { session: ALICE_SESSION, body: paymentBody("ctokens") }), { id: closedCart })]) {
+    const { status, body } = await read(response); assert.equal(status, 422); assert.equal(body.error.code, "COMMERCE_TENDER_UNAVAILABLE");
+  }
+  const lying = setup({}, { bridge: { ...world().deps.bridge!, async setShipping() {}, async createPaymentSession() { return { tender: "card" as const }; } } });
+  const lyingCart = await cartFor(lying.http);
+  assert.equal((await lying.http.preparePayment(call("/x", { session: ALICE_SESSION, body: paymentBody("card") }), { id: lyingCart })).status, 503, "card without a client secret is unavailable, never a half-open payment");
 });
