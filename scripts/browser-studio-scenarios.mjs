@@ -254,7 +254,14 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
     // The view tabs are plain links, so a click on one is a document load, exactly like `goto`. The WebKit CI log showed every one of the ten
     // "access control checks" page errors sitting right before such a click (a `?view=` document request), with the prefetch batch that Next starts
     // after a router refresh cancelled by that load. The router must be quiet before the click, as it is before `goto` and `reload`.
-    const viewTo = async (page, name, id) => { await page.settleRsc(DOCUMENT_QUIET_MS); await page.locator('nav[aria-label="Views of this project"] a', { hasText: name }).first().click(); await onScreen(page, id); };
+    // Playwright scrolls the link into view before it clicks, and that scroll makes Next start its viewport prefetches (the header links) at the very
+    // moment of the click (CI log of #175: the batch started 6 ms before the `?view=` document request even after 1.5 s of quiet). So scroll first,
+    // let the router go quiet, then click.
+    const viewTo = async (page, name, id) => {
+      const tab = page.locator('nav[aria-label="Views of this project"] a', { hasText: name }).first();
+      await tab.scrollIntoViewIfNeeded(); await page.settleRsc(DOCUMENT_QUIET_MS);
+      await tab.click(); await onScreen(page, id);
+    };
     const askFinalQuote = async page => { const before = page.api.started; await page.locator('[data-st-sim="final-quote"]').click(); await afterRequest(page, before); await onScreen(page, "ST-14"); };
 
     // ---------- the journey, in pieces ----------
