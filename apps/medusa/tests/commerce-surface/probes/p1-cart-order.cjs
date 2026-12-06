@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const { Modules } = require("@medusajs/framework/utils");
 const { seedSyntheticChannel, flows } = require("./fixture.cjs");
-const { settle, fact } = require("./util.cjs");
+const { settle, fact, expectError } = require("./util.cjs");
 
 exports.default = async function ({ container }) {
   const query = container.resolve("query");
@@ -16,7 +16,10 @@ exports.default = async function ({ container }) {
   const [v1] = s.variants;
   const hooks = [];
   flows.addToCartWorkflow.hooks.validate(async ({ input, cart }) => { hooks.push({ hook: "addToCart.validate", cart: cart.id, items: input.items.length }); });
-  flows.completeCartWorkflow.hooks.validate(async ({ cart }) => { hooks.push({ hook: "completeCart.validate", lines: cart.items.map(i => ({ md: i.metadata, up: Number(i.unit_price), custom: i.is_custom_price })) }); });
+  // M4 S6 (founder grant 2026-12-06): completeCart.validate now belongs to the production guard (src/workflows/hooks), and 2.23.1
+  // takes ONE handler per hook, so this probe no longer observes it. The s6 harness facts prove the guard runs before payment
+  // authorization and sees line metadata and custom prices.
+  await expectError(Promise.resolve().then(() => flows.completeCartWorkflow.hooks.validate(async () => {})), /Cannot define multiple hook handlers/, "hook.single_handler_per_hook");
   flows.completeCartWorkflow.hooks.beforePaymentAuthorization(async () => { hooks.push({ hook: "completeCart.beforePaymentAuthorization" }); });
   flows.completeCartWorkflow.hooks.orderCreated(async ({ order_id }) => { hooks.push({ hook: "completeCart.orderCreated", order_id }); });
 
@@ -67,10 +70,9 @@ exports.default = async function ({ container }) {
   hooks.length = 0;
   const { result: completed } = await flows.completeCartWorkflow(container).run({ input: { id: cart.id } });
   const completeEvents = await drain();
-  assert.deepEqual(hooks.map(h => h.hook), ["completeCart.validate", "completeCart.beforePaymentAuthorization", "completeCart.orderCreated"]);
-  assert.deepEqual(hooks[0].lines, [{ md: { personalization_key: "k1" }, up: 29.99, custom: true }]);
-  assert.equal(hooks[2].order_id, completed.id);
-  fact("hook.completeCart.order_and_payload", { order: ["validate", "beforePaymentAuthorization", "orderCreated"], validateSeesLineMetadataAndCustomPrice: true });
+  assert.deepEqual(hooks.map(h => h.hook), ["completeCart.beforePaymentAuthorization", "completeCart.orderCreated"]);
+  assert.equal(hooks[1].order_id, completed.id);
+  fact("hook.completeCart.order_and_payload", { order: ["beforePaymentAuthorization", "orderCreated"], validate: "owned by the S6 guard; see s6 facts" });
   const placed = completeEvents.filter(e => e.name === "order.placed");
   assert.deepEqual(placed.map(e => e.data), [{ id: completed.id }]);
   fact("event.order.placed", { data: placed[0].data });
