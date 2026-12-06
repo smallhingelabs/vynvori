@@ -108,6 +108,14 @@ export async function insertQuote(db: CommerceDb, record: CommerceQuoteRecordV1,
   const quote = parsed.data as CommerceQuoteRecordV1;
   check(isUuid(quote.quoteId) && isUuid(quote.ownerUserId) && isUuid(quote.compositionId) && isUuid(quote.compositionVersionId));
   check(canonicalIso(quote.issuedAt) && canonicalIso(quote.expiresAt) && matches(requestSha256, HEX64));
+  const replayOf = async (onConflict: "IDEMPOTENCY_CONFLICT" | "QUOTE_ID_CONFLICT"): Promise<{ quote: CommerceQuoteRecordV1; replayed: boolean } | null> => {
+    const existing = (await db.query<QuoteRow>(
+      `SELECT ${QUOTE_COLUMNS} FROM ${S}.commerce_quotes WHERE owner_user_id = $1 AND idempotency_key = $2`, [quote.ownerUserId, quote.idempotencyKey],
+    )).rows[0];
+    if (!existing) return null;
+    if (existing.request_sha256 !== requestSha256) fail(onConflict);
+    return { quote: rowToQuote(existing), replayed: true };
+  };
   let inserted: QuoteRow[];
   try {
     inserted = (await db.query<QuoteRow>(
@@ -120,16 +128,21 @@ export async function insertQuote(db: CommerceDb, record: CommerceQuoteRecordV1,
         quote.signature, quote.idempotencyKey, requestSha256],
     )).rows;
   } catch (error) {
-    if (pgCode(error) === "23505" && /^commerce_quotes_(pkey|content_sha256_key)$/.test(pgConstraint(error))) fail("QUOTE_ID_CONFLICT");
+    if (pgCode(error) === "23505" && /^commerce_quotes_(pkey|content_sha256_key)$/.test(pgConstraint(error))) {
+      // ON CONFLICT arbitrates only (owner, key). A concurrent insert of the SAME request reaches the quote id or content hash
+      // index first and raises 23505 here after the winner commits. Re-read by (owner, key): the same request is a replay; a
+      // different request under that key, or no row under it (the id or hash belongs to another key), is QUOTE_ID_CONFLICT.
+      // Outside a transaction only: inside one, the failed INSERT has aborted it and this read throws instead of answering.
+      const replay = await replayOf("QUOTE_ID_CONFLICT");
+      if (replay) return replay;
+      fail("QUOTE_ID_CONFLICT");
+    }
     throw error;
   }
   if (inserted[0]) return { quote: rowToQuote(inserted[0]), replayed: false };
-  const existing = (await db.query<QuoteRow>(
-    `SELECT ${QUOTE_COLUMNS} FROM ${S}.commerce_quotes WHERE owner_user_id = $1 AND idempotency_key = $2`, [quote.ownerUserId, quote.idempotencyKey],
-  )).rows[0];
-  if (!existing) fail("CORRUPT_ROW"); // the conflicting row is committed and immutable, so it must be visible
-  if (existing!.request_sha256 !== requestSha256) fail("IDEMPOTENCY_CONFLICT");
-  return { quote: rowToQuote(existing!), replayed: true };
+  const replay = await replayOf("IDEMPOTENCY_CONFLICT");
+  if (!replay) fail("CORRUPT_ROW"); // the conflicting row is committed and immutable, so it must be visible
+  return replay!;
 }
 
 /** Owner-scoped read: another owner's quote id reads exactly like a missing one (null), never a distinguishable error. */
