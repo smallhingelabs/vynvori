@@ -6,6 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Pool, type Client } from "pg";
 import type { ProviderOutcomeEvidencePort } from "@vynvori/contracts/ledger-internal";
+import { findOrphanedReservations } from "../src/ledger-invariants";
 import { ledgerMigrationPlan } from "../src/ledger-migrations";
 import { claimPromo, getPromoClaim, markPromoOutcome } from "../src/ledger-promo";
 import { authorizeQuote, recordWorkflowRef, type ReservationRecord } from "../src/ledger-reservations";
@@ -14,7 +15,7 @@ import { openSystemCase, transitionCase } from "../src/support-cases";
 import { supportMigrationPlan } from "../src/support-migrations";
 import {
   RECONCILIATION_CODES, approveReconciliation, customerHoldView, escalateReconciliation, proposeReconciliation, readReconciliationCase, readVendorCost, reconciliationOverview,
-  type ApproveReconciliationInput, type ProposeReconciliationInput,
+  type ApproveReconciliationInput, type OrphanFinderPort, type OwnerHoldAmountsPort, type ProposeReconciliationInput, type VendorCostPort,
 } from "../src/support-reconciliation";
 import { registerSyntheticGrantSource, grantSyntheticCredits, syntheticProfileWithWallet } from "./ledger-fixture";
 import { SYNTHETIC_BUNDLE_HOLD, SYNTHETIC_CHARGES, SYNTHETIC_HOLDS, consent, currentPricePolicy, eligibilityPort, issueTestQuote } from "./ledger-reservation-fixture";
@@ -108,8 +109,7 @@ test("pure: the library takes no owner, no amount, no state and no time, reads n
   assert.deepEqual(keys("EscalateSchema"), ["actorProfileId", "caseId", "commandKey", "correlationId", "expectedRevision", "reasonCode", "storefrontId"]);
   for (const name of ["ProposeSchema", "ApproveSchema", "EscalateSchema"]) assert.ok(!/\b(amount|units|price|cents|currency|owner|userId|state|settled|released|at)\b/i.test(keys(name).join(" ").replace(/stepUpAt/, "")), name + " has no amount, state, owner or time field");
   assert.ok(!/"clean"|reconciled_unknown|\bdefault\w*Outcome\b/.test(source), "no default or third outcome");
-  const sqlText = [...source.matchAll(/"SELECT [^"]*"/g)].map(match => match[0]).filter(text => /vendor_cost_evidence/.test(text));
-  assert.equal(sqlText.length, 1, "vendor_cost_evidence is read in exactly one place: readVendorCost, over its own handle");
+  assert.ok(!/vynvori_ledger|vendor_cost_evidence|credit_reservations|from "\.\/ledger-/.test(source), "the module names no ledger table and imports no ledger module: every ledger read is a port (ledger isolation rules stay untouched)");
   assert.equal(RECONCILIATION_CODES.length, new Set(RECONCILIATION_CODES).size);
 });
 
@@ -163,17 +163,17 @@ test("pure: malformed input and configuration are INVALID_REQUEST before any SQL
   }
   assert.deepEqual(await escalateReconciliation(pool, { actorProfileId: randomUUID(), caseId: randomUUID(), storefrontId: STORE, reasonCode: "Bad Reason", expectedRevision: 1, commandKey: "e-1" }), { ok: false, code: "INVALID_REQUEST" });
   assert.deepEqual(await readReconciliationCase(pool, { actorProfileId: "x", caseId: randomUUID(), storefrontId: STORE }), { ok: false, code: "INVALID_REQUEST" });
-  assert.deepEqual(await customerHoldView(pool, pool as never, "x", randomUUID()), { ok: false, code: "INVALID_REQUEST" });
-  assert.deepEqual(await reconciliationOverview(pool, pool as never, { actorProfileId: randomUUID(), storefrontId: STORE, olderThan: new Date(Number.NaN) }), { ok: false, code: "INVALID_REQUEST" });
+  assert.deepEqual(await customerHoldView(pool, { amountsFor: async () => ({ heldUnits: 0, settledUnits: 0, releasedUnits: 0 }) }, "x", randomUUID()), { ok: false, code: "INVALID_REQUEST" });
+  assert.deepEqual(await reconciliationOverview(pool, { findOrphans: async () => ({ orphans: [], truncated: false }) }, { actorProfileId: randomUUID(), storefrontId: STORE, olderThan: new Date(Number.NaN) }), { ok: false, code: "INVALID_REQUEST" });
   assert.equal(calls.length, 0);
   assert.equal(portReads, 0);
 });
 
 test("pure: the port's evidence is re-validated; absent, throwing, wrong-kind, other-operation or invoice-shaped evidence reaches the database as NO reference", async () => {
   const caseId = randomUUID(), proposalId = randomUUID();
-  const refFor = async (evidenceFor: ProviderOutcomeEvidencePort["evidenceFor"] | undefined, outcome: Outcome = "reconciled_delivered") => {
+  const refFor = async (evidenceFor: ((operationId: string) => Promise<unknown>) | undefined, outcome: Outcome = "reconciled_delivered") => {
     const { pool, calls } = fakePool(async () => ({ rows: [{ r: { ok: true, code: "OK", caseId, proposalId, outcome, replayed: false } }] }));
-    await proposeReconciliation(pool, proposeInput({ caseId, outcome, operationId: "op-1" }), { providerEvidence: evidenceFor ? { evidenceFor } as ProviderOutcomeEvidencePort : undefined }, CONFIG);
+    await proposeReconciliation(pool, proposeInput({ caseId, outcome, operationId: "op-1" }), { providerEvidence: evidenceFor ? { evidenceFor } as unknown as ProviderOutcomeEvidencePort : undefined }, CONFIG);
     return calls[0]!.values[7];
   };
   assert.equal(await refFor(async () => ({ transition: "settle", operationId: "op-1", evidenceKind: "persisted_delivered", evidenceRef: "ref-1", hasVerifiedManifestHash: true, ownerAndRightsVerified: true })), "ref-1");
@@ -221,17 +221,26 @@ test("pure: database answers map to typed results; the raw driver error is dropp
   assert.equal(calls[0]!.values[10], null, "an unset window is passed as null (the database denies)");
 });
 
-test("pure: the vendor-cost read refuses the runtime handle and the customer view is built from named fields only", async () => {
+test("pure: a vendor-cost handle that is not a port is refused, port output is validated, and the customer view is built from named fields only", async () => {
   const { pool } = fakePool(async () => { throw new Error("must not be called"); });
-  assert.deepEqual(await readVendorCost(pool, pool as never, { actorProfileId: randomUUID(), caseId: randomUUID(), storefrontId: STORE }), { ok: false, code: "INVALID_REQUEST" }, "the same handle as the runtime is refused");
-  const caseId = randomUUID();
+  assert.deepEqual(await readVendorCost(pool, pool as never, { actorProfileId: randomUUID(), caseId: randomUUID(), storefrontId: STORE }), { ok: false, code: "INVALID_REQUEST" }, "a database handle is not a cost port");
+  const caseId = randomUUID(), operationId = "op-1";
+  const costDb = fakePool(async () => ({ rows: [{ r: { ok: true, code: "OK", caseId, operationId, ownerProfileId: randomUUID() } }] })).pool;
+  const line = { evidenceKind: "invoice", evidenceRef: "inv-1", amountUsdMicros: 5, recordedAt: "2026-12-06T00:00:00.000Z" };
+  const read = (lines: unknown) => readVendorCost(costDb, { costFor: async () => lines } as unknown as VendorCostPort, { actorProfileId: randomUUID(), caseId, storefrontId: STORE });
+  assert.deepEqual(await read([line]), { ok: true, lines: [line] });
+  assert.deepEqual(await read([{ ...line, extra: 1 }]), { ok: false, code: "UNAVAILABLE" }, "an unexpected field");
+  assert.deepEqual(await read([{ ...line, evidenceKind: "settled" }]), { ok: false, code: "UNAVAILABLE" });
+  assert.deepEqual(await read([{ ...line, amountUsdMicros: -1 }]), { ok: false, code: "UNAVAILABLE" });
+  assert.deepEqual(await readVendorCost(costDb, { costFor: async () => { throw new Error("down"); } } as unknown as VendorCostPort, { actorProfileId: randomUUID(), caseId, storefrontId: STORE }), { ok: false, code: "UNAVAILABLE" });
   const db = fakePool(async () => ({ rows: [{ r: { ok: true, code: "OK", caseId, state: "reconciling", operationId: "op-1" } }] })).pool;
-  const ledger = { query: async () => ({ rows: [{ state: "reconciliation_hold", hold_units: "4", charge_units: "3", staff: "leak", evidence_ref: "leak" }] }) };
-  const view = await customerHoldView(db, ledger as never, randomUUID(), caseId);
+  const amounts = (value: unknown): OwnerHoldAmountsPort => ({ amountsFor: async () => value as never });
+  const view = await customerHoldView(db, amounts({ heldUnits: 4, settledUnits: 0, releasedUnits: 0, staff: "leak", evidenceRef: "leak" }), randomUUID(), caseId);
   assert.deepEqual(view, { ok: true, view: { caseId, status: "open", heldUnits: 4, settledUnits: 0, releasedUnits: 0 } });
   assert.deepEqual(Object.keys((view as { view: object }).view).sort(), ["caseId", "heldUnits", "releasedUnits", "settledUnits", "status"]);
-  const bad = { query: async () => ({ rows: [{ state: "settled", hold_units: "x", charge_units: "1" }] }) };
-  assert.deepEqual(await customerHoldView(db, bad as never, randomUUID(), caseId), { ok: false, code: "UNAVAILABLE" });
+  assert.deepEqual(await customerHoldView(db, amounts({ heldUnits: "x", settledUnits: 1, releasedUnits: 0 }), randomUUID(), caseId), { ok: false, code: "UNAVAILABLE" });
+  assert.deepEqual(await customerHoldView(db, amounts({ heldUnits: -1, settledUnits: 1, releasedUnits: 0 }), randomUUID(), caseId), { ok: false, code: "UNAVAILABLE" });
+  assert.deepEqual(await customerHoldView(db, { amountsFor: async () => { throw new Error("down"); } }, randomUUID(), caseId), { ok: false, code: "UNAVAILABLE" });
 });
 
 // ---- Postgres -----------------------------------------------------------------------------------------------------------------------
@@ -282,6 +291,22 @@ test("SA7 hold reconciliation across support 0006 and ledger 0012 under dedicate
     costPool = await poolAsRole("reconciliation", roles.costReader, 1); pools.push(costPool);
     const url = assertDisposableTarget(supportTarget.url!, databaseFor("reconciliation")); url.pathname = "/" + databaseFor("reconciliation");
     ledger = new Pool({ connectionString: url.toString(), max: 2 }); ledger.on("error", () => undefined); pools.push(ledger);
+
+    /** The three ledger-side ports, wired over real ledger reads (the production adapters are an SA10 / ledger-lane item; they must use these roles). */
+    const finder: OrphanFinderPort = { findOrphans: async olderThan => { const report = await findOrphanedReservations(ledger, { olderThan }); return { orphans: report.orphans, truncated: report.truncated }; } };
+    const costPortFor = (reader: Pool): VendorCostPort => ({ costFor: async operationId => (await reader.query(
+      "SELECT evidence_kind, evidence_ref, amount_usd_micros::text AS amount, recorded_at FROM vynvori_ledger.vendor_cost_evidence WHERE operation_id = $1 ORDER BY recorded_at, evidence_id LIMIT 200", [operationId])).rows
+      .map(row => ({ evidenceKind: row.evidence_kind, evidenceRef: row.evidence_ref, amountUsdMicros: row.amount === null ? null : Number(row.amount), recordedAt: (row.recorded_at as Date).toISOString() })) });
+    const amountsPort: OwnerHoldAmountsPort = { amountsFor: async (owner, operationId) => {
+      const rows = (await ledger.query("SELECT state, hold_units::int AS hold, charge_units::int AS charge FROM vynvori_ledger.credit_reservations WHERE user_id = $1 AND operation_id = $2", [owner, operationId])).rows as { state: string; hold: number; charge: number }[];
+      let heldUnits = 0, settledUnits = 0, releasedUnits = 0;
+      for (const row of rows) {
+        if (row.state === "reconciliation_hold") heldUnits += row.hold;
+        else if (row.state === "settled") { settledUnits += row.charge; releasedUnits += row.hold - row.charge; }
+        else if (row.state === "released") releasedUnits += row.hold;
+      }
+      return { heldUnits, settledUnits, releasedUnits };
+    } };
 
     const staff = {
       support: await insertProfile(admin), a: await insertProfile(admin), b: await insertProfile(admin), finance: await insertProfile(admin), stranger: await insertProfile(admin),
@@ -347,7 +372,7 @@ test("SA7 hold reconciliation across support 0006 and ledger 0012 under dedicate
     const propose = (c: Case, subject: Subject, outcome: Outcome, over: Partial<ProposeReconciliationInput> = {}, deps?: { providerEvidence: ProviderOutcomeEvidencePort | undefined }) =>
       proposeReconciliation(runtime, { actorProfileId: staff.a, caseId: c.caseId, storefrontId: STORE, subjectKind: subject.kind, subjectId: subject.id, outcome, operationId: c.operationId, expectedRevision: c.revision,
         commandKey: key("propose"), stepUpAt: step(), ...over }, deps ?? { providerEvidence: port(c.operationId, outcome) }, CONFIG);
-    const approve = (c: Case, proposalId: string, outcome: Outcome, over: Partial<ApproveReconciliationInput> = {}, deps?: { providerEvidence: ProviderOutcomeEvidencePort | undefined }, config = CONFIG) =>
+    const approve = (c: Case, proposalId: string, outcome: Outcome, over: Partial<ApproveReconciliationInput> = {}, deps?: { providerEvidence: ProviderOutcomeEvidencePort | undefined }, config: { stepUpMaxAgeSeconds: number | undefined } = CONFIG) =>
       approveReconciliation(runtime, { actorProfileId: staff.b, caseId: c.caseId, storefrontId: STORE, proposalId, operationId: c.operationId, expectedRevision: c.revision,
         commandKey: key("approve"), stepUpAt: step(), ...over }, deps ?? { providerEvidence: port(c.operationId, outcome) }, config);
     const proposed = async (c: Case, subject: Subject, outcome: Outcome) => {
@@ -706,31 +731,42 @@ test("SA7 hold reconciliation across support 0006 and ledger 0012 under dedicate
 
       const fresh = await heldBundle();
       const open = await reconcileCase(fresh.user, fresh.r0.operationId);
-      const overview = await reconciliationOverview(runtime, ledger, { actorProfileId: staff.support, storefrontId: STORE, olderThan: new Date(Date.now() + 60_000) });
+      const overview = await reconciliationOverview(runtime, finder, { actorProfileId: staff.support, storefrontId: STORE, olderThan: new Date(Date.now() + 60_000) });
       assert.ok(overview.ok, JSON.stringify(overview));
       assert.ok(overview.overview.held.some(orphan => orphan.operationId === fresh.r0.operationId), "a held reservation with an open case here is listed");
       assert.ok(!overview.overview.held.some(orphan => orphan.operationId === h.r0.operationId), "a resolved hold is not");
-      assert.ok(overview.overview.heldWithoutCaseHere >= 1, "held reservations without a case here are only COUNTED (fresh.r1 has none)");
-      assert.ok(!JSON.stringify(overview.overview.held).includes(fresh.r1.operationId), "and never named");
+      assert.deepEqual(Object.keys(overview.overview).sort(), ["held", "truncated"], "no count of anything outside this storefront or without a case");
+      assert.equal(overview.overview.truncated, false);
+      assert.ok(!JSON.stringify(overview.overview).includes(fresh.r1.operationId), "a held reservation without a case here is not named");
+      // the staff member's own cases are not listed (nothing about one's own wallet)
+      const own = await heldBundle();
+      await issueGrant(admin, { profileId: own.user, role: "finance_analyst", permissions: resolver });
+      await reconcileCase(own.user, own.r0.operationId);
+      const ownView = await reconciliationOverview(runtime, finder, { actorProfileId: own.user, storefrontId: STORE, olderThan: new Date(Date.now() + 60_000) });
+      assert.ok(ownView.ok && !ownView.overview.held.some(orphan => orphan.operationId === own.r0.operationId), "own case excluded");
+      assert.ok(overview.overview.held.every(orphan => orphan.userId !== own.user));
+      const seenByOthers = await reconciliationOverview(runtime, finder, { actorProfileId: staff.support, storefrontId: STORE, olderThan: new Date(Date.now() + 60_000) });
+      assert.ok(seenByOthers.ok && seenByOthers.overview.held.some(orphan => orphan.operationId === own.r0.operationId), "but other staff do see it");
       assert.ok(open.caseId);
-      assert.deepEqual(await reconciliationOverview(runtime, ledger, { actorProfileId: staff.finance, storefrontId: STORE, olderThan: new Date(Date.now() + 60_000) }), { ok: false, code: "DENIED" });
-      const elsewhere = await reconciliationOverview(runtime, ledger, { actorProfileId: staff.stranger, storefrontId: OTHER_STORE, olderThan: new Date(Date.now() + 60_000) });
+      assert.deepEqual(await reconciliationOverview(runtime, finder, { actorProfileId: staff.finance, storefrontId: STORE, olderThan: new Date(Date.now() + 60_000) }), { ok: false, code: "DENIED" });
+      const elsewhere = await reconciliationOverview(runtime, finder, { actorProfileId: staff.stranger, storefrontId: OTHER_STORE, olderThan: new Date(Date.now() + 60_000) });
       assert.ok(elsewhere.ok && elsewhere.overview.held.length === 0, "the other storefront's staff see none of this storefront's operations (a bare count at most)");
-      assert.deepEqual(await reconciliationOverview(runtime, ledger, { actorProfileId: staff.stranger, storefrontId: STORE, olderThan: new Date(Date.now() + 60_000) }), { ok: false, code: "DENIED" }, "and cannot ask for this storefront's overview");
+      assert.deepEqual(await reconciliationOverview(runtime, finder, { actorProfileId: staff.stranger, storefrontId: STORE, olderThan: new Date(Date.now() + 60_000) }), { ok: false, code: "DENIED" }, "and cannot ask for this storefront's overview");
     });
 
     await t.test("vendor cost: only billing:view_vendor_cost reads it, over the dedicated read role's own handle; support, the runtime handle and the case owner cannot, and cost is never an input to a resolution", async () => {
       const h = await heldBundle();
       const c = await reconcileCase(h.user, h.r0.operationId);
       await admin.query("INSERT INTO vynvori_ledger.vendor_cost_evidence(evidence_id, operation_id, evidence_kind, evidence_ref, amount_usd_micros, recorded_by) VALUES (gen_random_uuid(), $1, 'invoice', 'inv-synthetic-1', 1234, 'synthetic'), (gen_random_uuid(), $1, 'unknown', 'unk-1', NULL, 'synthetic')", [h.r0.operationId]);
-      const cost = await readVendorCost(runtime, costPool, { actorProfileId: staff.finance, caseId: c.caseId, storefrontId: STORE });
+      const cost = await readVendorCost(runtime, costPortFor(costPool), { actorProfileId: staff.finance, caseId: c.caseId, storefrontId: STORE });
       assert.ok(cost.ok, JSON.stringify(cost));
       assert.deepEqual(cost.lines.map(line => [line.evidenceKind, line.evidenceRef, line.amountUsdMicros]).sort(), [["invoice", "inv-synthetic-1", 1234], ["unknown", "unk-1", null]]);
-      assert.deepEqual(await readVendorCost(runtime, costPool, { actorProfileId: staff.support, caseId: c.caseId, storefrontId: STORE }), { ok: false, code: "DENIED" }, "support holds case:read_evidence, not billing:view_vendor_cost");
-      assert.deepEqual(await readVendorCost(runtime, costPool, { actorProfileId: staff.a, caseId: c.caseId, storefrontId: STORE }), { ok: false, code: "DENIED" }, "resolvers do not see cost either");
-      assert.deepEqual(await readVendorCost(runtime, costPool, { actorProfileId: h.user, caseId: c.caseId, storefrontId: STORE }), { ok: false, code: "DENIED" });
-      assert.deepEqual(await readVendorCost(runtime, runtime, { actorProfileId: staff.finance, caseId: c.caseId, storefrontId: STORE }), { ok: false, code: "INVALID_REQUEST" }, "the runtime handle is refused before any SQL");
-      assert.deepEqual(await readVendorCost(runtime, costPool, { actorProfileId: staff.finance, caseId: randomUUID(), storefrontId: STORE }), { ok: false, code: "NOT_FOUND" });
+      assert.deepEqual(await readVendorCost(runtime, costPortFor(costPool), { actorProfileId: staff.support, caseId: c.caseId, storefrontId: STORE }), { ok: false, code: "DENIED" }, "support holds case:read_evidence, not billing:view_vendor_cost");
+      assert.deepEqual(await readVendorCost(runtime, costPortFor(costPool), { actorProfileId: staff.a, caseId: c.caseId, storefrontId: STORE }), { ok: false, code: "DENIED" }, "resolvers do not see cost either");
+      assert.deepEqual(await readVendorCost(runtime, costPortFor(costPool), { actorProfileId: h.user, caseId: c.caseId, storefrontId: STORE }), { ok: false, code: "DENIED" });
+      assert.deepEqual(await readVendorCost(runtime, runtime as never, { actorProfileId: staff.finance, caseId: c.caseId, storefrontId: STORE }), { ok: false, code: "INVALID_REQUEST" }, "a database handle is not a cost port");
+      assert.deepEqual(await readVendorCost(runtime, costPortFor(runtime), { actorProfileId: staff.finance, caseId: c.caseId, storefrontId: STORE }), { ok: false, code: "UNAVAILABLE" }, "a port built on the runtime role cannot read cost: the grant decides, not the library");
+      assert.deepEqual(await readVendorCost(runtime, costPortFor(costPool), { actorProfileId: staff.finance, caseId: randomUUID(), storefrontId: STORE }), { ok: false, code: "NOT_FOUND" });
       await assert.rejects(costPool.query("INSERT INTO vynvori_ledger.vendor_cost_evidence(evidence_id) VALUES (gen_random_uuid())"), sqlCode("42501"), "the cost reader cannot write");
       await assert.rejects(costPool.query("SELECT 1 FROM vynvori_ledger.wallets"), sqlCode("42501"), "nor read a wallet");
       // an invoice present, no provider evidence: the resolution stays impossible
@@ -743,18 +779,57 @@ test("SA7 hold reconciliation across support 0006 and ledger 0012 under dedicate
       const H0 = SYNTHETIC_HOLDS[0], C0 = SYNTHETIC_CHARGES[0];
       const c = await reconcileCase(h.user, h.r0.operationId);
       const keys = (value: object) => Object.keys(value).sort();
-      const open = await customerHoldView(runtime, ledger, h.user, c.caseId);
+      const open = await customerHoldView(runtime, amountsPort, h.user, c.caseId);
       assert.deepEqual(open, { ok: true, view: { caseId: c.caseId, status: "open", heldUnits: H0, settledUnits: 0, releasedUnits: 0 } });
       const proposalId = await proposed(c, reservation(h.r0), "reconciled_delivered");
-      assert.deepEqual(await customerHoldView(runtime, ledger, h.user, c.caseId), open, "a proposal changes nothing the customer sees");
+      assert.deepEqual(await customerHoldView(runtime, amountsPort, h.user, c.caseId), open, "a proposal changes nothing the customer sees");
       assert.ok((await approve(c, proposalId, "reconciled_delivered")).ok);
-      const resolved = await customerHoldView(runtime, ledger, h.user, c.caseId);
+      const resolved = await customerHoldView(runtime, amountsPort, h.user, c.caseId);
       assert.deepEqual(resolved, { ok: true, view: { caseId: c.caseId, status: "resolved", heldUnits: 0, settledUnits: C0, releasedUnits: H0 - C0 } });
       assert.deepEqual(keys((resolved as { view: object }).view), ["caseId", "heldUnits", "releasedUnits", "settledUnits", "status"]);
-      assert.deepEqual(await customerHoldView(runtime, ledger, staff.stranger, c.caseId), { ok: false, code: "NOT_FOUND" }, "another profile");
-      assert.deepEqual(await customerHoldView(runtime, ledger, h.user, randomUUID()), { ok: false, code: "NOT_FOUND" });
+      assert.deepEqual(await customerHoldView(runtime, amountsPort, staff.stranger, c.caseId), { ok: false, code: "NOT_FOUND" }, "another profile");
+      assert.deepEqual(await customerHoldView(runtime, amountsPort, h.user, randomUUID()), { ok: false, code: "NOT_FOUND" });
       const quarantine = await reconcileCase(h.user, "asset-" + randomUUID(), "under_review", "quarantine_review");
-      assert.deepEqual(await customerHoldView(runtime, ledger, h.user, quarantine.caseId), { ok: false, code: "NOT_FOUND" }, "a non-hold case is not shown here");
+      assert.deepEqual(await customerHoldView(runtime, amountsPort, h.user, quarantine.caseId), { ok: false, code: "NOT_FOUND" }, "a non-hold case is not shown here");
+    });
+
+    await t.test("a proposal does not outlive its proposer: after the proposer's grant is revoked the approval is refused (PROPOSER_NOT_ACTIVE), and a fresh proposal by a live person works", async () => {
+      const h = await heldBundle();
+      const c = await reconcileCase(h.user, h.r0.operationId);
+      const leaver = await insertProfile(admin);
+      const leaverGrant = await issueGrant(admin, { profileId: leaver, role: "finance_analyst", permissions: resolver });
+      const proposalId = await proposed(c, reservation(h.r0), "reconciled_delivered");
+      const stale = await propose(c, reservation(h.r0), "reconciled_delivered", { actorProfileId: leaver });
+      assert.ok(stale.ok, JSON.stringify(stale));
+      await admin.query("SELECT vynvori_support.staff_grant_revoke($1,$2,$3)", [leaverGrant, "synthetic_revocation", "founder-synthetic"]);
+      const before = await totals();
+      assert.deepEqual(await approve(c, stale.proposalId, "reconciled_delivered"), { ok: false, code: "PROPOSER_NOT_ACTIVE" });
+      assert.deepEqual(await totals(), before);
+      assert.equal(await resState(h.r0.reservationId), "reconciliation_hold");
+      assert.ok((await approve(c, proposalId, "reconciled_delivered")).ok, "the other proposal, by a live person, is approvable");
+    });
+
+    await t.test("replays need no port: a recorded proposal answers from the record when the port is down at retry time", async () => {
+      const h = await heldBundle();
+      const c = await reconcileCase(h.user, h.r0.operationId);
+      const commandKey = key("replay");
+      const first = await propose(c, reservation(h.r0), "reconciled_delivered", { commandKey });
+      assert.ok(first.ok, JSON.stringify(first));
+      assert.deepEqual(await propose(c, reservation(h.r0), "reconciled_delivered", { commandKey }, { providerEvidence: undefined }), { ...first, replayed: true });
+      assert.deepEqual(await propose(c, reservation(h.r0), "reconciled_delivered", { commandKey }, { providerEvidence: port(c.operationId, "reconciled_delivered", "plane-b/other-ref") }), { ...first, replayed: true });
+      assert.deepEqual(await propose(c, reservation(h.r0), "reconciled_uncharged_failure", { commandKey }), { ok: false, code: "IDEMPOTENCY_CONFLICT" });
+    });
+
+    await t.test("a case closed by one person through the plain transition command (no ledger call) leaves the hold held, and the customer is still shown it as OPEN with the held amount", async () => {
+      const h = await heldBundle();
+      const H0 = SYNTHETIC_HOLDS[0];
+      const c = await reconcileCase(h.user, h.r0.operationId);
+      const closed = await transitionCase(runtime, { actorProfileId: staff.a, caseId: c.caseId, storefrontId: STORE, toState: "resolved_upheld", expectedRevision: c.revision, reasonCode: "closed_by_one", commandKey: key() });
+      assert.ok(closed.ok, "the SA3 graph allows it: recorded as a residual risk in ADR-0027 SA7 (review M1)");
+      assert.equal(await resState(h.r0.reservationId), "reconciliation_hold");
+      assert.deepEqual(await customerHoldView(runtime, amountsPort, h.user, c.caseId), { ok: true, view: { caseId: c.caseId, status: "open", heldUnits: H0, settledUnits: 0, releasedUnits: 0 } },
+        "terminal case, hold still held: the customer is not told it is resolved");
+      assert.deepEqual(await propose(c, reservation(h.r0), "reconciled_delivered", { expectedRevision: closed.ok ? closed.revision : 0 }), { ok: false, code: "CASE_CLOSED" });
     });
 
     await t.test("concurrency: two approvers racing for one proposal produce exactly one ledger resolution, one decision and one winner; the other sees the closed case", async () => {

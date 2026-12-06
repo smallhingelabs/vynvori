@@ -240,8 +240,10 @@ BEGIN
 
   SELECT * INTO v_case FROM vynvori_support.support_cases c WHERE c.case_id = p_case_id AND c.storefront_id = p_storefront FOR UPDATE;
   IF NOT FOUND THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'NOT_FOUND'); END IF;
+  -- The hash covers WHAT is proposed, not the evidence presented now (as approve): a retry of a recorded proposal answers from the record even
+  -- when the port is unavailable or its reference moved on (security review L4).
   v_hash := vynvori_support.support_case_command_hash('reconcile-propose|' || p_subject_kind || '|' || p_subject_id::text || '|' || p_outcome || '|' || p_operation_id || '|'
-                                                     || COALESCE(p_evidence_ref, '') || '|' || p_expected_revision::text);
+                                                     || p_expected_revision::text);
   SELECT * INTO v_prior FROM vynvori_support.reconciliation_proposals p WHERE p.case_id = p_case_id AND p.command_key = p_command_key;
   IF FOUND THEN
     IF v_prior.command_hash <> v_hash OR v_prior.grant_id <> v_gate.g_grant_id THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'IDEMPOTENCY_CONFLICT'); END IF;
@@ -328,6 +330,14 @@ BEGIN
   IF NOT FOUND THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'PROPOSAL_NOT_FOUND'); END IF;
   SELECT g.profile_id INTO v_proposer_profile FROM vynvori_support.staff_grants g WHERE g.grant_id = v_proposal.grant_id;
   IF v_proposer_profile IS NOT DISTINCT FROM p_actor THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'SAME_APPROVER'); END IF;
+  -- Two live humans decide: the proposer must STILL hold an unrevoked, in-window grant of this permission in this storefront, otherwise a
+  -- proposal outlives the authority of the person who made it and the decision would rest on one person (security review L1).
+  IF NOT EXISTS (SELECT 1 FROM vynvori_support.staff_grants sg
+                  WHERE sg.profile_id = v_proposer_profile AND 'reconciliation:resolve' = ANY (sg.permissions) AND p_storefront = ANY (sg.storefront_scope)
+                    AND sg.valid_from <= pg_catalog.clock_timestamp() AND pg_catalog.clock_timestamp() < sg.valid_until
+                    AND NOT EXISTS (SELECT 1 FROM vynvori_support.staff_grant_events e WHERE e.grant_id = sg.grant_id AND e.event_kind = 'revoked')) THEN
+    RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'PROPOSER_NOT_ACTIVE');
+  END IF;
   IF v_case.subject_ref <> p_operation_id THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'OPERATION_MISMATCH'); END IF;
   IF p_evidence_ref IS NULL OR p_evidence_kind IS NULL THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'EVIDENCE_REQUIRED'); END IF;
   IF p_evidence_ref <> v_proposal.evidence_ref OR p_evidence_kind <> v_proposal.evidence_kind THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'EVIDENCE_CHANGED'); END IF;
@@ -413,7 +423,7 @@ $fn$;
 
 -- ---- staff read model --------------------------------------------------------------------------------------------------------------
 -- One authorized read, three views. 'overview' (no case): the open provider_unknown cases of this storefront (operation ids only, capped),
--- so the TypeScript layer can intersect them with the ledger finders. 'case': this case's proposals, decision and escalation. 'vendor_cost':
+-- so the TypeScript layer can intersect them with the ledger finders. 'case': this case's proposals, decision and escalation. 'cost':
 -- only the case's operation id and owner, so the TypeScript layer can read vendor cost over its OWN dedicated connection; this journal
 -- never touches vendor_cost_evidence. Permissions: case:read_evidence for overview and case, billing:view_vendor_cost for vendor_cost
 -- (a separate permission and a separate grant; support holds the first, finance_analyst and administrator the second). The case owner is
@@ -424,25 +434,28 @@ DECLARE
   v_gate record;
   v_case vynvori_support.support_cases%ROWTYPE;
   v_ops jsonb;
+  v_truncated boolean;
 BEGIN
-  IF p_actor IS NULL OR p_storefront IS NULL OR p_view IS NULL OR p_storefront !~ '^[a-z][a-z0-9-]{1,30}$' OR p_view NOT IN ('overview', 'case', 'vendor_cost')
+  IF p_actor IS NULL OR p_storefront IS NULL OR p_view IS NULL OR p_storefront !~ '^[a-z][a-z0-9-]{1,30}$' OR p_view NOT IN ('overview', 'case', 'cost')
      OR ((p_view = 'overview') <> (p_case_id IS NULL)) OR (p_correlation IS NOT NULL AND p_correlation !~ '^[A-Za-z0-9._:-]{1,128}$') THEN
     RAISE EXCEPTION 'malformed reconciliation read' USING ERRCODE = 'invalid_parameter_value';
   END IF;
   IF p_view = 'overview' THEN
     SELECT a.r_allowed AS g_allowed INTO v_gate FROM vynvori_support.staff_authorize(p_actor, 'case:read_evidence', p_storefront, 'reconciliation', 'overview', NULL, NULL, NULL, p_correlation) a;
     IF NOT v_gate.g_allowed THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'DENIED'); END IF;
-    SELECT COALESCE(pg_catalog.jsonb_agg(x.op ORDER BY x.created_at, x.case_id), '[]'::jsonb) INTO v_ops FROM (
-      SELECT c.subject_ref AS op, c.created_at, c.case_id FROM vynvori_support.support_cases c
+    -- The staff member's own cases are excluded (nothing about one's own wallet), and the cap is reported (501st row) instead of silent.
+    SELECT COALESCE(pg_catalog.jsonb_agg(x.op ORDER BY x.created_at, x.case_id) FILTER (WHERE x.rn <= 500), '[]'::jsonb), COALESCE(pg_catalog.bool_or(x.rn > 500), false) INTO v_ops, v_truncated FROM (
+      SELECT c.subject_ref AS op, c.created_at, c.case_id, pg_catalog.row_number() OVER (ORDER BY c.created_at, c.case_id) AS rn FROM vynvori_support.support_cases c
        WHERE c.storefront_id = p_storefront AND c.kind = 'provider_unknown' AND NOT (c.state = ANY (vynvori_support.support_case_terminal_states()))
-       ORDER BY c.created_at, c.case_id LIMIT 500) x;
-    RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'operationIds', v_ops);
+         AND c.owner_profile_id IS DISTINCT FROM p_actor
+       ORDER BY c.created_at, c.case_id LIMIT 501) x;
+    RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'operationIds', v_ops, 'truncated', v_truncated);
   END IF;
   SELECT * INTO v_gate FROM vynvori_support.support_case_staff_gate(p_actor, CASE p_view WHEN 'case' THEN 'case:read_evidence' ELSE 'billing:view_vendor_cost' END, 'case', p_case_id::text, p_case_id, p_storefront, p_correlation);
   IF NOT v_gate.g_allowed THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'DENIED'); END IF;
   SELECT * INTO v_case FROM vynvori_support.support_cases c WHERE c.case_id = p_case_id AND c.storefront_id = p_storefront AND c.kind = 'provider_unknown';
   IF NOT FOUND THEN RETURN pg_catalog.jsonb_build_object('ok', false, 'code', 'NOT_FOUND'); END IF;
-  IF p_view = 'vendor_cost' THEN
+  IF p_view = 'cost' THEN
     RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'caseId', v_case.case_id, 'operationId', v_case.subject_ref, 'ownerProfileId', v_case.owner_profile_id);
   END IF;
   RETURN pg_catalog.jsonb_build_object('ok', true, 'code', 'OK', 'caseId', v_case.case_id, 'state', v_case.state, 'revision', v_case.revision, 'operationId', v_case.subject_ref,

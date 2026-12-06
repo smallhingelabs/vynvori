@@ -4,8 +4,6 @@ import { z } from "zod";
 import { canMarkOperationDelivered, canMarkReceiptSettled } from "@vynvori/contracts";
 import { TransitionEvidenceV1Schema, type ProviderOutcomeEvidencePort } from "@vynvori/contracts/ledger-internal";
 import { ReconciliationOutcomeV1Schema, SupportStorefrontIdV1Schema, type ReconciliationOutcomeV1 } from "@vynvori/contracts/support-internal";
-import type { LedgerDb, LedgerQueryable } from "./ledger-core";
-import { findOrphanedReservations, type OrphanedReservation } from "./ledger-invariants";
 
 /**
  * M8a SA7 hold reconciliation, support side (ADR-0027 D5 and D6, ADR-0027 "M8a SA7" section; migration support 0006). Library only: nothing
@@ -56,7 +54,7 @@ export type ReconciliationSubjectKind = z.infer<typeof SubjectKindSchema>;
 /** Codes a caller may see. A staff denial is always `DENIED` (the precise reason is only in the audit row). */
 export const RECONCILIATION_CODES = Object.freeze([
   "OK", "DENIED", "NOT_FOUND", "NOT_RECONCILIATION_CASE", "CASE_CLOSED", "STALE_REVISION", "NOT_RECONCILING", "OPERATION_MISMATCH", "EVIDENCE_REQUIRED", "EVIDENCE_CHANGED",
-  "EVIDENCE_INVALID", "PROPOSAL_NOT_FOUND", "SAME_APPROVER", "IDEMPOTENCY_CONFLICT", "LEDGER_IDEMPOTENCY_CONFLICT", "SUBJECT_NOT_FOUND", "INVALID_TRANSITION", "DUPLICATE_CAUSE",
+  "EVIDENCE_INVALID", "PROPOSAL_NOT_FOUND", "SAME_APPROVER", "PROPOSER_NOT_ACTIVE", "IDEMPOTENCY_CONFLICT", "LEDGER_IDEMPOTENCY_CONFLICT", "SUBJECT_NOT_FOUND", "INVALID_TRANSITION", "DUPLICATE_CAUSE",
   "ALREADY_ESCALATED", "INVALID_REQUEST", "UNAVAILABLE",
 ] as const);
 export type ReconciliationCode = (typeof RECONCILIATION_CODES)[number];
@@ -65,7 +63,7 @@ export type ReconciliationFailure = { readonly ok: false; readonly code: Failure
 const fail = (code: FailureCode): ReconciliationFailure => Object.freeze({ ok: false as const, code });
 /** The codes the database itself returns (INVALID_REQUEST and UNAVAILABLE are decided here). */
 const DATABASE_FAILURE_CODES = ["DENIED", "NOT_FOUND", "NOT_RECONCILIATION_CASE", "CASE_CLOSED", "STALE_REVISION", "NOT_RECONCILING", "OPERATION_MISMATCH", "EVIDENCE_REQUIRED", "EVIDENCE_CHANGED",
-  "EVIDENCE_INVALID", "PROPOSAL_NOT_FOUND", "SAME_APPROVER", "IDEMPOTENCY_CONFLICT", "LEDGER_IDEMPOTENCY_CONFLICT", "SUBJECT_NOT_FOUND", "INVALID_TRANSITION", "DUPLICATE_CAUSE",
+  "EVIDENCE_INVALID", "PROPOSAL_NOT_FOUND", "SAME_APPROVER", "PROPOSER_NOT_ACTIVE", "IDEMPOTENCY_CONFLICT", "LEDGER_IDEMPOTENCY_CONFLICT", "SUBJECT_NOT_FOUND", "INVALID_TRANSITION", "DUPLICATE_CAUSE",
   "ALREADY_ESCALATED", "UNAVAILABLE"] as const;
 const FailureRowSchema = z.object({ ok: z.literal(false), code: z.enum(DATABASE_FAILURE_CODES), currentRevision: PositiveIntSchema.optional(), escalationId: z.guid().optional() }).strict();
 function failureOf(row: z.infer<typeof FailureRowSchema>): ReconciliationFailure {
@@ -265,15 +263,20 @@ export async function readReconciliationCase(db: Pool, input: ReadReconciliation
 }
 
 const OverviewSchema = z.object({ ...ReadBase, olderThan: z.date() }).strict();
-const OverviewRowSchema = z.union([z.object({ ok: z.literal(true), code: z.literal("OK"), operationIds: z.array(OperationIdSchema) }).strict(), FailureRowSchema]);
+const OverviewRowSchema = z.union([z.object({ ok: z.literal(true), code: z.literal("OK"), operationIds: z.array(OperationIdSchema), truncated: z.boolean() }).strict(), FailureRowSchema]);
 export type ReconciliationOverviewInput = z.input<typeof OverviewSchema>;
+/** What the overview needs of one orphaned reservation. The S8 finder's records satisfy it structurally; this module imports no ledger module. */
+export interface HeldOrphan { readonly reservationId: string; readonly userId: string; readonly operationId: string; readonly orphanClass: string }
+/**
+ * The ledger read the overview intersects with (the S8 orphan finder, report only; the cut-off is REQUIRED and has no default). It is a port on purpose:
+ * this module names no ledger table and imports no ledger module, so the ledger isolation rules (ADR-0021 D13, S6) stay untouched. The wiring is
+ * `{ findOrphans: olderThan => findOrphanedReservations(ledgerDb, { olderThan }) }` over a ledger read connection (SA10 / SA13).
+ */
+export interface OrphanFinderPort { findOrphans(olderThan: Date): Promise<{ readonly orphans: readonly HeldOrphan[]; readonly truncated: boolean }> }
 export interface ReconciliationOverview {
-  /** Held reservations whose operation has an open provider_unknown case in THIS storefront. */
-  readonly held: readonly OrphanedReservation[];
-  /** Held reservations (any brand) with no open case here: a COUNT only, no id, so one storefront learns nothing about another's customers. */
-  readonly heldWithoutCaseHere: number;
-  /** Other orphan classes (never dispatched, dispatch stale) are not a reconciliation matter; only their count is shown. */
-  readonly otherOrphans: number;
+  /** Held reservations whose operation has an open provider_unknown case in THIS storefront (never the staff member's own). No count of anything outside this storefront is returned. */
+  readonly held: readonly HeldOrphan[];
+  /** True when the open-case list (500) or the ledger finder's page was capped: the list is then incomplete and a human must narrow it. */
   readonly truncated: boolean;
 }
 
@@ -282,52 +285,58 @@ export interface ReconciliationOverview {
  * storefront's open provider_unknown cases. Authorization is the database's fresh `case:read_evidence` check (audited); the ledger read
  * runs only after it allows. Writes nothing, resolves nothing, notifies nobody.
  */
-export async function reconciliationOverview(db: Pool, ledgerDb: LedgerDb, input: ReconciliationOverviewInput): Promise<{ readonly ok: true; readonly overview: ReconciliationOverview } | ReconciliationFailure> {
+export async function reconciliationOverview(db: Pool, finder: OrphanFinderPort, input: ReconciliationOverviewInput): Promise<{ readonly ok: true; readonly overview: ReconciliationOverview } | ReconciliationFailure> {
   const parsed = OverviewSchema.safeParse(input);
   if (!parsed.success || Number.isNaN(parsed.data.olderThan.getTime())) return fail("INVALID_REQUEST");
   const v = parsed.data;
-  let operationIds: Set<string>;
+  let operationIds: Set<string>, casesTruncated: boolean;
   try {
     const result = await db.query<{ r: unknown }>("SELECT vynvori_support.support_reconciliation_staff_read($1::uuid,NULL::uuid,$2::text,'overview',$3::text) AS r", [v.actorProfileId, v.storefrontId, v.correlationId]);
     const row = OverviewRowSchema.safeParse(result.rows[0]?.r);
     if (!row.success) return fail("UNAVAILABLE");
     if (!row.data.ok) return failureOf(row.data);
-    operationIds = new Set(row.data.operationIds);
+    operationIds = new Set(row.data.operationIds); casesTruncated = row.data.truncated;
   } catch (error) {
     return fail(isMalformed(error) ? "INVALID_REQUEST" : "UNAVAILABLE");
   }
   try {
-    const report = await findOrphanedReservations(ledgerDb, { olderThan: v.olderThan });
+    const report = await finder.findOrphans(v.olderThan);
     const holds = report.orphans.filter(orphan => orphan.orphanClass === "hold_present");
     const held = holds.filter(orphan => operationIds.has(orphan.operationId));
-    return Object.freeze({ ok: true as const, overview: Object.freeze({ held, heldWithoutCaseHere: holds.length - held.length, otherOrphans: report.orphans.length - holds.length, truncated: report.truncated }) });
+    return Object.freeze({ ok: true as const, overview: Object.freeze({ held, truncated: report.truncated || casesTruncated }) });
   } catch {
     return fail("UNAVAILABLE");
   }
 }
 
-// ---- vendor cost (separate permission, separate connection) -------------------------------------------------------------------------
+// ---- vendor cost (separate permission, separate port) ----------------------------------------------------------------------------------
 const VendorCostSchema = z.object({ ...ReadBase, caseId: UuidSchema }).strict();
 const VendorCostRowSchema = z.union([z.object({ ok: z.literal(true), code: z.literal("OK"), caseId: z.guid(), operationId: OperationIdSchema, ownerProfileId: z.guid() }).strict(), FailureRowSchema]);
 export type ReadVendorCostInput = z.input<typeof VendorCostSchema>;
-/** A connection of the DEDICATED vendor-cost read role (ADR-0021 F5; requested in the SA13 grants proposal, never the runtime role). */
-export interface VendorCostReader { query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }> }
 export interface VendorCostLine { readonly evidenceKind: "usage" | "invoice" | "unknown"; readonly evidenceRef: string; readonly amountUsdMicros: number | null; readonly recordedAt: string }
+const VendorCostLineSchema = z.object({
+  evidenceKind: z.enum(["usage", "invoice", "unknown"]), evidenceRef: z.string().min(1).max(MAX_EVIDENCE_REF), amountUsdMicros: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable(), recordedAt: z.string().min(1).max(64),
+}).strict();
+/**
+ * The vendor-cost read. A port on purpose: this module names no ledger table and imports no ledger module (ledger isolation, ADR-0021 D13 and S6), and
+ * the implementation must run over a connection of the DEDICATED vendor-cost read role (ADR-0021 F5; requested in the SA13 grants proposal), never the
+ * runtime role. `ReadVendorCostInput` never reaches it: it receives only the operation id the database returned for an authorized caller.
+ */
+export interface VendorCostPort { costFor(operationId: string): Promise<readonly VendorCostLine[]> }
 
 /**
  * Vendor cost for one case's operation, ONLY for staff holding `billing:view_vendor_cost` (finance_analyst and administrator; never
- * support) and never about their own wallet. The permission check is the database's, in this journal; the cost rows are then read over
- * `reader`, a connection of the dedicated read role, which must be a different handle from `db` (the runtime role never gets cost). A
- * vendor invoice or cost line is information for a human and NEVER an input to a resolution: nothing here feeds propose or approve.
+ * support) and never about their own wallet. The permission check is the database's, in this journal; the cost lines are read only afterwards,
+ * through `costPort`. A vendor invoice or cost line is information for a human and NEVER an input to a resolution: nothing here feeds propose or approve.
  */
-export async function readVendorCost(db: Pool, reader: VendorCostReader, input: ReadVendorCostInput): Promise<{ readonly ok: true; readonly lines: readonly VendorCostLine[] } | ReconciliationFailure> {
-  if ((reader as unknown) === (db as unknown) || typeof reader?.query !== "function") return fail("INVALID_REQUEST");
+export async function readVendorCost(db: Pool, costPort: VendorCostPort, input: ReadVendorCostInput): Promise<{ readonly ok: true; readonly lines: readonly VendorCostLine[] } | ReconciliationFailure> {
+  if (typeof costPort?.costFor !== "function") return fail("INVALID_REQUEST");
   const parsed = VendorCostSchema.safeParse(input);
   if (!parsed.success) return fail("INVALID_REQUEST");
   const v = parsed.data;
   let operationId: string;
   try {
-    const result = await db.query<{ r: unknown }>("SELECT vynvori_support.support_reconciliation_staff_read($1::uuid,$2::uuid,$3::text,'vendor_cost',$4::text) AS r", [v.actorProfileId, v.caseId, v.storefrontId, v.correlationId]);
+    const result = await db.query<{ r: unknown }>("SELECT vynvori_support.support_reconciliation_staff_read($1::uuid,$2::uuid,$3::text,'cost',$4::text) AS r", [v.actorProfileId, v.caseId, v.storefrontId, v.correlationId]);
     const row = VendorCostRowSchema.safeParse(result.rows[0]?.r);
     if (!row.success) return fail("UNAVAILABLE");
     if (!row.data.ok) return failureOf(row.data);
@@ -336,16 +345,8 @@ export async function readVendorCost(db: Pool, reader: VendorCostReader, input: 
     return fail(isMalformed(error) ? "INVALID_REQUEST" : "UNAVAILABLE");
   }
   try {
-    const rows = (await reader.query(
-      "SELECT evidence_kind, evidence_ref, amount_usd_micros::text AS amount, recorded_at FROM vynvori_ledger.vendor_cost_evidence WHERE operation_id = $1 ORDER BY recorded_at, evidence_id LIMIT 200", [operationId])).rows;
-    const lines = rows.map((row): VendorCostLine => {
-      const kind = row["evidence_kind"];
-      if (kind !== "usage" && kind !== "invoice" && kind !== "unknown") throw new Error("corrupt");
-      const amount = row["amount"] === null ? null : Number(row["amount"]);
-      if (amount !== null && !Number.isSafeInteger(amount)) throw new Error("corrupt");
-      const at = row["recorded_at"];
-      return Object.freeze({ evidenceKind: kind, evidenceRef: String(row["evidence_ref"]), amountUsdMicros: amount, recordedAt: at instanceof Date ? at.toISOString() : String(at) });
-    });
+    const raw = await costPort.costFor(operationId);
+    const lines = z.array(VendorCostLineSchema).max(200).parse(raw).map((line): VendorCostLine => Object.freeze({ evidenceKind: line.evidenceKind, evidenceRef: line.evidenceRef, amountUsdMicros: line.amountUsdMicros, recordedAt: line.recordedAt }));
     return Object.freeze({ ok: true as const, lines: Object.freeze(lines) });
   } catch {
     return fail("UNAVAILABLE");
@@ -356,13 +357,20 @@ export async function readVendorCost(db: Pool, reader: VendorCostReader, input: 
 const CustomerRowSchema = z.union([z.object({ ok: z.literal(true), code: z.literal("OK"), caseId: z.guid(), state: z.string(), operationId: OperationIdSchema }).strict(), z.object({ ok: z.literal(false), code: z.literal("NOT_FOUND") }).strict()]);
 /** The customer's own picture of a hold: coarse status and three amounts of THEIR OWN credits. Nothing else is ever projected (allow-list). */
 export interface CustomerHoldView { readonly caseId: string; readonly status: "open" | "resolved"; readonly heldUnits: number; readonly settledUnits: number; readonly releasedUnits: number }
+/**
+ * The owner's own reservation amounts for one operation, already classified (held, settled, released), read by owner AND operation id. A port on
+ * purpose (no ledger module is imported here); the implementation must scope by the owner id it is given and return nothing about any other customer.
+ */
+export interface OwnerHoldAmountsPort { amountsFor(ownerProfileId: string, operationId: string): Promise<{ readonly heldUnits: number; readonly settledUnits: number; readonly releasedUnits: number }> }
+const AmountsSchema = z.object({ heldUnits: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), settledUnits: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), releasedUnits: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }).passthrough();
 
 /**
  * Owner-scoped. Shows ONLY the case id, a two-value status, and the held, settled and released credit amounts of the owner's reservations for the case's
  * operation. No staff id, grant, evidence reference, proposal, outcome name, vendor cost or other customer's data can appear: the object is
- * built from named fields, never from a row spread. An absent case, another owner's case and a non-hold case are the same NOT_FOUND.
+ * built from named fields, never from a row spread. An absent case, another owner's case and a non-hold case are the same NOT_FOUND. A closed case whose
+ * hold is still held is shown as `open` (a case can be closed by one person through the plain transition command without resolving the hold).
  */
-export async function customerHoldView(db: Pool, ledgerDb: LedgerQueryable, ownerProfileId: string, caseId: string): Promise<{ readonly ok: true; readonly view: CustomerHoldView } | ReconciliationFailure> {
+export async function customerHoldView(db: Pool, amounts: OwnerHoldAmountsPort, ownerProfileId: string, caseId: string): Promise<{ readonly ok: true; readonly view: CustomerHoldView } | ReconciliationFailure> {
   const owner = UuidSchema.safeParse(ownerProfileId), id = UuidSchema.safeParse(caseId);
   if (!owner.success || !id.success) return fail("INVALID_REQUEST");
   let operationId: string, terminal: boolean;
@@ -376,17 +384,10 @@ export async function customerHoldView(db: Pool, ledgerDb: LedgerQueryable, owne
     return fail(isMalformed(error) ? "INVALID_REQUEST" : "UNAVAILABLE");
   }
   try {
-    const rows = (await ledgerDb.query(
-      "SELECT state, hold_units::text AS hold_units, charge_units::text AS charge_units FROM vynvori_ledger.credit_reservations WHERE user_id = $1 AND operation_id = $2 ORDER BY reservation_id LIMIT 50", [owner.data, operationId])).rows as Record<string, unknown>[];
-    let held = 0, settled = 0, released = 0;
-    for (const row of rows) {
-      const hold = Number(row["hold_units"]), charge = Number(row["charge_units"]);
-      if (!Number.isSafeInteger(hold) || !Number.isSafeInteger(charge)) return fail("UNAVAILABLE");
-      if (row["state"] === "reconciliation_hold") held += hold;
-      else if (row["state"] === "settled") { settled += charge; released += hold - charge; }
-      else if (row["state"] === "released") released += hold;
-    }
-    return Object.freeze({ ok: true as const, view: Object.freeze({ caseId: id.data, status: terminal ? "resolved" as const : "open" as const, heldUnits: held, settledUnits: settled, releasedUnits: released }) });
+    const parsed = AmountsSchema.safeParse(await amounts.amountsFor(owner.data, operationId));
+    if (!parsed.success) return fail("UNAVAILABLE");
+    const { heldUnits, settledUnits, releasedUnits } = parsed.data;
+    return Object.freeze({ ok: true as const, view: Object.freeze({ caseId: id.data, status: terminal && heldUnits === 0 ? "resolved" as const : "open" as const, heldUnits, settledUnits, releasedUnits }) });
   } catch {
     return fail("UNAVAILABLE");
   }
