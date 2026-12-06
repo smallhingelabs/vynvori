@@ -1,0 +1,10 @@
+/* M4 S11 open-gate cart: only what the preview's bag styles (app/missing-piece.css) do not already cover. */
+.bag-line-list { list-style:none; margin:0; padding:0; display:grid; gap:14px; }
+.bag-line { display:grid; grid-template-columns:minmax(0,.6fr) minmax(0,1.4fr); gap:clamp(14px,2.5vw,32px); align-items:start; padding:clamp(14px,2vw,24px); border:1px solid var(--rule); }
+.bag-line-fig { background:var(--garment-bg); padding:6% 8%; } .bag-line-fig .tee { width:100%; }
+.bag-line-copy { display:grid; gap:12px; justify-items:start; min-width:0; } .bag-line-copy p { margin:0; }
+.bag-line-copy .bag-rows { width:100%; } .bag-line-copy code { overflow-wrap:anywhere; }
+.bag-tenders { margin:0; padding:0; border:0; display:grid; gap:8px; } .bag-tenders legend { padding:0; margin-bottom:6px; }
+.bag-tenders label { display:flex; align-items:center; gap:8px; min-height:44px; }
+.bag-head code { overflow-wrap:anywhere; }
+@media(max-width:600px) { .bag-line { grid-template-columns:minmax(0,1fr); } .bag-line-fig { max-width:220px; } }
