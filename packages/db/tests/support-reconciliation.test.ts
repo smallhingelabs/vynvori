@@ -40,6 +40,7 @@ const strip = (sql: string) => sql.split("\n").filter(line => !line.trim().start
 const sqlCode = (code: string) => (error: unknown) => (error as { code?: string }).code === code;
 const SUPPORT_0006 = () => read("../support-migrations/0006_reconciliation.sql");
 const SUPPORT_0006_DOWN = () => read("../support-migrations/rollback/0006_reconciliation.down.sql");
+const SUPPORT_0007_DOWN = () => read("../support-migrations/rollback/0007_remedies.down.sql");
 const SUPPORT_0008_DOWN = () => read("../support-migrations/rollback/0008_quarantine_releases.down.sql");
 /** A test-only step-up window. It is NOT a product value: the founder sets the real one (M8A_STAFF_STEP_UP_MAX_AGE_SECONDS). */
 const CONFIG = { stepUpMaxAgeSeconds: 600 } as const;
@@ -820,16 +821,18 @@ test("SA7 hold reconciliation across support 0006 and ledger 0012 under dedicate
       assert.deepEqual(await propose(c, reservation(h.r0), "reconciled_uncharged_failure", { commandKey }), { ok: false, code: "IDEMPOTENCY_CONFLICT" });
     });
 
-    await t.test("a case closed by one person through the plain transition command (no ledger call) leaves the hold held, and the customer is still shown it as OPEN with the held amount", async () => {
+    await t.test("M1 residual closed (support 0007): a provider_unknown case cannot reach ANY terminal state through the plain transition command, so the hold stays held and the case stays open until the two-person approve resolves it", async () => {
       const h = await heldBundle();
       const H0 = SYNTHETIC_HOLDS[0];
       const c = await reconcileCase(h.user, h.r0.operationId);
-      const closed = await transitionCase(runtime, { actorProfileId: staff.a, caseId: c.caseId, storefrontId: STORE, toState: "resolved_upheld", expectedRevision: c.revision, reasonCode: "closed_by_one", commandKey: key() });
-      assert.ok(closed.ok, "the SA3 graph allows it: recorded as a residual risk in ADR-0027 SA7 (review M1)");
+      for (const toState of ["resolved_upheld", "resolved_not_upheld", "resolved_no_action"] as const) {
+        const refused = await transitionCase(runtime, { actorProfileId: staff.a, caseId: c.caseId, storefrontId: STORE, toState, expectedRevision: c.revision, reasonCode: "closed_by_one", commandKey: key() });
+        assert.deepEqual(refused, { ok: false, code: "USE_RECONCILIATION" }, toState);
+      }
       assert.equal(await resState(h.r0.reservationId), "reconciliation_hold");
       assert.deepEqual(await customerHoldView(runtime, amountsPort, h.user, c.caseId), { ok: true, view: { caseId: c.caseId, status: "open", heldUnits: H0, settledUnits: 0, releasedUnits: 0 } },
-        "terminal case, hold still held: the customer is not told it is resolved");
-      assert.deepEqual(await propose(c, reservation(h.r0), "reconciled_delivered", { expectedRevision: closed.ok ? closed.revision : 0 }), { ok: false, code: "CASE_CLOSED" });
+        "the case is open and the customer is told so, with the held amount");
+      assert.equal((await admin.query("SELECT state FROM vynvori_support.support_cases WHERE case_id = $1", [c.caseId])).rows[0].state, "reconciling");
     });
 
     await t.test("concurrency: two approvers racing for one proposal produce exactly one ledger resolution, one decision and one winner; the other sees the closed case", async () => {
@@ -872,11 +875,13 @@ test("SA7 hold reconciliation across support 0006 and ledger 0012 under dedicate
     });
 
     // LAST subtest: it rolls back migrations on the shared database, so nothing after it may rely on the schema.
-    await t.test("rollback: refuses while 0008 is applied, then refuses while any reconciliation record exists (records are restored from backup, never deleted); nothing is dropped", async () => {
+    await t.test("rollback: refuses while 0007 and 0008 are applied, then refuses while any reconciliation record exists (records are restored from backup, never deleted); nothing is dropped", async () => {
       const body = (sql: string) => admin.query(sql);
       await assert.rejects(body(SUPPORT_0006_DOWN()), (error: unknown) => /later support migration is applied/.test((error as Error).message));
       assert.equal((await admin.query("SELECT count(*)::int n FROM vynvori_support_migrations.applied WHERE file = '0006_reconciliation.sql'")).rows[0].n, 1);
       await body(SUPPORT_0008_DOWN());
+      await assert.rejects(body(SUPPORT_0006_DOWN()), (error: unknown) => /later support migration is applied/.test((error as Error).message), "0007 (SA8) is still applied above 0006");
+      await body(SUPPORT_0007_DOWN()); // empty remedy tables: it rolls back for real
       await assert.rejects(body(SUPPORT_0006_DOWN()), (error: unknown) => /reconciliation records exist/.test((error as Error).message));
       const left = (await admin.query("SELECT count(*)::int n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND p.proname LIKE 'support_reconciliation_%'")).rows[0].n;
       assert.equal(left, 7, "all seven functions are still there");
