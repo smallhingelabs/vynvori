@@ -671,10 +671,10 @@
     },
     {
       "path": "docs/technical/20-acceptance-matrix.md",
-      "sha256": "97df256d71b5ced67332ca85256e8e029dd8b7b38d2b9b6fdf47c73f6eafc781",
-      "previousBaselineSha256": "eca5b98f54cbe4e08baa34d73c93cc4b2bc1be3af8e12471e92fb212a83e51fe",
-      "gitBlobSha256": "0c385ec50bad868bcd2a1417a1949c765df6bb56547d9127b90023cde1f6967c",
-      "changeReason": "2026-11-02 founder-authorized re-anchor of merged PR #15 (7e78aec): ACC-04..ACC-07 status cells NOT_STARTED -> IN_PROGRESS with local-evidence notes only; IDs, areas and requirement text verified unchanged; no acceptance gate promoted",
+      "sha256": "5ff46c06ab3c65608c01749ed5155edfe0cb379888606048891ee30e33ea4e0e",
+      "previousBaselineSha256": "97df256d71b5ced67332ca85256e8e029dd8b7b38d2b9b6fdf47c73f6eafc781",
+      "gitBlobSha256": "393d20c890107c2dbd0726e86725e08ce464fc032a2745815c91306d34b5a997",
+      "changeReason": "2026-12-06 founder-approved (2026-12-04, registry decisions log) status-cell update: ACC-11, ACC-15 and ACC-23 NOT_STARTED -> IN_PROGRESS with local-evidence notes citing M7-Evidence.md only; IDs, areas and requirement text verified unchanged; no acceptance gate promoted to PASSED",
       "acceptedUpdateHistory": [
         {
           "sha256": "136c0d48a5104e3266aaf7b15c8418dff44f602de44897d2ad47bd199b22cdee",
@@ -690,6 +690,11 @@
           "sha256": "eca5b98f54cbe4e08baa34d73c93cc4b2bc1be3af8e12471e92fb212a83e51fe",
           "gitBlobSha256": "7987eea04357f23349663cd1e99a3de2b74095ffe535fdc6bdac9619a373e843",
           "changeReason": "2026-10-19 owner-authorized M1b source-only draft: local-evidence IN_PROGRESS annotations only; complete original matrix body and requirement rows verified unchanged; no acceptance gate promoted"
+        },
+        {
+          "sha256": "97df256d71b5ced67332ca85256e8e029dd8b7b38d2b9b6fdf47c73f6eafc781",
+          "gitBlobSha256": "0c385ec50bad868bcd2a1417a1949c765df6bb56547d9127b90023cde1f6967c",
+          "changeReason": "2026-11-02 founder-authorized re-anchor of merged PR #15 (7e78aec): ACC-04..ACC-07 status cells NOT_STARTED -> IN_PROGRESS with local-evidence notes only; IDs, areas and requirement text verified unchanged; no acceptance gate promoted"
         }
       ],
       "checkoutHashEncoding": "sha256 is exact CRLF Git checkout bytes; gitBlobSha256 is exact LF Git blob bytes; no arbitrary normalization"
