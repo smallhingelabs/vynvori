@@ -327,3 +327,30 @@ Status: implemented on a disposable database only; **NOT deployed**. `0007_remed
 **Tests.** `packages/db/tests/support-remedies.test.ts`: static checks (additive, no privilege change, exactly three functions replaced, rollback restores the 0007 text, lock order and handler, cap), and against Postgres as non-superuser roles: refund bound at 2^53 - 1 and 2^53, reuse across cases by key and by decision id, the terms lock in both directions (blocked then resolved), the 1000 cap with 1004 dry runs, and a standalone 0009 rollback and re-apply. Existing support tests were adjusted mechanically (applied and journal counts, rollback chains now start with the 0009 down).
 
 **Security review of 0009 (fresh-context `security-reviewer` agent on the diff).** No CRITICAL or HIGH finding; every difference from the 0007 bodies is one of the four intended changes, privileges unchanged, rollback restores the 0007 text exactly. **Fixed:** M1 the unbounded wait on the terms lock (now 3 s, tested), M2 the fix silently assumed `READ COMMITTED` (now enforced, tested). **Documented:** L1 lock order if authorize is not the first statement of its transaction, L2 advisory locks are unprivileged, L3 silent cap. The terms-lock subtests ran against local Postgres only (feedback); they count only from CI `db-integration`.
+
+## SA10 wiring — the three reconciliation ports over production ledger adapters (no migration)
+
+**What.** The SA7 test no longer hand-writes the ledger reads: its three ports are the production adapters of ADR-0021 "SA10 addendum" (`orphanFinderPort`, `readVendorCostByOperation`, `ownerReservationAmounts`), each over its own dedicated non-superuser read role, and the whole SA7 suite (29 tests) passes unchanged in meaning. The adapters are structurally assignable to `OrphanFinderPort`, `VendorCostPort` and `OwnerHoldAmountsPort` (checked by the typechecker in that test; no cast). No production module composes them: a module that imports both the support library and a ledger module would break the ledger isolation rule (D13: nothing outside the ledger sources and tests imports a ledger module), and no runtime process exists yet. The composition root belongs to the step that builds the first staff or customer route, and that step needs its own isolation decision from the founder; this PR does not pre-empt it.
+
+**Roles the wiring needs (SA13 grants proposal; founder-executed, never in a migration; names are placeholders).** None of these three roles may be the S8 checker role or the runtime role, and none gets EXECUTE on any ledger function.
+
+```sql
+-- 1. vendor-cost reader (billing:view_vendor_cost path only)
+CREATE ROLE <cost_reader> NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB;
+GRANT USAGE ON SCHEMA vynvori_ledger TO <cost_reader>;
+GRANT SELECT ON vynvori_ledger.vendor_cost_evidence TO <cost_reader>;
+
+-- 2. orphan finder (staff overview): reservations and the hold entry times, nothing about cost or wallets
+CREATE ROLE <finder_reader> NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB;
+GRANT USAGE ON SCHEMA vynvori_ledger TO <finder_reader>;
+GRANT SELECT ON vynvori_ledger.credit_reservations, vynvori_ledger.ledger_entries TO <finder_reader>;
+
+-- 3. customer hold view amounts: column-level SELECT on exactly the five columns the query reads
+CREATE ROLE <amounts_reader> NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB;
+GRANT USAGE ON SCHEMA vynvori_ledger TO <amounts_reader>;
+GRANT SELECT (user_id, operation_id, state, hold_units, charge_units) ON vynvori_ledger.credit_reservations TO <amounts_reader>;
+```
+
+Each block is executed verbatim (with generated names) in `support-reconciliation.test.ts` before the suite runs as login pools holding only that role; the cost and runtime negative cases (a runtime-style role cannot read cost; the amounts reader cannot read cost) are executed in `ledger-read-adapters.test.ts`. Attach a login to each role only in the rollout step, and drop the roles in the reverse order on rollback. These are drafts for the proposal; **no role, migration, journal number or lock key is created by this PR.**
+
+**Still open (founder).** Which process holds the three connections, and the composition-root isolation decision above; the same SA13 questions as before (step-up max age value 7, evidence limits value 9) are unchanged.
