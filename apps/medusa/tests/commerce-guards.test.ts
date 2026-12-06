@@ -5,7 +5,7 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http";
 import { lineMetadataFor, type SignedQuote } from "../src/workflows/vynvori/personalized-line-rules";
 import { signQuote, type QuoteSignedFields } from "../src/commerce/commerce-quote-core";
 import {
-  brandChannelsOf, carriesReleaseMarker, completionProofOf, fulfilmentReleased, isGuarded, optionalPersonalizationSettings, parseReleaseMarker, RELEASE_MARKER_KEY,
+  amountMinor, brandChannelsOf, carriesReleaseMarker, completionProofOf, fulfilmentReleased, isGuarded, optionalPersonalizationSettings, parseReleaseMarker, RELEASE_MARKER_KEY,
 } from "../src/workflows/vynvori/commerce-guards";
 import { PERSONALIZATION_SETTINGS_KEY, resolvePersonalizationSettings, type PersonalizationSettings } from "../src/workflows/vynvori/personalization-settings";
 import { guardCartCompletion, guardFulfilment } from "../src/workflows/hooks/vynvori-commerce-guards";
@@ -106,14 +106,25 @@ test("completion guard: stock carts in other channels pass; guarded carts need s
   const cart = (over: Record<string, unknown> = {}) => async () => ({ data: [{ id: "cart_1", customer_id: "cus_SYN", sales_channel_id: "sc_SYN", region_id: "reg_SYN", currency_code: "usd", completed_at: null,
     items: [{ id: "li_1", variant_id: "variant_SYN", quantity: 1, unit_price: "22.22", is_custom_price: true, metadata: { ...lineMetadataFor(quote) } }], ...over }] });
   const proof = { quotes: [quote], customerId: "cus_SYN", ownerUserId: quote.ownerUserId, publishableChannelIds: ["sc_SYN"], expectedTotalMinor: 5144, currencyCode: "usd" };
-  const locked = { total: 51.44, currency_code: "usd" };
+  const session = (over: Record<string, unknown> = {}) => ({ status: "pending", amount: 51.44, raw_amount: { value: "51.44", precision: 20 }, currency_code: "usd", ...over });
+  const locked = { total: 51.44, raw_total: { value: "51.440000000000000000", precision: 20 }, currency_code: "usd",
+    payment_collection: { amount: 51.44, raw_amount: { value: "51.44" }, currency_code: "usd", payment_sessions: [session()] } };
   await guardCartCompletion({ id: "cart_1" }, container(undefined, cart({ sales_channel_id: "sc_OTHER", items: [{ id: "li", metadata: null }] })));
   await guardCartCompletion({ id: "cart_1" }, container(undefined, cart({ completed_at: "2026-12-06T09:00:00.000Z" })));
   await refused(guardCartCompletion({ id: "cart_1", vynvori: proof }, container(undefined, cart())), /not available/);
   await refused(guardCartCompletion({ id: "cart_1" }, container(settings(), cart())), /cannot be completed/);
   await guardCartCompletion({ id: "cart_1", vynvori: proof }, container(settings(), cart()), locked);
   // M4 S11c: the locked cart must cost exactly what the customer confirmed, in the same currency; unreadable is never a match.
-  for (const other of [{ total: 51.45, currency_code: "usd" }, { total: 51.44, currency_code: "eur" }, { currency_code: "usd" }, { total: "x", currency_code: "usd" }, undefined])
+  // Security review MEDIUM-1: Medusa authorizes the session amount, so a stale collection or session must not pass either.
+  await guardCartCompletion({ id: "cart_1", vynvori: proof }, container(settings(), cart()), { ...locked, payment_collection: { ...locked.payment_collection, payment_sessions: [session({ status: "canceled", amount: 1, raw_amount: { value: "1" } }), session()] } });
+  for (const other of [
+    { ...locked, total: 51.45, raw_total: { value: "51.45" } }, { ...locked, currency_code: "eur" }, { ...locked, total: undefined, raw_total: undefined }, { ...locked, total: "x", raw_total: { value: "x" } },
+    { ...locked, payment_collection: null }, { ...locked, payment_collection: { ...locked.payment_collection, amount: 50, raw_amount: { value: "50" } } },
+    { ...locked, payment_collection: { ...locked.payment_collection, currency_code: "eur" } },
+    { ...locked, payment_collection: { ...locked.payment_collection, payment_sessions: [] } },
+    { ...locked, payment_collection: { ...locked.payment_collection, payment_sessions: [session({ amount: 50, raw_amount: { value: "50" } })] } },
+    { ...locked, payment_collection: { ...locked.payment_collection, payment_sessions: [session(), session({ status: "authorized", amount: 99, raw_amount: { value: "99" } })] } },
+    undefined])
     await refused(guardCartCompletion({ id: "cart_1", vynvori: proof }, container(settings(), cart()), other), /^Cart total changed$/);
   await refused(guardCartCompletion({ id: "cart_1", vynvori: { ...proof, customerId: "cus_OTHER" } }, container(settings(), cart())), /cannot be completed/);
   await refused(guardCartCompletion({ id: "cart_1", vynvori: proof }, container(settings(), cart({ items: [] }))), /cannot be completed/);
@@ -144,4 +155,18 @@ test("Admin writes that carry the release marker are refused; other Admin traffi
   assert.equal(call(releaseMarkerWriteGuard, { method: "DELETE", body: [{ metadata: marker() }] }).status, 403);
   assert.equal(call(releaseMarkerWriteGuard, { method: "POST", body: { metadata: { note: "x" } } }).passed, true);
   assert.equal(call(releaseMarkerWriteGuard, { method: "GET", body: { metadata: marker() } }).passed, true);
+});
+
+test("M4 S11c: amounts are exact minor units from Medusa's raw decimal; float noise and huge values never match (review LOW-1)", () => {
+  assert.equal(amountMinor({ value: "51.440000000000000000" }, 999, "usd"), 5144, "the raw decimal wins over the number");
+  assert.equal(amountMinor({ value: "100" }, undefined, "usd"), 10000);
+  assert.equal(amountMinor({ value: "7.000" }, undefined, "jpy"), 7);
+  assert.equal(amountMinor(undefined, 51.44, "usd"), 5144);
+  assert.equal(amountMinor(undefined, 0.1 + 0.2, "usd"), null, "0.30000000000000004 is refused, not rounded");
+  assert.equal(amountMinor(undefined, 1e21, "usd"), null);
+  assert.equal(amountMinor({ value: "1234567890123456.78" }, undefined, "usd"), null, "beyond 15 integer digits");
+  assert.equal(amountMinor({ value: "51.445" }, undefined, "usd"), null, "sub-minor digits are refused");
+  assert.equal(amountMinor({ value: "-1" }, -1, "usd"), null);
+  assert.equal(amountMinor(undefined, undefined, "usd"), null);
+  assert.equal(amountMinor({ value: "1" }, 1, "xyz"), null, "unsupported currency");
 });

@@ -9,7 +9,7 @@
 import { ContainerRegistrationKeys, MedusaError } from "@medusajs/framework/utils";
 import { completeCartWorkflow, createOrderFulfillmentWorkflow } from "@medusajs/medusa/core-flows";
 import { loadCartSnapshot, toMedusaError } from "../vynvori/add-personalized-line";
-import { brandChannelsOf, completionProofOf, confirmedTotalMatches, fulfilmentReleased, isGuarded, optionalPersonalizationSettings, TOTAL_CHANGED_MESSAGE, type GuardedSnapshot } from "../vynvori/commerce-guards";
+import { brandChannelsOf, completionProofOf, confirmedTotalMatches, fulfilmentReleased, isGuarded, optionalPersonalizationSettings, TOTAL_CHANGED_MESSAGE, type GuardedSnapshot, type LockedCart } from "../vynvori/commerce-guards";
 import { resolvePersonalizationSettings } from "../vynvori/personalization-settings";
 import { assertCartCompletable, PersonalizationError, type SignedQuote } from "../vynvori/personalized-line-rules";
 
@@ -35,7 +35,7 @@ export async function guardCartCompletion(input: unknown, container: { resolve<T
   } catch (error) { throw toMedusaError(error); }
   // M4 S11c: the customer confirmed a total; the cart the workflow read under its completion lock must cost exactly that, or
   // nothing is authorized and no order is created (the throw stops the workflow before payment authorization).
-  if (!confirmedTotalMatches(lockedCart as { total?: unknown; currency_code?: unknown } | undefined, proof)) throw new MedusaError(MedusaError.Types.CONFLICT, TOTAL_CHANGED_MESSAGE);
+  if (!confirmedTotalMatches(lockedCart as LockedCart | undefined, proof)) throw new MedusaError(MedusaError.Types.CONFLICT, TOTAL_CHANGED_MESSAGE);
 }
 
 export const fulfilmentRefused = () => new MedusaError(MedusaError.Types.NOT_ALLOWED, "Order is not released for fulfilment");

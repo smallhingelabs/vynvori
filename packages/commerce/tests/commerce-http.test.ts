@@ -400,8 +400,15 @@ test("M4 S11c: checkout needs the confirmed total; a changed total is 409 TOTAL_
   assert.equal(calls.filter(c => c === "complete").length, 0, "a checkout without a well-formed confirmed total never reaches Medusa");
   const before = await read(await http.readCartOrder(call("/x", { session: ALICE_SESSION }), { id: cartId }));
   assert.deepEqual([before.status, before.body], [200, { order: null }], "no order yet");
-  const changed = await read(await http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([quoteId], SYNTHETIC_TOTAL_MINOR + 1) }), { id: cartId }));
+  const changedKey = "idem-SYN-total-changed";
+  const changed = await read(await http.checkout(call("/x", { session: ALICE_SESSION, key: changedKey, body: checkoutBody([quoteId], SYNTHETIC_TOTAL_MINOR + 1) }), { id: cartId }));
   assert.equal(changed.status, 409); assert.equal(changed.body.error.code, "COMMERCE_TOTAL_CHANGED");
+  const completesBefore = calls.filter(c => c === "complete").length;
+  const replayed = await read(await http.checkout(call("/x", { session: ALICE_SESSION, key: changedKey, body: checkoutBody([quoteId], SYNTHETIC_TOTAL_MINOR + 1) }), { id: cartId }));
+  assert.deepEqual([replayed.status, replayed.body.error.code], [409, "COMMERCE_TOTAL_CHANGED"], "the refused answer is stored under its key and replayed");
+  const reused = await read(await http.checkout(call("/x", { session: ALICE_SESSION, key: changedKey, body: checkoutBody([quoteId]) }), { id: cartId }));
+  assert.deepEqual([reused.status, reused.body.error.code], [409, "COMMERCE_IDEMPOTENCY_CONFLICT"], "re-confirming a new total needs a new Idempotency-Key");
+  assert.equal(calls.filter(c => c === "complete").length, completesBefore, "neither the replay nor the reused key reached Medusa");
   assert.deepEqual((await read(await http.readCartOrder(call("/x", { session: ALICE_SESSION }), { id: cartId }))).body, { order: null }, "a refused total created no order");
   const done = await read(await http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([quoteId]) }), { id: cartId }));
   assert.equal(done.status, 201);
