@@ -6,7 +6,7 @@
 -- ---- Rate limits for the website's commerce routes (D14). One bucket per owner, operation and fixed window. -------------
 CREATE TABLE vynvori_commerce.rate_limit_buckets (
   bucket_key text NOT NULL CHECK (
-    bucket_key ~ '^(QUOTE|CART_WRITE|CHECKOUT):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    bucket_key ~ '^(QUOTE|CART_WRITE|CHECKOUT|READ):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
   ),
   window_start timestamptz NOT NULL,
   count integer NOT NULL CHECK (count >= 1),

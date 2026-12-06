@@ -275,8 +275,8 @@ export async function failOutbox(db: CommerceDb, id: string, claimToken: string,
 
 // ---- Website rate limits and idempotency (M4 S7, commerce 0002) -----------------------------------------------------------
 
-export type CommerceRateOperation = "QUOTE" | "CART_WRITE" | "CHECKOUT";
-const RATE_OPERATIONS: readonly CommerceRateOperation[] = ["QUOTE", "CART_WRITE", "CHECKOUT"];
+export type CommerceRateOperation = "QUOTE" | "CART_WRITE" | "CHECKOUT" | "READ";
+const RATE_OPERATIONS: readonly CommerceRateOperation[] = ["QUOTE", "CART_WRITE", "CHECKOUT", "READ"];
 /** Structural ceilings (PostgreSQL integer range and one day of window), not policy: the caller chooses its own values below them. */
 const MAX_RATE_COUNT = 2_147_483_647, MAX_WINDOW_SECONDS = 86_400;
 

@@ -90,7 +90,7 @@ export function parseQuoteProfiles(env: Env): ProfileQuoteStatusPort | undefined
 
 export function parseRates(env: Env): Partial<Record<CommerceRateOperation, RatePolicy>> {
   const out: Partial<Record<CommerceRateOperation, RatePolicy>> = {};
-  for (const operation of ["QUOTE", "CART_WRITE", "CHECKOUT"] as const) {
+  for (const operation of ["QUOTE", "CART_WRITE", "CHECKOUT", "READ"] as const) {
     const windowSeconds = wholeNumber(env, `M4_LIMIT_RATE_${operation}_WINDOW_SECONDS`, RATE_WINDOW_CEILING), max = wholeNumber(env, `M4_LIMIT_RATE_${operation}_MAX`, RATE_MAX_CEILING);
     if (windowSeconds !== undefined && max !== undefined) out[operation] = Object.freeze({ windowSeconds, max });
   }

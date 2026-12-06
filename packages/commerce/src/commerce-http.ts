@@ -111,7 +111,9 @@ export interface CommerceBridgePort {
 export interface CommerceQuoteReadPort {
   getForOwner(quoteId: string, ownerUserId: string): Promise<CommerceQuoteRecordV1 | null>;
 }
-export type CommerceRateOperation = "QUOTE" | "CART_WRITE" | "CHECKOUT";
+export type CommerceRateOperation = "QUOTE" | "CART_WRITE" | "CHECKOUT" | "READ";
+/** Operations whose writes are idempotent. READ is rate-limited only. */
+export type IdempotentOperation = "QUOTE" | "CART_WRITE" | "CHECKOUT";
 export type RatePolicy = Readonly<{ windowSeconds: number; max: number }>;
 /** A shared, database-clock limiter: true admits the request, false refuses it. Never unlimited: an invalid policy throws. */
 export interface CommerceLimiterPort {
@@ -124,7 +126,7 @@ export type IdempotencyBegin =
   | Readonly<{ state: "in_progress" }>;
 /** Durable per-owner idempotency for cart writes and checkout: the same key and request replays the stored response. */
 export interface CommerceIdempotencyPort {
-  begin(input: Readonly<{ ownerUserId: string; operation: CommerceRateOperation; key: string; requestSha256: string }>): Promise<IdempotencyBegin>;
+  begin(input: Readonly<{ ownerUserId: string; operation: IdempotentOperation; key: string; requestSha256: string }>): Promise<IdempotencyBegin>;
   finish(input: Readonly<{ token: string; status: number; body: unknown }>): Promise<void>;
   /** Releases a key whose request was refused before Medusa acted, so the same request may be retried. */
   abandon(input: Readonly<{ token: string }>): Promise<void>;
@@ -153,7 +155,7 @@ const baseHeaders = () => new Headers({ "cache-control": "private, no-store, max
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: baseHeaders() });
 
 function cookie(request: Request, name: string): string | null {
-  const values = (request.headers.get("cookie") ?? "").split(";").map(part => part.trim()).filter(part => part.slice(0, part.indexOf("=")) === name);
+  const values = (request.headers.get("cookie") ?? "").split(";").map(part => part.trim()).filter(part => part.includes("=") && part.slice(0, part.indexOf("=")) === name);
   if (values.length > 1) throw new CommerceHttpError("INVALID_REQUEST");
   return values[0]?.slice(name.length + 1) ?? null;
 }
@@ -272,22 +274,25 @@ export function commerceHttpHandlers(config: CommerceHttpConfig, deps?: Commerce
    * Runs one idempotent write. A replay of the same key and request returns the stored response; the same key with another request
    * is a conflict. A known refusal (4xx) is stored too, so a retry sees the same answer. An unknown outcome (5xx) is never stored and
    * never retried here (no uncontrolled retry of a step that may have acted): the key stays held, and the client reads state instead.
+   * A refusal that means "nothing was sent" (reauth, setup, configuration) releases the key, but only while no earlier step of this
+   * request has acted: `acted()` is called after each Medusa step that succeeded, and after that the refusal is stored instead.
+   * If storing the outcome fails after Medusa acted, the client still gets the answer (the key then stays held; it uses a new key).
    */
-  async function idempotent(operation: CommerceRateOperation, userId: string, key: string, hash: string, work: () => Promise<readonly [number, unknown]>): Promise<Response> {
+  async function idempotent(operation: IdempotentOperation, userId: string, key: string, hash: string, work: (acted: () => void) => Promise<readonly [number, unknown]>): Promise<Response> {
     const store = configured(deps!.idempotency);
     const begun = await store.begin({ ownerUserId: userId, operation, key, requestSha256: hash });
     if (begun.state === "replay") return json(begun.body, begun.status);
     if (begun.state === "conflict") throw new CommerceHttpError("IDEMPOTENCY_CONFLICT");
     if (begun.state === "in_progress") throw new CommerceHttpError("IDEMPOTENCY_IN_PROGRESS");
-    let result: readonly [number, unknown];
-    try { result = await work(); }
+    let result: readonly [number, unknown], anyActed = false;
+    try { result = await work(() => { anyActed = true; }); }
     catch (error) {
       const failure = fromBridge(error), status = statuses[failure.code][0];
-      if (failure.code === "REAUTH_REQUIRED" || failure.code === "COMMERCE_SETUP_REQUIRED" || failure.code === "NOT_CONFIGURED") await store.abandon({ token: begun.token });
+      if (!anyActed && (failure.code === "REAUTH_REQUIRED" || failure.code === "COMMERCE_SETUP_REQUIRED" || failure.code === "NOT_CONFIGURED")) await store.abandon({ token: begun.token });
       else if (status < 500) await store.finish({ token: begun.token, status, body: errorBody(failure.code, randomUUID()) });
       throw failure;
     }
-    await store.finish({ token: begun.token, status: result[0], body: result[1] });
+    try { await store.finish({ token: begun.token, status: result[0], body: result[1] }); } catch { /* outcome known to us: answer it; the held key is never retried */ }
     return json(result[1], result[0]);
   }
   function wrapped(handler: (request: Request, params: Record<string, string>) => Promise<Response>) {
@@ -331,8 +336,9 @@ export function commerceHttpHandlers(config: CommerceHttpConfig, deps?: Commerce
     }),
     /** GET /api/v1/commerce/carts/:id: confirms the cart is this owner's. Another owner's cart is NOT_FOUND. */
     readCart: wrapped(async (request, params) => {
-      const { session } = await owner(request, false);
+      const { userId, session } = await owner(request, false);
       const cartId = pathId(params, "id", MEDUSA_ID), bridge = configured(deps!.bridge);
+      await admit("READ", userId);
       const cart = await bridge.readCart(session, cartId, request.signal);
       if (cart.cartId !== cartId) throw new CommerceHttpError("NOT_FOUND");
       return json({ cart: { cartId } });
@@ -371,20 +377,23 @@ export function commerceHttpHandlers(config: CommerceHttpConfig, deps?: Commerce
         address1: text(200), city: text(200), postalCode: text(32), countryCode: matches(COUNTRY),
       }, { address2: text(200), province: text(200), phone: text(40) });
       const ids = [...quoteIds as string[]].sort();
-      return idempotent("CHECKOUT", userId, key, requestHash("checkout", cartId, { ...input, quoteIds: ids }), async () => {
+      return idempotent("CHECKOUT", userId, key, requestHash("checkout", cartId, { ...input, quoteIds: ids }), async (acted) => {
         const records: CommerceQuoteRecordV1[] = [];
         for (const quoteId of ids) records.push(await ownedQuote(quoteId, userId));
         const { paymentProviderId, ...shipping } = input;
         await bridge.setShipping(session, cartId, { ...shipping } as ShippingInput, request.signal);
+        acted();
         await bridge.createPaymentSession(session, cartId, paymentProviderId!, request.signal);
+        acted();
         const { orderId } = await bridge.complete(session, cartId, { ownerUserId: userId, quotes: JSON.stringify(records.map(signedQuotePayload)) }, request.signal);
         return [201, { order: { orderId } }] as const;
       });
     }),
     /** GET /api/v1/commerce/orders/:id: this owner's order summary. Another owner's order is NOT_FOUND. */
     readOrder: wrapped(async (request, params) => {
-      const { session } = await owner(request, false);
+      const { userId, session } = await owner(request, false);
       const orderId = pathId(params, "id", MEDUSA_ID), bridge = configured(deps!.bridge);
+      await admit("READ", userId);
       const order = await bridge.readOrder(session, orderId, request.signal);
       if (!order || order.orderId !== orderId) throw new CommerceHttpError("NOT_FOUND");
       return json({ order: { orderId: order.orderId, status: order.status, createdAt: order.createdAt } });

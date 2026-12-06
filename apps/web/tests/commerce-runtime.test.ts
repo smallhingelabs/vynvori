@@ -18,6 +18,7 @@ const scoped: FlagDeps = {
 };
 const PREVIEW = { VERCEL: "1", VERCEL_ENV: "preview", BRAND: "vynvori" };
 const KEY = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 37 + 11) % 256)).toString("base64url"); // SYNTHETIC, non-constant bytes
+const SIG = new AbortController().signal;
 const RING = JSON.stringify({ signingKeyId: "k1", keys: { k1: KEY } });
 const routes = [
   "../src/app/api/v1/compositions/[id]/quote/route.ts",
@@ -92,6 +93,7 @@ test("rates: both window and max must be set, whole numbers within structural ce
   assert.deepEqual(parseRates({ M4_LIMIT_RATE_QUOTE_WINDOW_SECONDS: "86401", M4_LIMIT_RATE_QUOTE_MAX: "5" }), {});
   assert.deepEqual(parseRates({ M4_LIMIT_RATE_QUOTE_WINDOW_SECONDS: "1.5", M4_LIMIT_RATE_QUOTE_MAX: "5" }), {});
   assert.deepEqual(parseRates({ M4_LIMIT_RATE_CHECKOUT_WINDOW_SECONDS: "60", M4_LIMIT_RATE_CHECKOUT_MAX: "5" }), { CHECKOUT: { windowSeconds: 60, max: 5 } });
+  assert.deepEqual(parseRates({ M4_LIMIT_RATE_READ_WINDOW_SECONDS: "60", M4_LIMIT_RATE_READ_MAX: "30" }), { READ: { windowSeconds: 60, max: 30 } }, "reads are rate-limited too");
 });
 
 test("quote config: null until every value is set and valid", () => {
@@ -127,10 +129,10 @@ function fakeSessions(overrides: Partial<{ step: (call: StepCall) => Promise<Rec
 test("sessionBridge: steps carry the deploy brand's publishable key and the session's own user, never a body value", async () => {
   const { calls, sessions } = fakeSessions();
   const bridge = sessionBridge(sessions, "pk_synthetic");
-  assert.deepEqual(await bridge.createCart("s1", { storefrontId: "vynvori", regionId: "reg_1" }), { cartId: "cart_1" });
-  await bridge.setShipping("s1", "cart_1", { shippingOptionId: "so_1", countryCode: "au", province: undefined });
-  await bridge.createPaymentSession("s1", "cart_1", "pp_system_default");
-  assert.deepEqual(await bridge.complete("s1", "cart_1", { ownerUserId: "00000000-0000-4000-8000-000000000001", quotes: "[]" }), { orderId: "order_1" });
+  assert.deepEqual(await bridge.createCart("s1", { storefrontId: "vynvori", regionId: "reg_1" }, SIG), { cartId: "cart_1" });
+  await bridge.setShipping("s1", "cart_1", { shippingOptionId: "so_1", countryCode: "au", province: undefined }, SIG);
+  await bridge.createPaymentSession("s1", "cart_1", "pp_system_default", SIG);
+  assert.deepEqual(await bridge.complete("s1", "cart_1", { ownerUserId: "00000000-0000-4000-8000-000000000001", quotes: "[]" }, SIG), { orderId: "order_1" });
   assert.ok(calls.every(call => call.request.publishableKey === "pk_synthetic" && call.userId === "00000000-0000-4000-8000-000000000001"));
   assert.deepEqual(calls[1]?.request.input, { shippingOptionId: "so_1", countryCode: "au" }, "undefined optional fields are dropped");
   assert.deepEqual(calls.map(call => call.request.step), ["create-cart", "shipping", "payment-session", "complete"]);
@@ -139,21 +141,21 @@ test("sessionBridge: steps carry the deploy brand's publishable key and the sess
 test("sessionBridge: failures map to the fixed bridge codes and nothing else leaves", async () => {
   const codeOf = async (promise: Promise<unknown>) => { try { await promise; assert.fail("should throw"); } catch (error) { assert.ok(error instanceof CommerceBridgeError); return error.code; } };
   const bridge = (step: () => Promise<Record<string, string>>) => sessionBridge(fakeSessions({ step }).sessions, "pk_synthetic");
-  assert.equal(await codeOf(sessionBridge(fakeSessions().sessions, "pk_synthetic").createCart("bad", { storefrontId: "vynvori", regionId: "reg_1" })), "REAUTH_REQUIRED");
-  assert.equal(await codeOf(bridge(async () => { throw new CommerceStepError("QUOTE_REJECTED"); }).createCart("s1", { storefrontId: "vynvori", regionId: "r" })), "QUOTE_REJECTED");
-  assert.equal(await codeOf(bridge(async () => { throw new AuthSessionError("not_found"); }).createCart("s1", { storefrontId: "vynvori", regionId: "r" })), "NOT_FOUND");
-  assert.equal(await codeOf(bridge(async () => { throw new AuthSessionError("commerce_setup_required"); }).createCart("s1", { storefrontId: "vynvori", regionId: "r" })), "COMMERCE_SETUP_REQUIRED");
-  assert.equal(await codeOf(bridge(async () => { throw new Error("postgres://user:secret@host leaked"); }).createCart("s1", { storefrontId: "vynvori", regionId: "r" })), "UNAVAILABLE");
-  assert.equal(await codeOf(bridge(async () => ({ cartId: "../admin" })).createCart("s1", { storefrontId: "vynvori", regionId: "r" })), "UNAVAILABLE", "an id Medusa returns is validated");
+  assert.equal(await codeOf(sessionBridge(fakeSessions().sessions, "pk_synthetic").createCart("bad", { storefrontId: "vynvori", regionId: "reg_1" }, SIG)), "REAUTH_REQUIRED");
+  assert.equal(await codeOf(bridge(async () => { throw new CommerceStepError("QUOTE_REJECTED"); }).createCart("s1", { storefrontId: "vynvori", regionId: "r" }, SIG)), "QUOTE_REJECTED");
+  assert.equal(await codeOf(bridge(async () => { throw new AuthSessionError("not_found"); }).createCart("s1", { storefrontId: "vynvori", regionId: "r" }, SIG)), "NOT_FOUND");
+  assert.equal(await codeOf(bridge(async () => { throw new AuthSessionError("commerce_setup_required"); }).createCart("s1", { storefrontId: "vynvori", regionId: "r" }, SIG)), "COMMERCE_SETUP_REQUIRED");
+  assert.equal(await codeOf(bridge(async () => { throw new Error("postgres://user:secret@host leaked"); }).createCart("s1", { storefrontId: "vynvori", regionId: "r" }, SIG)), "UNAVAILABLE");
+  assert.equal(await codeOf(bridge(async () => ({ cartId: "../admin" })).createCart("s1", { storefrontId: "vynvori", regionId: "r" }, SIG)), "UNAVAILABLE", "an id Medusa returns is validated");
 });
 
 test("sessionBridge: readOrder sees only the caller's owned list (API-R2-08); readCart needs an owned cart", async () => {
   const bridge = sessionBridge(fakeSessions().sessions, "pk_synthetic");
-  assert.deepEqual(await bridge.readOrder("s1", "order_1"), { orderId: "order_1", status: "pending", createdAt: "2026-12-06T00:00:00.000Z" });
-  assert.equal(await bridge.readOrder("s1", "order_other"), null, "another customer's order is not in the owned list");
-  assert.deepEqual(await bridge.readCart("s1", "cart_1"), { cartId: "cart_1" });
+  assert.deepEqual(await bridge.readOrder("s1", "order_1", SIG), { orderId: "order_1", status: "pending", createdAt: "2026-12-06T00:00:00.000Z" });
+  assert.equal(await bridge.readOrder("s1", "order_other", SIG), null, "another customer's order is not in the owned list");
+  assert.deepEqual(await bridge.readCart("s1", "cart_1", SIG), { cartId: "cart_1" });
   const notOwned = sessionBridge(fakeSessions({ customer: async () => { throw new AuthSessionError("not_found"); } }).sessions, "pk_synthetic");
-  await assert.rejects(notOwned.readCart("s1", "cart_other"), (error: unknown) => error instanceof CommerceBridgeError && error.code === "NOT_FOUND");
+  await assert.rejects(notOwned.readCart("s1", "cart_other", SIG), (error: unknown) => error instanceof CommerceBridgeError && error.code === "NOT_FOUND");
 });
 
 test("route files are thin server-only forwards: no env, no client code, no admin credential", () => {

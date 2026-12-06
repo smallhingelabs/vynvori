@@ -100,7 +100,7 @@ function world() {
 }
 const CONFIG: CommerceHttpConfig = {
   gateOpen: true, appOrigin: ORIGIN, storefrontId: "vynvori", medusaRegionId: "reg_SYN", maxJsonBytes: 65_536,
-  rates: { QUOTE: { windowSeconds: 60, max: 20 }, CART_WRITE: { windowSeconds: 60, max: 20 }, CHECKOUT: { windowSeconds: 60, max: 20 } },
+  rates: { QUOTE: { windowSeconds: 60, max: 20 }, CART_WRITE: { windowSeconds: 60, max: 20 }, CHECKOUT: { windowSeconds: 60, max: 20 }, READ: { windowSeconds: 60, max: 50 } },
 };
 function setup(config: Partial<CommerceHttpConfig> = {}, over: Partial<CommerceHttpDeps> = {}) {
   const w = world();
@@ -255,6 +255,14 @@ test("rate limits are per owner and operation; past the limit is 429 and Medusa 
   assert.equal(limited.status, 429); assert.equal(limited.body.error.code, "COMMERCE_RATE_LIMITED");
   assert.equal(calls.filter(c => c === "createCart").length, 2);
   assert.equal((await http.createCart(call("/x", { session: BOB_SESSION, body: {} }))).status, 201, "another owner has its own budget");
+
+  const reads = setup({ rates: { ...CONFIG.rates, READ: { windowSeconds: 60, max: 1 } } });
+  const cartId = await cartFor(reads.http);
+  assert.equal((await reads.http.readCart(call("/x", { session: ALICE_SESSION }), { id: cartId })).status, 200);
+  assert.equal((await reads.http.readCart(call("/x", { session: ALICE_SESSION }), { id: cartId })).status, 429, "reads are rate-limited too");
+  assert.equal((await reads.http.readOrder(call("/x", { session: ALICE_SESSION }), { id: "order_x" })).status, 429);
+  const unset = setup({ rates: { QUOTE: CONFIG.rates.QUOTE, CART_WRITE: CONFIG.rates.CART_WRITE, CHECKOUT: CONFIG.rates.CHECKOUT } });
+  assert.equal((await read(await unset.http.readOrder(call("/x", { session: ALICE_SESSION }), { id: "order_x" }))).body.error.code, "COMMERCE_NOT_CONFIGURED", "an unset read limit closes reads");
 });
 
 test("Medusa refusals map to fixed D16 codes; a known refusal is stored, an unknown outcome is never stored or retried", async () => {
@@ -281,6 +289,25 @@ test("Medusa refusals map to fixed D16 codes; a known refusal is stored, an unkn
   const setupNeeded = setup({}, { bridge: { ...world().deps.bridge!, async createCart() { throw new CommerceBridgeError("COMMERCE_SETUP_REQUIRED"); } } });
   const needed = await read(await setupNeeded.http.createCart(call("/x", { session: ALICE_SESSION, body: {} })));
   assert.equal(needed.status, 409); assert.equal(needed.body.error.code, "COMMERCE_COMMERCE_SETUP_REQUIRED");
+
+
+  // Security review: once an earlier step of the request acted, a later reauth must not release the key.
+  const late = setup({}, { bridge: { ...world().deps.bridge!, async setShipping() {}, async createPaymentSession() { throw new CommerceBridgeError("REAUTH_REQUIRED"); } } });
+  const lateQuote = (await quoteFor(late.http)).body.quote.quoteId as string, lateCart = await cartFor(late.http);
+  const lateKey = nextKey();
+  assert.equal((await late.http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([lateQuote]), key: lateKey }), { id: lateCart })).status, 401);
+  const lateReplay = await read(await late.http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([lateQuote]), key: lateKey }), { id: lateCart }));
+  assert.equal(lateReplay.status, 401, "the refusal after shipping acted is stored, so the same key never runs checkout again");
+  assert.equal(late.idem.size, 1 + 1, "cart key plus checkout key are both kept");
+
+  // Security review: if storing the outcome fails after Medusa acted, the caller still learns the order id.
+  const lost = setup({}, { idempotency: { ...world().deps.idempotency!, async finish() { throw new Error("db down"); } } });
+  const lostQuote = (await quoteFor(lost.http)).body.quote.quoteId as string;
+  const lostCart = (await read(await lost.http.createCart(call("/x", { session: ALICE_SESSION, body: {} })))).body.cart.cartId as string;
+  assert.match(lostCart, /^cart_/, "a created cart is answered even when its outcome could not be stored");
+  await lost.http.addItem(call("/x", { session: ALICE_SESSION, body: { quoteId: lostQuote } }), { id: lostCart });
+  const done = await read(await lost.http.checkout(call("/x", { session: ALICE_SESSION, body: checkoutBody([lostQuote]) }), { id: lostCart }));
+  assert.equal(done.status, 201); assert.match(done.body.order.orderId, /^order_/);
 });
 
 test("no Medusa credential, customer token or signature reaches the browser in any response", async () => {

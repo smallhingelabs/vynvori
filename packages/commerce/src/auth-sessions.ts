@@ -131,12 +131,20 @@ export function authSessionService(input: Config, store: AuthSessionStore, autho
      * S6 refusals pass through as `CommerceStepError` with their fixed code; every other failure is sanitised as for `customer`.
      */
     async commerceStep(cookieSecret: string, expectedUserId: string, step: CommerceStepRequest): Promise<CommerceStepResult> {
+      let sent = false;
       try {
         return await asCustomer(cookieSecret, expectedUserId, (context) => {
           if (!customerTransport!.commerceStep) throw new AuthSessionError("unavailable");
+          sent = true;
           return customerTransport!.commerceStep({ ...context, step });
         });
-      } catch (error) { throw error instanceof CommerceStepError ? error : sanitized(error); }
+      } catch (error) {
+        if (error instanceof CommerceStepError) throw error;
+        // Once the step was sent, a failure (including the session re-check after it) is an unknown outcome, never "reauth, nothing
+        // happened": reporting reauth would let the caller release its idempotency key for a step Medusa may have performed.
+        if (sent) throw new AuthSessionError("unavailable");
+        throw sanitized(error);
+      }
     },
     async completeLogin(state: string, browserBinding: string, code: string) {
       enabled();

@@ -47,6 +47,8 @@ test("commerce 0002 against disposable PostgreSQL: limiter, idempotency and the 
       assert.equal(results.filter(Boolean).length, 7);
       assert.equal(await consumeCommerceRate(db, { operation: "CART_WRITE", ownerUserId: owner, windowSeconds: 3600, max: 1 }), true, "another operation has its own bucket");
       assert.equal(await consumeCommerceRate(db, { operation: "CHECKOUT", ownerUserId: other, windowSeconds: 3600, max: 1 }), true, "another owner has its own bucket");
+      assert.equal(await consumeCommerceRate(db, { operation: "READ", ownerUserId: owner, windowSeconds: 3600, max: 1 }), true, "reads have their own bucket");
+      assert.equal(await consumeCommerceRate(db, { operation: "READ", ownerUserId: owner, windowSeconds: 3600, max: 1 }), false);
     });
 
     await t.test("the bucket key is constrained to commerce operations by owner uuid", async () => {

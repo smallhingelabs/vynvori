@@ -18,9 +18,9 @@ const DOWN2 = () => readFileSync(join(planDir, "rollback/0002_bff_limits.down.sq
 const strip = (sql: string) => sql.replace(/--.*$/gm, "");
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here (the planSha256 argument alone is circular).
-const GOLDEN_PLAN_JSON_SHA256 = "23671a38cfec964c8b9b1cc80263abfd63a5e23f90bba5243113b6b6d087cad3";
+const GOLDEN_PLAN_JSON_SHA256 = "c2f1d685d3723280a5f107a17f5ade695e70d533c6f12608a381fd74b3f991d4";
 const GOLDEN_0001_SQL_SHA256 = "9f939d55d4c22b8e180d12d5f043d86540aa8db0d473b1f864a02dbb04ea5b72";
-const GOLDEN_0002_SQL_SHA256 = "6bd8a8752cb73bd1e2ad5e1ef18e2be1a2b61a3ba0ab005a4b59a3b33d5cbf76";
+const GOLDEN_0002_SQL_SHA256 = "bb5c49d7d8d0832161c32585c41185d43cc29dc5f261be447ea6862428677a21";
 
 test("commerce plan loads, pins the reviewed SQL and lists 0001 (S3) then 0002 (S7; Root swap 2026-12-06)", () => {
   const plan = commerceMigrationPlan();
@@ -43,7 +43,7 @@ test("0002 is additive: two new vynvori_commerce tables, no grants, alters, drop
   assert.doesNotMatch(sql, /DEFAULT\s+(now\(\)\s*\+|interval|'\d|\d)/i, "no window, count or lifetime default");
   assert.match(sql, /BEFORE TRUNCATE ON vynvori_commerce\.bff_idempotency/);
   assert.match(sql, /bff_idempotency_delete BEFORE DELETE/);
-  assert.match(sql, /\^\(QUOTE\|CART_WRITE\|CHECKOUT\):/, "bucket keys are commerce operations by owner uuid only");
+  assert.match(sql, /\^\(QUOTE\|CART_WRITE\|CHECKOUT\|READ\):/, "bucket keys are commerce operations by owner uuid only");
 });
 
 test("0002 rollback takes the runner's lock, refuses while a later migration or any idempotency row exists, and touches only 0002", () => {
