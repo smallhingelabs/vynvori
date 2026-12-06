@@ -55,6 +55,17 @@ function toRecord(row: Row, replayed: boolean): VendorCostEvidenceRecord {
 }
 
 /**
+ * Never surface the driver error (same mapping as ledger-core). No SQLSTATE (connection loss) is TRANSIENT: the record statement is
+ * idempotent on its natural key, so retrying the same record converges whether or not the lost INSERT committed, and the read is a plain SELECT.
+ */
+function failureOf(error: unknown): LedgerError {
+  if (error instanceof LedgerError) return error;
+  const sqlstate = typeof error === "object" && error !== null && typeof (error as { code?: unknown }).code === "string" ? (error as { code: string }).code : undefined;
+  if (sqlstate === undefined || ["40001", "40P01", "55P03", "57014"].includes(sqlstate)) return new LedgerError("TRANSIENT");
+  return new LedgerError(sqlstate.startsWith("23") ? "DATABASE_REJECTED" : "DATABASE_ERROR", sqlstate);
+}
+
+/**
  * Records one piece of vendor-cost evidence, idempotently on (operationId, evidenceKind, evidenceRef): the same record delivered
  * again returns the stored row (`replayed: true`); the same natural key with a different amount or reservation hint is
  * IDEMPOTENCY_CONFLICT and changes nothing. Invalid input is rejected before any SQL. Writes nothing else, anywhere.
@@ -80,12 +91,7 @@ export async function recordVendorCostEvidence(db: LedgerQueryable, input: Recor
     if (rows.length === 1) return toRecord(rows[0]!, false);
     rows = (await db.query(`SELECT ${COLUMNS} FROM ${S}.vendor_cost_evidence WHERE operation_id = $1 AND evidence_kind = $2 AND evidence_ref = $3`, [operationId, evidenceKind, evidenceRef])).rows as unknown as Row[];
   } catch (error) {
-    if (error instanceof LedgerError) throw error;
-    // Never surface the driver error (same mapping as ledger-core). No SQLSTATE (connection loss) is TRANSIENT: the statement is
-    // idempotent on its natural key, so retrying the same record converges whether or not the lost INSERT committed.
-    const sqlstate = typeof error === "object" && error !== null && typeof (error as { code?: unknown }).code === "string" ? (error as { code: string }).code : undefined;
-    if (sqlstate === undefined || ["40001", "40P01", "55P03", "57014"].includes(sqlstate)) throw new LedgerError("TRANSIENT");
-    throw new LedgerError(sqlstate.startsWith("23") ? "DATABASE_REJECTED" : "DATABASE_ERROR", sqlstate);
+    throw failureOf(error);
   }
   const prior = rows[0];
   if (!prior) throw new LedgerError("TRANSIENT"); // the conflicting row must exist; retry the same record
@@ -94,4 +100,39 @@ export async function recordVendorCostEvidence(db: LedgerQueryable, input: Recor
     && (prior.amount === null ? amountUsdMicros === null : amountUsdMicros !== null && prior.amount === String(amountUsdMicros));
   if (!same) throw new LedgerError("IDEMPOTENCY_CONFLICT");
   return toRecord(prior, true);
+}
+
+/** One recorded line as the support reconciliation's `VendorCostPort` reads it. Provenance (`recorded_by`) and the reconciliation hint are deliberately not projected. */
+export interface VendorCostLineRecord {
+  readonly evidenceKind: VendorCostEvidenceKind;
+  readonly evidenceRef: string;
+  readonly amountUsdMicros: number | null;
+  readonly recordedAt: string;
+}
+/** Technical bound shared with the port's own schema; not a business value (private, never exported). */
+const MAX_COST_LINES = 200;
+
+/**
+ * SA10: the vendor-cost read behind the support reconciliation's `VendorCostPort` (the library names no ledger table and imports no ledger module).
+ * INTERNAL: it is wired only after the support database has allowed `billing:view_vendor_cost` for the caller, and the connection must be one of the
+ * DEDICATED vendor-cost read role (ADR-0021 S6 and S9: the runtime role has no SELECT on the table, so a port built on it fails closed). One autocommitted
+ * SELECT of one operation's lines, oldest first, which takes no lock, writes nothing, calls no ledger command and reads no other table. Lines are
+ * information for a human: nothing here converts an amount into credits or feeds a resolution. More than the cap is DATABASE_ERROR, never a silent cut,
+ * so the caller sees the read as unavailable rather than as complete.
+ */
+export async function readVendorCostByOperation(db: LedgerQueryable, operationId: string): Promise<readonly VendorCostLineRecord[]> {
+  if (typeof operationId !== "string" || !OPERATION_ID.test(operationId)) throw new LedgerError("INVALID_INPUT");
+  let rows: Row[];
+  try {
+    rows = (await db.query(`SELECT ${COLUMNS}, recorded_at FROM ${S}.vendor_cost_evidence WHERE operation_id = $1 ORDER BY recorded_at, evidence_id LIMIT ${MAX_COST_LINES + 1}`, [operationId])).rows as unknown as (Row & { recorded_at: unknown })[];
+  } catch (error) {
+    throw failureOf(error);
+  }
+  if (rows.length > MAX_COST_LINES) throw new LedgerError("DATABASE_ERROR");
+  return Object.freeze(rows.map((row): VendorCostLineRecord => {
+    const recordedAt = (row as Row & { recorded_at: unknown }).recorded_at;
+    if (!(recordedAt instanceof Date) || Number.isNaN(recordedAt.getTime())) throw new LedgerError("DATABASE_ERROR");
+    const { evidenceKind, evidenceRef, amountUsdMicros } = toRecord(row, false);
+    return Object.freeze({ evidenceKind, evidenceRef, amountUsdMicros, recordedAt: recordedAt.toISOString() });
+  }));
 }
