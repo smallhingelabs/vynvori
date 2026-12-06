@@ -4,7 +4,8 @@
  * commerce sandbox Medusa (`M4_MEDUSA_COMMERCE_SANDBOX` exactly "true"): card is Stripe test mode there and ctokens a
  * development relics, so it never moves live money. `planRefund` decides under one lock per order; Medusa's refund workflow
  * then refunds the same tender with the operator key `vyn-op:<key>` (its own row lock re-checks the captured total). A refused
- * or failed refund answers a code only; the provider has already raised its finding. No retry happens here.
+ * or failed refund answers a code only (a failure is REFUND_OUTCOME_UNKNOWN); the provider has already raised its finding. No retry
+ * happens here.
  */
 import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http";
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils";
@@ -57,15 +58,17 @@ export async function readRefundOrder(query: Query, orderId: string, idempotency
 export async function POST(req: MedusaRequest, res: MedusaResponse) {
   res.setHeader("Cache-Control", "no-store");
   if (process.env.M4_MEDUSA_COMMERCE_SANDBOX !== "true") return res.status(404).json({ code: "NOT_FOUND" });
-  const input = parseRefundInput(req.body);
-  if (!input) return res.status(400).json({ code: "INVALID_INPUT" });
   const actorId = (req as unknown as { auth_context?: { actor_id?: unknown; actor_type?: unknown } }).auth_context;
   if (actorId?.actor_type !== "user" || typeof actorId.actor_id !== "string") return res.status(401).json({ code: "UNAUTHORIZED" });
+  if (!String(req.headers?.["content-type"] ?? "").toLowerCase().startsWith("application/json")) return res.status(415).json({ code: "JSON_ONLY" });
+  const input = parseRefundInput(req.body);
+  if (!input) return res.status(400).json({ code: "INVALID_INPUT" });
   const query = req.scope.resolve<Query>(ContainerRegistrationKeys.QUERY);
   const locks = req.scope.resolve<Locks>(Modules.LOCKING);
   const key = refundIdempotencyKey(input.operatorKey);
   try {
-    const answer = await locks.execute(`vynvori:payments-refund:${input.orderId}`, async () => {
+    // One lock per order and one per operator key, so the same key cannot run on two orders at once (review P6 LOW 10).
+    const answer = await locks.execute([`vynvori:payments-refund:${input.orderId}`, `vynvori:payments-refund-key:${input.operatorKey}`], async () => {
       const order = await readRefundOrder(query, input.orderId, key);
       const plan = planRefund(order, input, new Date());
       if (plan.kind === "refuse") return { status: plan.code === "ORDER_NOT_FOUND" ? 404 : 409, body: { code: plan.code } };
@@ -75,7 +78,9 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
           input: { payment_id: plan.paymentId, amount: minorToMajor(plan.amountMinor, order!.currency), note: plan.note, created_by: actorId.actor_id as string, idempotency_key: plan.idempotencyKey },
         });
       } catch {
-        return { status: 409, body: { code: "REFUND_FAILED" } };
+        // The provider may or may not have moved the money (a timeout looks the same as a refusal here). Only the same key may
+        // be tried again: Medusa resumes that refund with the same provider key (review P6 MEDIUM 5).
+        return { status: 409, body: { code: "REFUND_OUTCOME_UNKNOWN", retry: "same operator key only; check Stripe or relics first" } };
       }
       const after = await readRefundOrder(query, input.orderId, key);
       const refund = after?.payments.flatMap(payment => payment.refunds).find(row => row.idempotencyKey === plan.idempotencyKey && !row.deleted);

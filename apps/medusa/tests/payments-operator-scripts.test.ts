@@ -27,14 +27,14 @@ function io() {
 test("reconcile: signs in with the stdin password, posts the five options, prints the report without the token", async () => {
   const calls: Call[] = [];
   const { lines, out, err } = io();
-  const code = await reconcileMain(["--mode", "apply", "--since", "2026-12-01T00:00:00Z", "--min-age-seconds", "900", "--max-pages", "5", "--page-size", "100"], ENV,
+  const code = await reconcileMain(["--mode", "apply", "--since", "2026-12-01T00:00:00Z", "--min-age-seconds", "900", "--max-pages", "5", "--page-size", "100", "--refresh-seconds", "3600"], ENV,
     { read: async () => PASSWORD, fetchImpl: fakeFetch({ status: 200, body: { version: 1, status: "completed", findings: [] } }, calls), out, err });
   assert.equal(code, 0);
   assert.equal(calls[0]!.url, "http://127.0.0.1:9000/auth/user/emailpass");
   assert.deepEqual(JSON.parse(String(calls[0]!.init.body)), { email: ENV.PAYMENTS_OPERATOR_EMAIL, password: PASSWORD });
   assert.equal(calls[1]!.url, "http://127.0.0.1:9000/admin/vynvori/payments/reconcile");
   assert.equal((calls[1]!.init.headers as Record<string, string>).authorization, "Bearer SYNTHETIC.jwt.token");
-  assert.deepEqual(JSON.parse(String(calls[1]!.init.body)), { mode: "apply", since: "2026-12-01T00:00:00Z", minAgeSeconds: 900, maxPages: 5, pageSize: 100 });
+  assert.deepEqual(JSON.parse(String(calls[1]!.init.body)), { mode: "apply", since: "2026-12-01T00:00:00Z", minAgeSeconds: 900, maxPages: 5, pageSize: 100, refreshSeconds: 3600 });
   assert.equal(calls[1]!.init.redirect, "error");
   assert.ok(!lines.join("\n").includes("SYNTHETIC.jwt.token") && !lines.join("\n").includes(PASSWORD), "never prints the token or password");
 });
@@ -42,7 +42,7 @@ test("reconcile: signs in with the stdin password, posts the five options, print
 test("reconcile: a partial pass exits 2; a missing option, the password in argv, or a bad origin exits 1 before any call", async () => {
   const calls: Call[] = [];
   const { out, err } = io();
-  const args = ["--mode", "report", "--since", "2026-12-01T00:00:00Z", "--min-age-seconds", "900", "--max-pages", "5", "--page-size", "100"];
+  const args = ["--mode", "report", "--since", "2026-12-01T00:00:00Z", "--min-age-seconds", "900", "--max-pages", "5", "--page-size", "100", "--refresh-seconds", "3600"];
   assert.equal(await reconcileMain(args, ENV, { read: async () => PASSWORD, fetchImpl: fakeFetch({ status: 200, body: { status: "partial" } }, calls), out, err }), 2);
   const before = calls.length;
   assert.equal(await reconcileMain(args.slice(0, -2), ENV, { read: async () => PASSWORD, fetchImpl: fakeFetch({ status: 200, body: {} }, calls), out, err }), 1);
@@ -74,6 +74,6 @@ test("refund: posts exactly the five fields and exits 0 only on REFUNDED or REPL
 test("readPassword reads one line from a pipe and stops there", async () => {
   const stdin = new PassThrough();
   const pending = readPassword(stdin as never, new PassThrough() as never);
-  stdin.write("SYNTHETIC-line\nsecond-line\n");
-  assert.equal(await pending, "SYNTHETIC-line");
+  stdin.write("SYNTHETIC\u001b[A-line\nsecond-line\n");
+  assert.equal(await pending, "SYNTHETIC[A-line", "the escape byte is dropped");
 });

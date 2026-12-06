@@ -49,7 +49,7 @@ exports.default = async function ({ container }) {
   }
   const medusa = medusaReconcilePort(query, paymentModule);
   const relics = relicsReconcilePort(relicsConfig);
-  const pass = mode => reconcilePayments({ medusa, relics }, { mode, since: started, now: new Date(), minAgeSeconds: 1, maxPages: 10, pageSize: 200 });
+  const pass = mode => reconcilePayments({ medusa, relics }, { mode, since: started, now: new Date(), minAgeSeconds: 1, maxPages: 10, pageSize: 200, refreshSeconds: 3600 });
   const mine = (report, sessionId) => report.findings.filter(finding => finding.sessionId === sessionId).map(finding => finding.code);
 
   // 1. relics places the hold but the answer is lost: completion fails, and Medusa keeps the session data the provider returned
@@ -58,15 +58,15 @@ exports.default = async function ({ container }) {
   await fault("authorize", { delayMs: 7000 }); // the provider's client times out at 5000 ms
   let failed;
   try { await flows.completeCartWorkflow(container).run({ input: { id: lost.cart.id } }); } catch (error) { failed = String(error?.message ?? error); }
-  const kept = (await query.graph({ entity: "payment_session", fields: ["id", "status", "data", "payment.id"], filters: { id: lost.session.id } })).data[0];
+  const keptSession = (await query.graph({ entity: "payment_session", fields: ["id", "status", "data", "payment.id"], filters: { id: lost.session.id } })).data[0];
   await settle(2500); // the fake places the hold when its delayed answer fires
   const held = await state();
-  const reference = kept.data?.vynvori?.merchantReference;
-  fact("pay6.pending_authorize_keeps_derived_id", { completionFailed: Boolean(failed), status: kept.status, hasAuthorizationId: /^pay_auth_/.test(kept.data?.vynvori?.authorizationId ?? ""), payment: kept.payment?.id ?? null, hold: held.holds[reference] });
+  const reference = keptSession.data?.vynvori?.merchantReference;
+  fact("pay6.pending_authorize_keeps_derived_id", { completionFailed: Boolean(failed), status: keptSession.status, hasAuthorizationId: /^pay_auth_/.test(keptSession.data?.vynvori?.authorizationId ?? ""), payment: keptSession.payment?.id ?? null, hold: held.holds[reference] });
   assert.ok(failed, "an unknown authorize does not complete the cart");
-  assert.equal(kept.status, "pending");
-  assert.match(kept.data.vynvori.authorizationId, /^pay_auth_/);
-  assert.equal(kept.payment?.id ?? null, null);
+  assert.equal(keptSession.status, "pending");
+  assert.match(keptSession.data.vynvori.authorizationId, /^pay_auth_/);
+  assert.equal(keptSession.payment?.id ?? null, null);
   assert.equal(held.holds[reference], "active", "the lost call did place a hold");
 
   // 2. report mode calls relics for nothing; apply replays authorize by reference and REVERSES the orphan hold, never captures.
@@ -105,7 +105,7 @@ exports.default = async function ({ container }) {
   //    reaches relics once; the same key and amount replays with no second call; the same key with another amount is refused.
   const call = async body => {
     const res = { statusCode: 200, body: undefined, setHeader() {}, status(code) { this.statusCode = code; return this; }, json(value) { this.body = value; return this; } };
-    await refundRoute.POST({ body, scope: container, auth_context: { actor_type: "user", actor_id: "user_SYNTHETIC" } }, res);
+    await refundRoute.POST({ body, headers: { "content-type": "application/json" }, scope: container, auth_context: { actor_type: "user", actor_id: "user_SYNTHETIC" } }, res);
     return { status: res.statusCode, code: res.body?.code };
   };
   const base = { orderId: order.id, tender: "ctokens", amountMinor: 300, reason: "SYNTHETIC probe refund", operatorKey: "SYNTHETICprobeKey0001" };
@@ -133,17 +133,24 @@ exports.default = async function ({ container }) {
   fact("pay6.refund_reconciles", { findings: mine(afterRefundPass, paid.session.id) });
   assert.deepEqual(mine(afterRefundPass, paid.session.id), []);
 
-  // 7. The dispute marker persists in payment metadata and the M4 service read folds it: lost reads open, none reads none,
-  //    no marker (a ctokens payment as the pass leaves it) reads unknown.
+  // 7. The dispute marker persists in payment metadata (re-read before the write, so another key survives) and the M4 service
+  //    read folds it: lost reads open; a clear marker reads none only with a freshness value set; no marker reads unknown.
   const read = async () => orderReadResponse((await query.graph({ entity: "order", fields: [...ORDER_READ_FIELDS], filters: { id: order.id } })).data[0], new Date()).payment.disputeStatus;
   const unmarked = await read();
-  const marker = status => ({ vynvori_dispute: { schemaVersion: "payments-dispute.v1", source: "stripe", status } });
+  await paymentModule.updatePayment({ id: rows[0].id, metadata: { synthetic_other_key: "kept" } });
+  const marker = status => ({ schemaVersion: "payments-dispute.v1", source: "stripe", status, checkedAt: new Date().toISOString() });
   await medusa.writeDisputeMarker(rows[0].id, marker("lost"));
   const lostRead = await read();
   await medusa.writeDisputeMarker(rows[0].id, marker("none"));
+  delete process.env.PAYMENTS_DISPUTE_FRESH_SECONDS;
+  const noneWithoutFreshness = await read();
+  process.env.PAYMENTS_DISPUTE_FRESH_SECONDS = "3600";
   const noneRead = await read();
-  fact("pay6.dispute_marker_service_read", { unmarked, lost: lostRead, none: noneRead });
+  const kept = (await paymentModule.retrievePayment(rows[0].id, { select: ["id", "metadata"] })).metadata;
+  fact("pay6.dispute_marker_service_read", { unmarked, lost: lostRead, noneWithoutFreshness, none: noneRead, otherKeyKept: kept?.synthetic_other_key === "kept" });
   assert.equal(unmarked, "unknown");
   assert.equal(lostRead, "open");
+  assert.equal(noneWithoutFreshness, "unknown", "no freshness value: never none");
   assert.equal(noneRead, "none");
+  assert.equal(kept?.synthetic_other_key, "kept");
 };

@@ -252,6 +252,8 @@ class VynvoriStripeProviderService extends StripeProviderService {
    */
   reconcilePort(): StripeReconcilePort {
     const tag = this.vyn.serviceTag;
+    // The tag goes inside a quoted Stripe search string: refuse anything but the configured pattern's characters (no quote).
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(tag)) throw new Error("vynvori-stripe: service tag unusable in a search");
     const client = this.client;
     const unix = (at: Date) => Math.floor(at.getTime() / 1000);
     return {

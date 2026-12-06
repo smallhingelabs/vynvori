@@ -1,5 +1,5 @@
 // Payments P6 (ADR-0029 D10): operator command for one payments reconciliation pass on the commerce sandbox Medusa.
-//   node scripts/payments-reconcile.mjs --mode report|apply --since <ISO UTC> --min-age-seconds <n> --max-pages <n> --page-size <n>
+//   node scripts/payments-reconcile.mjs --mode report|apply --since <ISO UTC> --min-age-seconds <n> --max-pages <n> --page-size <n> --refresh-seconds <n>
 // Every option is required; none has a default. It signs in as a Medusa admin user (native emailpass auth): the email comes
 // from PAYMENTS_OPERATOR_EMAIL and the password from standard input only (a hidden prompt on a terminal), never from an
 // environment variable or an argument. The Medusa origin is M1B_MEDUSA_ORIGIN (https, or http on 127.0.0.1). It prints the
@@ -7,7 +7,7 @@
 // 1 on a usage or configuration error. It retries nothing: the operator or a schedule decides when the next pass runs.
 import { parseArgs } from "node:util";
 
-const usage = "usage: payments-reconcile.mjs --mode report|apply --since <ISO UTC> --min-age-seconds <n> --max-pages <n> --page-size <n> (password on stdin)";
+const usage = "usage: payments-reconcile.mjs --mode report|apply --since <ISO UTC> --min-age-seconds <n> --max-pages <n> --page-size <n> --refresh-seconds <n> (password on stdin)";
 const REQUEST_TIMEOUT_MS = 120_000;
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}$/;
 
@@ -34,7 +34,8 @@ export async function readPassword(stdin = process.stdin, stderr = process.stder
         for (const char of String(chunk)) {
           if (char === "\u0003") { done(""); return; }
           if (char === "\n" || char === "\r") { done(text); return; }
-          if (char === "\u007f" || char === "\b") text = text.slice(0, -1); else text += char;
+          if (char === "\u007f" || char === "\b") text = text.slice(0, -1);
+          else if (char >= " ") text += char; // control characters (arrow-key escapes included) are never part of the password
           if (text.length > 1024) { done(""); return; }
         }
       };
@@ -69,10 +70,10 @@ export async function main(argv, env, { read = readPassword, fetchImpl = globalT
   let values;
   try {
     ({ values } = parseArgs({ args: argv, strict: true, options: {
-      mode: { type: "string" }, since: { type: "string" }, "min-age-seconds": { type: "string" }, "max-pages": { type: "string" }, "page-size": { type: "string" } } }));
+      mode: { type: "string" }, since: { type: "string" }, "min-age-seconds": { type: "string" }, "max-pages": { type: "string" }, "page-size": { type: "string" }, "refresh-seconds": { type: "string" } } }));
   } catch { err(usage); return 1; }
-  const body = { mode: values.mode, since: values.since, minAgeSeconds: whole(values["min-age-seconds"], 604_800), maxPages: whole(values["max-pages"], 100), pageSize: whole(values["page-size"], 500) };
-  if (!["report", "apply"].includes(body.mode) || typeof body.since !== "string" || body.minAgeSeconds === undefined || body.maxPages === undefined || body.pageSize === undefined) { err(usage); return 1; }
+  const body = { mode: values.mode, since: values.since, minAgeSeconds: whole(values["min-age-seconds"], 604_800), maxPages: whole(values["max-pages"], 100), pageSize: whole(values["page-size"], 500), refreshSeconds: whole(values["refresh-seconds"], 2_592_000) };
+  if (!["report", "apply"].includes(body.mode) || typeof body.since !== "string" || body.minAgeSeconds === undefined || body.maxPages === undefined || body.pageSize === undefined || body.refreshSeconds === undefined) { err(usage); return 1; }
   const who = await operator(env, read);
   if (who.error) { err(`payments reconcile: ${who.error}`); return 1; }
   let answer;

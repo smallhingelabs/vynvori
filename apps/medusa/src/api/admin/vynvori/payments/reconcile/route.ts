@@ -11,29 +11,36 @@ import { getSmallestUnit } from "@medusajs/payment-stripe/dist/utils/get-smalles
 import { RelicsClient, type RelicsClientConfig } from "../../../../../modules/ctokens/relics-client";
 import VynvoriStripeProviderService, { type VynvoriStripeOptions } from "../../../../../modules/vynvori-stripe/service";
 import { CARD_PROVIDER_ID, CARD_PROVIDER_REGISTRATION_ID, CTOKENS_PROVIDER_ID, CTOKENS_PROVIDER_REGISTRATION_ID, paymentProviderRegistrations } from "../../../../../payments/providers";
-import { reconcilePayments, type MedusaReconcilePort, type PaymentRow, type RelicsReconcilePort, type SessionRow } from "../../../../../payments/reconcile";
+import { DISPUTE_MARKER_KEY, MIN_ORPHAN_AGE_SECONDS, reconcilePayments, type MedusaReconcilePort, type PaymentRow, type RelicsReconcilePort, type SessionRow } from "../../../../../payments/reconcile";
 
 type Row = Record<string, unknown>;
 type Query = { graph(config: { entity: string; fields: string[]; filters: Record<string, unknown>; pagination?: Record<string, unknown> }): Promise<{ data: unknown[] }> };
-type PaymentModule = { updatePayment(data: { id: string; metadata: Record<string, unknown> }): Promise<unknown> };
+type PaymentModule = {
+  updatePayment(data: { id: string; metadata: Record<string, unknown> }): Promise<unknown>;
+  retrievePayment(id: string, config: { select: string[] }): Promise<{ metadata?: Record<string, unknown> | null }>;
+};
 
 const MAX_WINDOW_DAYS = 180;
-const BODY_KEYS = "maxPages,minAgeSeconds,mode,pageSize,since";
+const BODY_KEYS = "maxPages,minAgeSeconds,mode,pageSize,refreshSeconds,since";
 
-export type ReconcileBody = { mode: "report" | "apply"; since: Date; minAgeSeconds: number; maxPages: number; pageSize: number };
-/** Strict body: exactly five keys, bounded integers, a window of at most 180 days that ends before now. */
+export type ReconcileBody = { mode: "report" | "apply"; since: Date; minAgeSeconds: number; maxPages: number; pageSize: number; refreshSeconds: number };
+/**
+ * Strict body: exactly six keys, bounded integers, a window of at most 180 days that ends before now. `minAgeSeconds` has a
+ * floor (MIN_ORPHAN_AGE_SECONDS) so a checkout still completing is never taken for an orphan (security review P6 MEDIUM 3).
+ */
 export function parseReconcileBody(body: unknown, now: Date): ReconcileBody | null {
   if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
   const value = body as Row;
   if (Object.keys(value).sort().join(",") !== BODY_KEYS) return null;
   const whole = (raw: unknown, max: number) => (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1 && raw <= max ? raw : null);
   const minAgeSeconds = whole(value.minAgeSeconds, 7 * 86_400), maxPages = whole(value.maxPages, 100), pageSize = whole(value.pageSize, 500);
+  const refreshSeconds = whole(value.refreshSeconds, 30 * 86_400);
   if (value.mode !== "report" && value.mode !== "apply") return null;
   if (typeof value.since !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(value.since)) return null;
   const since = new Date(value.since);
   if (Number.isNaN(since.getTime()) || since >= now || now.getTime() - since.getTime() > MAX_WINDOW_DAYS * 86_400_000) return null;
-  if (minAgeSeconds === null || maxPages === null || pageSize === null) return null;
-  return { mode: value.mode, since, minAgeSeconds, maxPages, pageSize };
+  if (minAgeSeconds === null || minAgeSeconds < MIN_ORPHAN_AGE_SECONDS || maxPages === null || pageSize === null || refreshSeconds === null) return null;
+  return { mode: value.mode, since, minAgeSeconds, maxPages, pageSize, refreshSeconds };
 }
 
 const rows = (value: unknown): Row[] => (Array.isArray(value) ? value.filter((item): item is Row => !!item && typeof item === "object") : []);
@@ -77,8 +84,16 @@ export function medusaReconcilePort(query: Query, payments: PaymentModule): Medu
       });
       return { rows: mapped, complete: all.length <= limit };
     },
-    async writeDisputeMarker(paymentId, metadata) {
-      await payments.updatePayment({ id: paymentId, metadata });
+    async writeDisputeMarker(paymentId, marker) {
+      // Re-read just before the write, so another metadata key written since the listing is kept (review P6 LOW 8).
+      const current = await payments.retrievePayment(paymentId, { select: ["id", "metadata"] });
+      await payments.updatePayment({ id: paymentId, metadata: { ...(current.metadata ?? {}), [DISPUTE_MARKER_KEY]: marker } });
+    },
+    async sessionHasPayment(sessionId) {
+      const { data } = await query.graph({ entity: "payment_session", fields: ["id", "payment.id"], filters: { id: sessionId } });
+      const row = rows(data)[0];
+      // Unreadable counts as "has a payment": the pass then leaves the hold alone.
+      return !row || Boolean(row.payment && typeof row.payment === "object" && (row.payment as Row).id);
     },
   };
 }
@@ -94,6 +109,10 @@ export function relicsReconcilePort(config: RelicsClientConfig): RelicsReconcile
 export async function POST(req: MedusaRequest, res: MedusaResponse) {
   res.setHeader("Cache-Control", "no-store");
   if (process.env.M4_MEDUSA_COMMERCE_SANDBOX !== "true") return res.status(404).json({ code: "NOT_FOUND" });
+  // A signed-in admin user only (not a secret API key), and a JSON body only (review P6 MEDIUM 6, LOW 11).
+  const auth = (req as unknown as { auth_context?: { actor_type?: unknown } }).auth_context;
+  if (auth?.actor_type !== "user") return res.status(401).json({ code: "UNAUTHORIZED" });
+  if (!String(req.headers?.["content-type"] ?? "").toLowerCase().startsWith("application/json")) return res.status(415).json({ code: "JSON_ONLY" });
   const now = new Date();
   const body = parseReconcileBody(req.body, now);
   if (!body) return res.status(400).json({ code: "INVALID_INPUT" });

@@ -7,7 +7,7 @@
  * human fixes its cause. It takes only two kinds of action, and only in `apply` mode:
  *  - an orphan relics hold (an `active` hold whose session never became a Medusa payment) is REVERSED, never captured;
  *  - a card payment's dispute marker (`payment.metadata.vynvori_dispute`) is written when it differs from Stripe's
- *    disputes. The marker carries no timestamp, so a second run with nothing new writes nothing.
+ *    disputes or is older than `refreshSeconds`, so a second run soon after writes nothing.
  * Relics has no read endpoint, so a ctokens session in an unknown state is read by replaying authorize with its own merchant
  * reference (idempotent at relics). `report` mode calls no relics write at all and lists those sessions as unknown.
  * Nothing here captures or refunds. One run is one bounded pass: the operator or a schedule decides when the next one runs.
@@ -30,7 +30,9 @@ export const DISPUTE_MARKER_SCHEMA = "payments-dispute.v1";
 /** Stripe dispute states folded to four: open (any state still waiting), lost, won (or a closed warning), none. */
 export const DISPUTE_MARKER_STATUSES = ["none", "open", "won", "lost"] as const;
 export type DisputeMarkerStatus = (typeof DISPUTE_MARKER_STATUSES)[number];
-export type DisputeMarker = Readonly<{ schemaVersion: typeof DISPUTE_MARKER_SCHEMA; source: "stripe"; status: DisputeMarkerStatus }>;
+export type DisputeMarker = Readonly<{ schemaVersion: typeof DISPUTE_MARKER_SCHEMA; source: "stripe"; status: DisputeMarkerStatus; checkedAt: string }>;
+/** The pass never accepts an orphan age below this: longer than any checkout completion, so a live checkout is never reversed. */
+export const MIN_ORPHAN_AGE_SECONDS = 900;
 
 const OPEN_DISPUTE = new Set(["warning_needs_response", "warning_under_review", "needs_response", "under_review"]);
 const WON_DISPUTE = new Set(["won", "warning_closed", "prevented"]);
@@ -70,11 +72,15 @@ export interface MedusaReconcilePort {
   sessionsWithoutPayment(since: Date, limit: number): Promise<{ rows: SessionRow[]; complete: boolean }>;
   /** Payments of the card and ctokens providers created at or after `since`; `complete` false at the bound. */
   payments(since: Date, limit: number): Promise<{ rows: PaymentRow[]; complete: boolean }>;
-  writeDisputeMarker(paymentId: string, metadata: Record<string, unknown>): Promise<void>;
+  /** Re-reads the payment's metadata and writes the marker into it (no lost update of another key). */
+  writeDisputeMarker(paymentId: string, marker: DisputeMarker): Promise<void>;
+  /** Re-reads one session just before a reversal: true when it has become a payment since the listing. */
+  sessionHasPayment(sessionId: string): Promise<boolean>;
 }
 
 export type ReconcileMode = "report" | "apply";
-export type PaymentsReconcileOptions = Readonly<{ mode: ReconcileMode; since: Date; now: Date; minAgeSeconds: number; maxPages: number; pageSize: number }>;
+/** `refreshSeconds`: a clear dispute marker older than this is written again (with a new `checkedAt`); a changed status always is. */
+export type PaymentsReconcileOptions = Readonly<{ mode: ReconcileMode; since: Date; now: Date; minAgeSeconds: number; maxPages: number; pageSize: number; refreshSeconds: number }>;
 export type PaymentFinding = Readonly<{
   code: ReconcileFindingCode; tender: "card" | "ctokens"; sessionId: string | null; paymentId: string | null; intentId: string | null; detail: string;
 }>;
@@ -97,8 +103,9 @@ const storedText = (data: unknown, key: string): string | null => { const value 
 export function readDisputeMarker(metadata: unknown): DisputeMarker | null {
   if (!isRecord(metadata)) return null;
   const value = metadata[DISPUTE_MARKER_KEY];
-  if (!isRecord(value) || Object.keys(value).sort().join(",") !== "schemaVersion,source,status" || value.schemaVersion !== DISPUTE_MARKER_SCHEMA
-    || value.source !== "stripe" || !(DISPUTE_MARKER_STATUSES as readonly string[]).includes(value.status as string)) return null;
+  if (!isRecord(value) || Object.keys(value).sort().join(",") !== "checkedAt,schemaVersion,source,status" || value.schemaVersion !== DISPUTE_MARKER_SCHEMA
+    || value.source !== "stripe" || !(DISPUTE_MARKER_STATUSES as readonly string[]).includes(value.status as string)
+    || typeof value.checkedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.checkedAt) || Number.isNaN(Date.parse(value.checkedAt))) return null;
   return value as unknown as DisputeMarker;
 }
 
@@ -111,22 +118,33 @@ export function foldDisputes(statuses: readonly string[]): DisputeMarkerStatus {
 }
 
 /**
- * The S2 `disputeStatus` of one order from its live payments (M4 service read). The pass writes the marker on card payments
- * only. Fail closed: any open or lost dispute reads `open`; any live payment without a marker (a ctokens payment, which has no
- * dispute source, or a card payment no pass has checked yet) reads `unknown`; `none` only when every live payment is marked.
+ * The S2 `disputeStatus` of one order from its live payments (M4 service read). The pass marks card payments only. Fail closed:
+ * any open or lost dispute reads `open`. `none` needs every live payment marked clear (none or won) by a pass no older than
+ * `freshSeconds`; with `freshSeconds` unset (no founder value yet) a clear marker never reads `none`. Anything else is `unknown`:
+ * a ctokens payment (no dispute source), an unchecked card payment, or a stale check.
  */
-export function orderDisputeStatus(payments: readonly Readonly<{ canceled: boolean; metadata: unknown }>[]): "none" | "open" | "unknown" {
+export function orderDisputeStatus(payments: readonly Readonly<{ canceled: boolean; metadata: unknown }>[], now: Date, freshSeconds: number | undefined): "none" | "open" | "unknown" {
   const live = payments.filter(payment => !payment.canceled);
   let unknown = live.length === 0;
   for (const payment of live) {
     const marker = readDisputeMarker(payment.metadata);
     if (!marker) { unknown = true; continue; }
     if (marker.status === "open" || marker.status === "lost") return "open";
+    const age = now.getTime() - Date.parse(marker.checkedAt);
+    if (freshSeconds === undefined || age < 0 || age > freshSeconds * 1000) unknown = true;
   }
   return unknown ? "unknown" : "none";
 }
 
-type CtokensStored = { sessionId: string; accountId: string; amountCtokens: number; merchantReference: string; authorizationId?: string; capturedCtokens?: number; refundedCtokens?: number };
+/** `PAYMENTS_DISPUTE_FRESH_SECONDS`: a whole number of seconds, 60 to 30 days; unset or anything else is undefined (closed). */
+export function disputeFreshSeconds(env: Readonly<Record<string, string | undefined>>): number | undefined {
+  const raw = env.PAYMENTS_DISPUTE_FRESH_SECONDS;
+  if (raw === undefined || !/^[1-9][0-9]{1,6}$/.test(raw)) return undefined;
+  const value = Number(raw);
+  return value >= 60 && value <= 30 * 86_400 ? value : undefined;
+}
+
+type CtokensStored = { sessionId: string; accountId: string; amountCtokens: number; merchantReference: string; authorizationId?: string; settlementReference?: string; capturedCtokens?: number; refundedCtokens?: number };
 function ctokensStored(data: unknown): CtokensStored | null {
   const value = stored(data);
   if (!value || value.tender !== "ctokens" || typeof value.sessionId !== "string" || typeof value.accountId !== "string" || typeof value.merchantReference !== "string"
@@ -143,9 +161,9 @@ export async function reconcilePayments(
   ports: Readonly<{ medusa: MedusaReconcilePort; stripe?: StripeReconcilePort; relics?: RelicsReconcilePort }>,
   options: PaymentsReconcileOptions,
 ): Promise<PaymentsReconcileReport> {
-  const { mode, since, now, minAgeSeconds, maxPages, pageSize } = options;
+  const { mode, since, now, minAgeSeconds, maxPages, pageSize, refreshSeconds } = options;
   if (mode !== "report" && mode !== "apply") throw new Error("Invalid reconcile mode");
-  for (const value of [minAgeSeconds, maxPages, pageSize]) if (!Number.isSafeInteger(value) || value < 1) throw new Error("Invalid reconcile options");
+  for (const value of [minAgeSeconds, maxPages, pageSize, refreshSeconds]) if (!Number.isSafeInteger(value) || value < 1) throw new Error("Invalid reconcile options");
   if (Number.isNaN(since.getTime()) || Number.isNaN(now.getTime()) || since.getTime() >= now.getTime()) throw new Error("Invalid reconcile window");
   const report: PaymentsReconcileReport = {
     mode, status: "completed", incomplete: [], findings: [],
@@ -198,6 +216,12 @@ async function reconcileCtokensSessions(ports: Readonly<{ medusa: MedusaReconcil
     if (!value || value.authorizationId === undefined) continue;
     report.seen.ctokensSessionsChecked++;
     const base = { tender: "ctokens" as const, sessionId: value.sessionId, paymentId: null, intentId: null };
+    // A capture was sent (its settlement reference is stored) and its outcome is unknown: relics may still settle it, so the
+    // hold is never replayed, reversed or captured by the pass. A human checks relics (security review P6 HIGH 1).
+    if (value.settlementReference !== undefined || value.capturedCtokens !== undefined) {
+      find({ ...base, code: "unknown_outcome", detail: "a capture was sent for this hold and its outcome is unknown; a human checks relics" });
+      continue;
+    }
     if (options.mode === "report" || !ports.relics) {
       if (!ports.relics) incomplete("relics_not_configured");
       find({ ...base, code: "unknown_outcome", detail: "relics state not read; an apply pass resolves it" });
@@ -209,6 +233,8 @@ async function reconcileCtokensSessions(ports: Readonly<{ medusa: MedusaReconcil
     const { authorization, matchesRequest } = replay.value;
     if (!matchesRequest.amount || !matchesRequest.accountId) { find({ ...base, code: "relics_replay_mismatch", detail: "relics hold has another amount or account" }); continue; }
     if (HELD.has(authorization.status)) {
+      // The session may have become a payment since the listing (a checkout that completed meanwhile): then it is not an orphan.
+      if (await ports.medusa.sessionHasPayment(session.id)) continue;
       const released = await ports.relics.reverse(authorization.authorizationId, `vyn:reverse:${value.sessionId}`);
       if (released.ok) { report.actions.holdsReversed++; find({ ...base, code: "orphan_hold_reversed", detail: "orphan hold released" }); }
       else find({ ...base, code: "orphan_hold_reversal_failed", detail: `release failed (${released.error.kind})` });
@@ -280,14 +306,15 @@ async function reconcileCard(stripe: StripeReconcilePort, medusa: MedusaReconcil
         paymentId: payment?.id ?? null, intentId, detail: "dispute open on Stripe" });
     }
   }
-  // A dispute listing that stopped early may have missed a dispute, so it never writes `none` (it could lower a marker).
+  // A dispute listing that stopped early may have missed a dispute, so it never writes a clear marker (it could lower one).
   for (const payment of cardPayments) {
     const wanted = markers.get(payment.id);
     if (!wanted || options.mode !== "apply") continue;
-    if (readDisputeMarker(payment.metadata)?.status === wanted) continue;
-    if (!disputes.value.complete && wanted === "none") continue;
-    const marker: DisputeMarker = { schemaVersion: DISPUTE_MARKER_SCHEMA, source: "stripe", status: wanted };
-    await medusa.writeDisputeMarker(payment.id, { ...(payment.metadata ?? {}), [DISPUTE_MARKER_KEY]: marker });
+    const current = readDisputeMarker(payment.metadata);
+    const fresh = current && options.now.getTime() - Date.parse(current.checkedAt) < options.refreshSeconds * 1000;
+    if (current?.status === wanted && fresh) continue;
+    if (!disputes.value.complete && (wanted === "none" || wanted === "won")) continue;
+    await medusa.writeDisputeMarker(payment.id, { schemaVersion: DISPUTE_MARKER_SCHEMA, source: "stripe", status: wanted, checkedAt: options.now.toISOString() });
     report.actions.disputeMarkersWritten++;
   }
 }

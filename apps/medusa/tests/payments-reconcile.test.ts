@@ -10,7 +10,7 @@ import VynvoriStripe, { intentView } from "../src/modules/vynvori-stripe/service
 import { CARD_PROVIDER_ID, CTOKENS_PROVIDER_ID } from "../src/payments/providers";
 import {
   DISPUTE_MARKER_KEY, foldDisputes, orderDisputeStatus, RECONCILE_FINDING_CODES, reconcilePayments,
-  type CardIntentView, type MedusaReconcilePort, type PaymentRow, type SessionRow, type StripeReconcilePort,
+  disputeFreshSeconds, type CardIntentView, type DisputeMarker, type MedusaReconcilePort, type PaymentRow, type SessionRow, type StripeReconcilePort,
 } from "../src/payments/reconcile";
 import { parseRefundInput, planRefund, RESUME_WINDOW_MS, type RefundInput, type RefundOrderView } from "../src/payments/refund";
 import { parseReconcileBody, relicsReconcilePort } from "../src/api/admin/vynvori/payments/reconcile/route";
@@ -20,7 +20,7 @@ const SERVICE = "synthetic-vynvori";
 const NOW = new Date("2026-12-06T12:00:00.000Z");
 const SINCE = new Date("2026-12-01T00:00:00.000Z");
 const OLD = new Date("2026-12-05T00:00:00.000Z");
-const options = (mode: "report" | "apply" = "apply") => ({ mode, since: SINCE, now: NOW, minAgeSeconds: 900, maxPages: 2, pageSize: 50 });
+const options = (mode: "report" | "apply" = "apply", now = NOW) => ({ mode, since: SINCE, now, minAgeSeconds: 900, maxPages: 2, pageSize: 50, refreshSeconds: 3600 });
 const cardData = (sessionId: string, intentId: string) => ({ id: intentId, vynvori: { schemaVersion: "payments-card.v1", tender: "card", service: SERVICE, sessionId } });
 
 function cardPayment(n: number, overrides: Partial<PaymentRow> = {}): PaymentRow {
@@ -33,10 +33,13 @@ function intent(n: number, overrides: Partial<CardIntentView> = {}): CardIntentV
 
 class FakeMedusa implements MedusaReconcilePort {
   writes: Array<{ id: string; metadata: Record<string, unknown> }> = [];
+  paidSessions = new Set<string>();
   constructor(public paymentRows: PaymentRow[], public sessionRows: SessionRow[] = []) {}
+  async sessionHasPayment(id: string) { return this.paidSessions.has(id); }
   async sessionsWithoutPayment() { return { rows: this.sessionRows, complete: true }; }
   async payments() { return { rows: this.paymentRows, complete: true }; }
-  async writeDisputeMarker(id: string, metadata: Record<string, unknown>) {
+  async writeDisputeMarker(id: string, marker: DisputeMarker) {
+    const metadata = { ...(this.paymentRows.find(row => row.id === id)?.metadata ?? {}), [DISPUTE_MARKER_KEY]: marker };
     this.writes.push({ id, metadata });
     this.paymentRows = this.paymentRows.map(row => (row.id === id ? { ...row, metadata } : row));
   }
@@ -61,10 +64,12 @@ test("card: matching intent and payment raise nothing and mark the payment 'none
   assert.deepEqual(first.findings, []);
   assert.equal(first.status, "completed");
   assert.equal(first.actions.disputeMarkersWritten, 1);
-  assert.deepEqual(medusa.writes[0]!.metadata[DISPUTE_MARKER_KEY], { schemaVersion: "payments-dispute.v1", source: "stripe", status: "none" });
-  const second = await reconcilePayments({ medusa, stripe }, options());
-  assert.equal(second.actions.disputeMarkersWritten, 0, "a second run with nothing new writes nothing");
+  assert.deepEqual(medusa.writes[0]!.metadata[DISPUTE_MARKER_KEY], { schemaVersion: "payments-dispute.v1", source: "stripe", status: "none", checkedAt: NOW.toISOString() });
+  const second = await reconcilePayments({ medusa, stripe }, options("apply", new Date(NOW.getTime() + 60_000)));
+  assert.equal(second.actions.disputeMarkersWritten, 0, "a second run soon after with nothing new writes nothing");
   assert.equal(medusa.writes.length, 1);
+  const later = await reconcilePayments({ medusa, stripe }, options("apply", new Date(NOW.getTime() + 3_600_000)));
+  assert.equal(later.actions.disputeMarkersWritten, 1, "a clear marker older than refreshSeconds is checked again");
 });
 
 test("card: every card finding class", async () => {
@@ -104,30 +109,44 @@ test("card: a dispute raises the marker, a lost dispute stays open in the servic
   assert.equal(status("pay_SYN20"), "lost");
   assert.equal(status("pay_SYN21"), "won");
   assert.equal(status("pay_SYN22"), "open", "an unknown dispute state is open (fail closed)");
-  const read = (row: PaymentRow) => orderDisputeStatus([{ canceled: false, metadata: row.metadata }]);
+  const read = (row: PaymentRow) => orderDisputeStatus([{ canceled: false, metadata: row.metadata }], NOW, 3600);
   assert.equal(read(medusa.paymentRows[0]!), "open", "lost reads open");
   assert.equal(read(medusa.paymentRows[1]!), "none");
   assert.deepEqual(foldDisputes(["won", "needs_response"]), "open");
   assert.deepEqual(foldDisputes([]), "none");
 });
 
-test("service read: disputeStatus comes from the marker, lost reads open, ctokens or unmarked reads unknown, no metadata crosses", () => {
-  const marker = (status: string) => ({ [DISPUTE_MARKER_KEY]: { schemaVersion: "payments-dispute.v1", source: "stripe", status }, SYNTHETIC_private: "x" });
+test("service read: disputeStatus comes from a fresh marker, lost reads open, ctokens, unmarked or stale reads unknown, no metadata crosses", () => {
+  const marker = (status: string, checkedAt = NOW.toISOString()) => ({ [DISPUTE_MARKER_KEY]: { schemaVersion: "payments-dispute.v1", source: "stripe", status, checkedAt }, SYNTHETIC_private: "x" });
   const order = (payments: Record<string, unknown>[]) => ({
     id: "order_SYN1", customer_id: "cus_SYN1", sales_channel_id: "sc_SYN1", region_id: "reg_SYN1", currency_code: "usd", total: 36, status: "pending", created_at: OLD,
     items: [{ id: "ordli_SYN1", variant_id: "variant_SYN1", quantity: 1, unit_price: 36, is_custom_price: true, metadata: null }],
     payment_collections: [{ payments: payments.map((payment, i) => ({ id: `pay_SYN${i}`, amount: 36, canceled_at: null, captures: [], refunds: [], ...payment })) }],
   });
-  assert.equal(orderReadResponse(order([{ metadata: marker("lost") }]), NOW).payment.disputeStatus, "open");
-  assert.equal(orderReadResponse(order([{ metadata: marker("open") }]), NOW).payment.disputeStatus, "open");
-  assert.equal(orderReadResponse(order([{ metadata: marker("won") }]), NOW).payment.disputeStatus, "none");
-  assert.equal(orderReadResponse(order([{ metadata: marker("none") }]), NOW).payment.disputeStatus, "none");
-  assert.equal(orderReadResponse(order([{ metadata: null }]), NOW).payment.disputeStatus, "unknown", "ctokens or an unchecked card payment");
-  assert.equal(orderReadResponse(order([{ metadata: marker("none") }, { metadata: null }]), NOW).payment.disputeStatus, "unknown");
-  assert.equal(orderReadResponse(order([{ metadata: marker("lost"), canceled_at: OLD }, { metadata: marker("none") }]), NOW).payment.disputeStatus, "none", "a canceled payment does not count");
-  assert.equal(orderReadResponse(order([{ metadata: { [DISPUTE_MARKER_KEY]: { status: "none" } } }]), NOW).payment.disputeStatus, "unknown", "a malformed marker reads absent");
-  const response = JSON.stringify(orderReadResponse(order([{ metadata: marker("none") }]), NOW));
-  assert.ok(!response.includes("SYNTHETIC_private") && !response.includes(DISPUTE_MARKER_KEY), "payment metadata never crosses the boundary");
+  const status = (payments: Record<string, unknown>[], at = NOW) => orderReadResponse(order(payments), at).payment.disputeStatus;
+  const saved = process.env.PAYMENTS_DISPUTE_FRESH_SECONDS;
+  try {
+    delete process.env.PAYMENTS_DISPUTE_FRESH_SECONDS;
+    assert.equal(status([{ metadata: marker("lost") }]), "open", "lost reads open even with no freshness value");
+    assert.equal(status([{ metadata: marker("none") }]), "unknown", "no founder freshness value: a clear marker never reads none");
+    process.env.PAYMENTS_DISPUTE_FRESH_SECONDS = "3600";
+    assert.equal(status([{ metadata: marker("lost") }]), "open");
+    assert.equal(status([{ metadata: marker("open") }]), "open");
+    assert.equal(status([{ metadata: marker("won") }]), "none");
+    assert.equal(status([{ metadata: marker("none") }]), "none");
+    assert.equal(status([{ metadata: marker("none") }], new Date(NOW.getTime() + 3_600_001)), "unknown", "a stale check reads unknown");
+    assert.equal(status([{ metadata: null }]), "unknown", "ctokens or an unchecked card payment");
+    assert.equal(status([{ metadata: marker("none") }, { metadata: null }]), "unknown");
+    assert.equal(status([{ metadata: marker("lost"), canceled_at: OLD }, { metadata: marker("none") }]), "none", "a canceled payment does not count");
+    assert.equal(status([{ metadata: { [DISPUTE_MARKER_KEY]: { status: "none" } } }]), "unknown", "a malformed marker reads absent");
+    const response = JSON.stringify(orderReadResponse(order([{ metadata: marker("none") }]), NOW));
+    assert.ok(!response.includes("SYNTHETIC_private") && !response.includes(DISPUTE_MARKER_KEY), "payment metadata never crosses the boundary");
+  } finally {
+    if (saved === undefined) delete process.env.PAYMENTS_DISPUTE_FRESH_SECONDS; else process.env.PAYMENTS_DISPUTE_FRESH_SECONDS = saved;
+  }
+  for (const bad of ["0", "59", "2592001", "1e3", " 60", "-60"]) assert.equal(disputeFreshSeconds({ PAYMENTS_DISPUTE_FRESH_SECONDS: bad }), undefined, bad);
+  assert.equal(disputeFreshSeconds({}), undefined);
+  assert.equal(disputeFreshSeconds({ PAYMENTS_DISPUTE_FRESH_SECONDS: "86400" }), 86400);
 });
 
 test("ctokens payments: captured and refunded ctokens are compared with Medusa's captures and refunds", async () => {
@@ -197,13 +216,31 @@ test("ctokens unknown at capture that did go through: the pass never captures ag
     assert.equal(pending.status, "pending");
     await new Promise(resolve => setTimeout(resolve, 1_800));
     const captures = relics.calls("capture");
+    const authorizes = relics.calls("authorize");
     const medusa = new FakeMedusa([], [sessionRow(sessionId, pending.data)]);
     const report = await reconcilePayments({ medusa, relics: port }, options("apply"));
     assert.deepEqual(codes(report), ["unknown_outcome"]);
-    assert.match(report.findings[0]!.detail, /a human refunds or completes/);
+    assert.match(report.findings[0]!.detail, /a human checks relics/);
+    assert.equal(relics.calls("authorize"), authorizes, "a hold whose capture was sent is not even replayed");
     assert.equal(relics.calls("capture"), captures, "no second capture");
     assert.equal(relics.calls("reversal"), 0, "a captured hold is never reversed");
     assert.equal(relics.calls("refund"), 0, "and never refunded by the pass");
+  } finally { await relics.stop(); }
+});
+
+test("a session that became a payment since the listing is never reversed", async () => {
+  const { relics, provider, port } = await relicsSetup();
+  try {
+    const { sessionId, data } = await pendingSession(provider);
+    relics.inject("authorize", { delayMs: 2_500 });
+    const pending = await provider.authorizePayment({ data, context: {} } as never);
+    await new Promise(resolve => setTimeout(resolve, 1_800));
+    const medusa = new FakeMedusa([], [sessionRow(sessionId, pending.data)]);
+    medusa.paidSessions.add(sessionId);
+    const report = await reconcilePayments({ medusa, relics: port }, options("apply"));
+    assert.deepEqual(report.findings, []);
+    assert.equal(relics.calls("reversal"), 0);
+    assert.equal([...relics.reservations.values()][0]?.status, "active");
   } finally { await relics.stop(); }
 });
 
@@ -263,12 +300,12 @@ test("Stripe read port: searches by this service only, pages within the bound, m
   assert.equal(intentView({ id: "pi_SYND", status: "succeeded", currency: "usd", amount_received: 100, created: 1, latest_charge: "ch_unexpanded" }), null, "an unexpanded charge is unreadable");
 });
 
-test("reconcile route body: exactly five keys, bounded values, a window that ends before now", () => {
-  const good = { mode: "apply", since: "2026-12-01T00:00:00Z", minAgeSeconds: 900, maxPages: 5, pageSize: 100 };
+test("reconcile route body: exactly six keys, an orphan age of at least 15 minutes, bounded values, a window that ends before now", () => {
+  const good = { mode: "apply", since: "2026-12-01T00:00:00Z", minAgeSeconds: 900, maxPages: 5, pageSize: 100, refreshSeconds: 3600 };
   assert.ok(parseReconcileBody(good, NOW));
   for (const bad of [
     { ...good, extra: 1 }, { ...good, mode: "capture" }, { ...good, since: "2026-12-07T00:00:00Z" }, { ...good, since: "2026-01-01T00:00:00Z" },
-    { ...good, minAgeSeconds: 0 }, { ...good, maxPages: 101 }, { ...good, pageSize: 1.5 }, { ...good, since: "yesterday" },
+    { ...good, minAgeSeconds: 0 }, { ...good, minAgeSeconds: 899 }, { ...good, refreshSeconds: 0 }, { ...good, maxPages: 101 }, { ...good, pageSize: 1.5 }, { ...good, since: "yesterday" },
   ]) assert.equal(parseReconcileBody(bad, NOW), null, JSON.stringify(bad));
 });
 

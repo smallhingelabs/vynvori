@@ -5,12 +5,12 @@
  * The response carries no email, name, address, phone or payment-provider data: only the fields of the S2 contracts
  * `MedusaOrderSnapshotV1` and `MedusaPaymentStateV1`. Dispute state comes from the Payments P6 dispute marker that the payments
  * pass writes on card payments (`payment.metadata.vynvori_dispute`, ADR-0029 D10): `open` for an open or lost dispute, `none`
- * when every live payment carries a marker without one, else `unknown` (the pass marks card payments only: ctokens has no
+ * when every live payment carries a clear marker no older than PAYMENTS_DISPUTE_FRESH_SECONDS (unset: never `none`), else `unknown` (the pass marks card payments only: ctokens has no
  * dispute source, and an unmarked card payment has not been checked yet). Payment metadata is read for that marker only and never crosses the boundary.
  */
 import { serviceReadProof } from "../auth/medusa-proof";
 import { majorToMinor } from "./commerce-quote-core";
-import { orderDisputeStatus } from "../payments/reconcile";
+import { disputeFreshSeconds, orderDisputeStatus } from "../payments/reconcile";
 
 type Env = Readonly<Record<string, string | undefined>>;
 export const SERVICE_READ_PATH = "/vynvori/internal/orders/read";
@@ -110,7 +110,7 @@ export function orderReadResponse(order: Row, fetchedAt: Date) {
     medusaOrderId: snapshot.medusaOrderId, currency, orderTotalMinor: totalMinor, authorizedMinor,
     capturedMinor: captures.reduce((sum, capture) => sum + capture.amountMinor, 0), refundedMinor: refunds.reduce((sum, refund) => sum + refund.amountMinor, 0),
     captures, refunds, orderCanceled: (order.canceled_at !== null && order.canceled_at !== undefined) || order.status === "canceled",
-    disputeStatus: orderDisputeStatus(payments.map(payment => ({ canceled: !!payment.canceled_at, metadata: payment.metadata }))),
+    disputeStatus: orderDisputeStatus(payments.map(payment => ({ canceled: !!payment.canceled_at, metadata: payment.metadata })), fetchedAt, disputeFreshSeconds(process.env)),
     fetchedAt: fetchedAt.toISOString(),
   };
   return { order: snapshot, payment };
