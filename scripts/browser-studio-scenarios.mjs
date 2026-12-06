@@ -46,7 +46,7 @@ function throwawayCertificate() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "VYNVORI-studio-tls-"));
   try {
     execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", path.join(directory, "key.pem"), "-out", path.join(directory, "cert.pem"),
-      "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"], { stdio: "ignore" });
+      "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"], { stdio: ["ignore", "ignore", "pipe"] });
     return { directory, cert: fs.readFileSync(path.join(directory, "cert.pem")), remove: () => fs.rmSync(directory, { recursive: true, force: true }) };
   } catch (error) { fs.rmSync(directory, { recursive: true, force: true }); throw error; }
 }
@@ -54,11 +54,13 @@ function throwawayCertificate() {
 /** A GET over the throwaway certificate (Node's fetch would reject it): returns { status, headers, text }. Trusts only this run's certificate. */
 function tlsGet(url, ca) {
   return new Promise((resolve, reject) => {
-    https.get(url, { ca }, response => {
+    const request = https.get(url, { ca, timeout: 2000 }, response => {
       const chunks = [];
       response.on("data", chunk => chunks.push(chunk));
       response.on("end", () => { const body = Buffer.concat(chunks).toString("utf8"); resolve({ status: response.statusCode, ok: response.statusCode >= 200 && response.statusCode < 300, headers: { get: name => { const value = response.headers[name.toLowerCase()]; return Array.isArray(value) ? value.join(", ") : value ?? null; } }, text: async () => body }); });
-    }).on("error", reject);
+    });
+    request.on("timeout", () => request.destroy(new Error("TLS request timed out")));
+    request.on("error", reject);
   });
 }
 

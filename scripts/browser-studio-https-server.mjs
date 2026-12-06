@@ -7,6 +7,7 @@
 // certificate that scripts/browser-studio-scenarios.mjs made in a temporary directory outside the checkout (never committed). It listens on 127.0.0.1 only,
 // refuses to run without its three arguments, and changes no product code, flag, policy or CSP.
 import fs from "node:fs";
+import os from "node:os";
 import https from "node:https";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -18,7 +19,7 @@ const [portText, keyPath, certPath] = process.argv.slice(2);
 const port = Number(portText);
 if (!Number.isInteger(port) || port < 1024 || port > 65535 || !keyPath || !certPath) throw new Error("usage: browser-studio-https-server.mjs <port 1024-65535> <key.pem> <cert.pem>");
 if (process.env.M6A_STUDIO_MOCK !== "true") throw new Error("This server exists only for the mock Studio: M6A_STUDIO_MOCK=true must be set on this process.");
-const tmp = fs.realpathSync(process.env.TMPDIR ?? "/tmp");
+const tmp = fs.realpathSync(os.tmpdir());
 for (const file of [keyPath, certPath]) if (!fs.realpathSync(file).startsWith(tmp + path.sep) || fs.realpathSync(file).startsWith(root + path.sep)) throw new Error("The throwaway certificate must live in a temporary directory outside the checkout.");
 
 const require = createRequire(path.join(app, "package.json"));
