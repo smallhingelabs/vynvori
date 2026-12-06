@@ -186,8 +186,9 @@ export function usePayment({ cartId, quoteIds, total, tender, card = null, fetch
     if (!current || busy.current) return;
     if (phase?.kind === "card_checking" && card) {
       step(async () => {
-        if (await foundOrder(current)) return;
-        // Reads the intent; it never confirms again. Only "succeeded" moves on, and only to this attempt's checkout.
+        // No order read here: with the card form still open, the intent decides. If this tab's card was charged but the cart became an
+        // order through another tab's attempt, the order read would say paid and hide this charge; the checkout replay answers
+        // charged_no_order instead, which a person reviews. Reads the intent; it never confirms again. Only "succeeded" moves on, and only to this attempt's checkout.
         const outcome = await card.check();
         if (outcome === "succeeded") return firstSend(current, true);
         if (outcome === "open") { dropAttempt(current.cartId); attempt.current = null; cardStarted.current = false; setPhase({ kind: "card_ready", retry: true }); return; }

@@ -570,3 +570,9 @@ Root split P5b on 2026-12-06 (18:34Z). P5b-1 is the payment states (PR #174). P5
   - The checkout should accept the total the customer confirmed.
   - Add a read that finds an order by its cart, so "checking" can resolve after a 5xx.
 - **Founder check before M4 enables the form:** run one test-mode card payment in a real browser under this CSP, including a 3D Secure test card.
+
+## P5b-3: Resolving "checking" from the order the cart became (implemented)
+
+A cart completes at most once, so the order it became answers an unclear attempt. While a sent attempt is kept, the payment step reads `GET /api/v1/commerce/carts/:id/order` (M4 S11c, owner-only, rate-limited as READ): once when a reload restores the attempt, and before each "check again" re-sends it. A 200 naming an `order_…` id is paid and drops the kept attempt; any other answer (`order: null`, a refusal, no answer) proves nothing and leaves the page on checking, after which "check again" re-sends the same request with the same key as before. The read is a GET with no CSRF token or idempotency key and never releases the attempt, so it cannot open a second payment.
+
+With the card form still open (`card_checking`), the intent decides and the order is not read first. If this tab's card was charged while the cart became an order through another tab's attempt (attempts are kept per tab), the order read would show paid and hide the extra charge; the checkout replay answers `charged_no_order` instead, and the orphaned intent is left to the P6 reconciliation pass. After a reload the card form is gone, the page is on "checking", and the order read does apply: in that cross-tab case it shows the placed order, and the extra intent is still found by P6. Not verified by a running hook test (the web tests render server-side only, where effects do not run); the ordering is pinned by a source test.

@@ -239,9 +239,9 @@ test("P5b-3 hook: a kept attempt reads the order on load, and every check-again 
   assert.doesNotMatch(restore, /\.send\(|\.checkAgain\(|confirm\(/, "the load read never sends or confirms anything");
   const again = source.slice(source.indexOf("const checkAgain = useCallback"), source.indexOf("if (!phase) return null;"));
   const reads = [...again.matchAll(/await foundOrder\(current\)/g)].map(match => match.index!);
-  assert.equal(reads.length, 2, "both check-again paths read the order first");
-  assert.ok(reads[0]! < again.indexOf("card.check()"), "card: the order read comes before reading the intent");
-  assert.ok(reads[1]! < again.indexOf("current.checkAgain()"), "checking: the order read comes before re-sending");
+  assert.equal(reads.length, 1, "only the re-send path reads the order; with the card form open the intent decides (a charge is never hidden)");
+  assert.ok(reads[0]! > again.indexOf("card.check()"), "the card-intent path has no order read");
+  assert.ok(reads[0]! < again.indexOf("current.checkAgain()"), "checking: the order read comes before re-sending");
   const found = source.slice(source.indexOf("const foundOrder = useCallback"), source.indexOf("/** Runs one step"));
   assert.doesNotMatch(found, /attempt\.current = null|cardStarted\.current = false/, "a found order never releases the attempt for a new payment");
 });
