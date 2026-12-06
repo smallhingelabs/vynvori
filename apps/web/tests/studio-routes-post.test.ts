@@ -10,7 +10,7 @@ import { createMemoryStudioStore } from "../src/studio/engine/memory-store";
 import { draftContentHash } from "../src/studio/engine/plan";
 import type { StudioStorePort } from "../src/studio/engine/store";
 import { STUDIO_MOCK_COOKIES, STUDIO_MOCK_CSRF_HEADER } from "../src/studio/server/session";
-import type { BriefInput } from "../src/studio/types";
+import { type BriefInput, MOCK_OPERATION_ID_MAX_LENGTH, MOCK_OPERATION_ID_PATTERN } from "../src/studio/types";
 
 // M6a SM3b: the post-authorization routes over HTTP (ADR-0026 D2 to D6; plan section 7 SM3b). Same harness as SM3a: every request goes
 // through the real runtime handler with a real Request, so the guard, the session, the uniform 404 and the engine run exactly as a route file
@@ -311,6 +311,32 @@ test("routes: advance is mock-only, needs the session and the owner's project, a
   const moved = await advance(owner, flow.id, operationId);
   assert.equal(moved.status, 200, moved.text);
   assert.equal(moved.json.revision, revision + 1, "one advance, one step");
+});
+
+test("routes: advance refuses a malformed operation id before it reads anything, and changes nothing", async () => {
+  const store = countingStore(), runtime = runtimeFor(store), owner = new Browser(runtime);
+  await boot(owner, "batch-0-1-2-3");
+  const flow = await quotedFlow(owner);
+  const authorized = await command(owner, "bundleAuthorize", flow.id, "bundles/authorize", { quoteId: flow.quoteId, consentId: "consent-sample-1" }, { revision: flow.revision });
+  const operationId = cardsOf(authorized)[0]!.operation.operationId as string, revision = authorized.json.revision as number;
+  assert.match(operationId, MOCK_OPERATION_ID_PATTERN, "a real mock operation id fits the bound");
+  assert.ok(operationId.length <= MOCK_OPERATION_ID_MAX_LENGTH);
+  const commits = store.commits();
+  const bad = ["", "a b", `${operationId} `, `${operationId}\n`, `../${operationId}`, `${operationId}/..`, "op:0000", "op.0000", "op%2e", "op\u0000x", "<script>", "ob\u00e9", "o".repeat(MOCK_OPERATION_ID_MAX_LENGTH + 1), "o".repeat(5000)];
+  for (const operationId of bad) {
+    const reply = await advance(owner, flow.id, operationId);
+    assert.equal(reply.status, 400, JSON.stringify(operationId.slice(0, 20)));
+    assert.equal(reply.json.error.code, "INVALID_COMMAND");
+    assert.ok(!reply.text.includes("<script>"), "the refusal does not echo the id");
+  }
+  for (const operationId of [7, null, ["x"], { id: "x" }]) {
+    const reply = await owner.send("advance", "POST", project(flow.id, "advance"), { key: key(), params: { id: flow.id }, body: { operationId } });
+    assert.equal(reply.status, 400, JSON.stringify(operationId));
+  }
+  assert.equal(store.commits(), commits, "no refusal wrote anything");
+  assert.equal((await status(owner, flow.id)).json.revision, revision, "nothing moved");
+  assert.equal((await advance(owner, flow.id, "o".repeat(MOCK_OPERATION_ID_MAX_LENGTH))).status, 404, "a well-formed id of the longest length is a plain unknown operation");
+  assert.equal((await advance(owner, flow.id, operationId)).status, 200, "the real id still advances");
 });
 
 // ---------- non-financial and read-only ----------
