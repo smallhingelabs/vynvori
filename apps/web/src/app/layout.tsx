@@ -15,8 +15,11 @@ import "./memeskins.css";
 // Titles, descriptions, robots and share cards come from the route registry (src/lib/seo). Indexing stays closed.
 // Icons are the favicon.ico, icon.svg and apple-icon.png files in this folder (scripts/generate-brand-icons.ts).
 export const metadata: Metadata = rootMetadata();
+// Vercel Web Analytics serves its script from /_vercel/insights/script.js, a path only the Vercel edge answers. On any other host (CI
+// static server, local run, a container) it would 404, so the component renders only where Vercel sets VERCEL (build and runtime).
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   getServerConfig();
   const brand = activeBrand();
-  return <html lang="en" data-brand={brand.id} className={fontClassName}><body><a className="skip-link" href="#main">Skip to content</a><SiteHeader brandName={brand.name} look={brand.look} links={brand.navigation.main} tabs={brand.navigation.tabs} /><main id="main" tabIndex={-1}>{children}</main><SiteFooter /><Analytics /></body></html>;
+  const onVercel = Boolean(process.env.VERCEL);
+  return <html lang="en" data-brand={brand.id} className={fontClassName}><body><a className="skip-link" href="#main">Skip to content</a><SiteHeader brandName={brand.name} look={brand.look} links={brand.navigation.main} tabs={brand.navigation.tabs} /><main id="main" tabIndex={-1}>{children}</main><SiteFooter />{onVercel ? <Analytics /> : null}</body></html>;
 }
