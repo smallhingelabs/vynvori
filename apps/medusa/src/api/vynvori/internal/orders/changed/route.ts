@@ -18,7 +18,16 @@ function settings(): ServiceReadSettings | null {
 }
 export function resetServiceChangedSettingsForTests() { cached = undefined; }
 
-type Query = { graph(config: { entity: string; fields: string[]; filters: Record<string, unknown>; pagination?: Record<string, unknown> }): Promise<{ data: unknown[] }> };
+/** Medusa's own database connection (knex), read-only use: Medusa reading its own order table, never packages/db. */
+type Knex = { raw(sql: string, bindings: readonly unknown[]): Promise<{ rows: unknown[] }> };
+/**
+ * The order table keeps microseconds; the cursor is milliseconds (the contract's ISO form). Comparing and ordering on the value
+ * truncated to milliseconds, with the id as the tie-break, makes the page order and the cursor exact: no row is skipped and no
+ * row is returned again (a microsecond comparison would re-return the cursor's own row and stall the reconciler).
+ */
+const CHANGED_SQL = `SELECT id, date_trunc('milliseconds', updated_at) AS updated_ms FROM "order"
+  WHERE deleted_at IS NULL AND ($1::timestamptz IS NULL OR (date_trunc('milliseconds', updated_at), id) > ($1::timestamptz, $2::text))
+  ORDER BY date_trunc('milliseconds', updated_at) ASC, id ASC LIMIT $3`;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 export async function POST(req: MedusaRequest, res: MedusaResponse) {
@@ -36,11 +45,10 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
   if (typeof proof !== "string" || !config.proof.verify(proof, SERVICE_CHANGED_PATH, { afterUpdatedAt, afterId, limit })) return absent();
   const take = Number(limit);
   try {
-    const query = req.scope.resolve<Query>(ContainerRegistrationKeys.QUERY);
-    const after = afterUpdatedAt === "" ? {} : { $or: [{ updated_at: { $gt: new Date(afterUpdatedAt) } }, { updated_at: new Date(afterUpdatedAt), id: { $gt: afterId } }] };
-    const data = (await query.graph({ entity: "order", fields: ["id", "updated_at"], filters: after, pagination: { take: take + 1, skip: 0, order: { updated_at: "ASC", id: "ASC" } } })).data;
+    const knex = req.scope.resolve<Knex>(ContainerRegistrationKeys.PG_CONNECTION);
+    const data = (await knex.raw(CHANGED_SQL, [afterUpdatedAt === "" ? null : afterUpdatedAt, afterId, take + 1])).rows;
     const orders = data.slice(0, take).map(row => {
-      const record = row as Record<string, unknown>, updated = record.updated_at instanceof Date ? record.updated_at : new Date(String(record.updated_at));
+      const record = row as Record<string, unknown>, updated = record.updated_ms instanceof Date ? record.updated_ms : new Date(String(record.updated_ms));
       if (typeof record.id !== "string" || !/^order_[A-Za-z0-9]{1,64}$/.test(record.id) || Number.isNaN(updated.getTime())) throw new Error();
       return { orderId: record.id, updatedAt: updated.toISOString() };
     });
