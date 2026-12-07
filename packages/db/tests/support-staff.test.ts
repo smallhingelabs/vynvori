@@ -169,7 +169,12 @@ test("pure: a signed staff assertion proves who, rejects tampering, expiry, wron
   assert.equal(verifyStaffAssertion(forged(value => { value.profileId = randomUUID(); }), options), null, "swapped profile");
   assert.equal(verifyStaffAssertion(forged(value => { value.expiresAt = now + 9999; }), options), null, "extended expiry");
   assert.equal(verifyStaffAssertion(forged(value => { value.role = "administrator"; }), options), null, "an added role claim breaks the MAC");
-  assert.equal(verifyStaffAssertion(payload + "." + signature.slice(0, -2) + "AA", options), null, "bad signature");
+  { // flip the low bit of the FIRST signature character: all six of its bits are MAC bits, so the decoded MAC always differs (overwriting the tail with "AA" was a no-op when the MAC already ended in "AA")
+    const base64url = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const flipped = base64url[base64url.indexOf(signature[0]!) ^ 1] + signature.slice(1);
+    assert.notDeepEqual(Buffer.from(flipped, "base64url"), Buffer.from(signature, "base64url"), "the tampered MAC differs from the real one");
+    assert.equal(verifyStaffAssertion(payload + "." + flipped, options), null, "bad signature");
+  }
   assert.equal(verifyStaffAssertion(payload + ".", options), null);
   { // the last base64url character of a 32-byte MAC carries two unused bits: a second spelling of the same MAC is refused
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
