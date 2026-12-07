@@ -21,7 +21,7 @@ const here = (relative: string) => fileURLToPath(new URL(relative, import.meta.u
 const migrationSql = () => readFileSync(here("../support-migrations/0004_policy_versions.sql"), "utf8");
 const rollbackSql = () => readFileSync(here("../support-migrations/rollback/0004_policy_versions.down.sql"), "utf8");
 const rollback5Sql = () => readFileSync(here("../support-migrations/rollback/0005_notifications.down.sql"), "utf8"); // 0005 (SA5) sits above 0004: it goes first
-const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0009_remedies_hardening.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0007_remedies.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0006_reconciliation.down.sql"), "utf8"); // 0008 (SA9) and 0006 (SA7, rolled back right after it) sit above 0005: it goes before it
+const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0010_rate_limits.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0009_remedies_hardening.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0007_remedies.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0006_reconciliation.down.sql"), "utf8"); // 0008 (SA9) and 0006 (SA7, rolled back right after it) sit above 0005: it goes before it
 const strip = (sql: string) => sql.split("\n").filter(line => !line.trim().startsWith("--")).join("\n");
 type Row = Record<string, unknown>;
 const sqlMessage = (pattern: RegExp) => (error: unknown) => pattern.test((error as Error).message);
@@ -539,7 +539,7 @@ test("0004 policy: journal, empty tables, definer set, privileges, approval stat
       assert.notEqual(await scalar("SELECT to_regclass('vynvori_support.support_cases')"), null, "the case tables remain");
       await assert.rejects(admin.query(rollbackSql()), sqlMessage(/is not applied/), "a second rollback refuses");
       const result = await applySupportMigrations(admin, { database: databaseFor("policy"), role: "synthetic", planSha256: supportMigrationPlan().digest });
-      assert.equal(result.applied, 6, "0004, 0005, 0006, 0007, 0008 and 0009 apply again");
+      assert.equal(result.applied, 7, "0004, 0005, 0006, 0007, 0008, 0009 and 0010 apply again");
       assert.equal(await scalar("SELECT count(*)::int FROM vynvori_support.support_policy_versions"), 0);
       assert.equal(await scalar("SELECT count(*)::int FROM vynvori_support.policy_approvals"), 0);
     });

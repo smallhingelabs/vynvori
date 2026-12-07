@@ -43,6 +43,7 @@ const SUPPORT_0006 = () => read("../support-migrations/0006_reconciliation.sql")
 const SUPPORT_0006_DOWN = () => read("../support-migrations/rollback/0006_reconciliation.down.sql");
 const SUPPORT_0007_DOWN = () => read("../support-migrations/rollback/0007_remedies.down.sql");
 const SUPPORT_0008_DOWN = () => read("../support-migrations/rollback/0008_quarantine_releases.down.sql");
+const SUPPORT_0010_DOWN = () => read("../support-migrations/rollback/0010_rate_limits.down.sql");
 const SUPPORT_0009_DOWN = () => read("../support-migrations/rollback/0009_remedies_hardening.down.sql");
 /** A test-only step-up window. It is NOT a product value: the founder sets the real one (M8A_STAFF_STEP_UP_MAX_AGE_SECONDS). */
 const CONFIG = { stepUpMaxAgeSeconds: 600 } as const;
@@ -885,6 +886,7 @@ test("SA7 hold reconciliation across support 0006 and ledger 0012 under dedicate
       const body = (sql: string) => admin.query(sql);
       await assert.rejects(body(SUPPORT_0006_DOWN()), (error: unknown) => /later support migration is applied/.test((error as Error).message));
       assert.equal((await admin.query("SELECT count(*)::int n FROM vynvori_support_migrations.applied WHERE file = '0006_reconciliation.sql'")).rows[0].n, 1);
+      await body(SUPPORT_0010_DOWN());
       await body(SUPPORT_0009_DOWN());
       await body(SUPPORT_0008_DOWN());
       await assert.rejects(body(SUPPORT_0006_DOWN()), (error: unknown) => /later support migration is applied/.test((error as Error).message), "0007 (SA8) is still applied above 0006");

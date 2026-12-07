@@ -564,6 +564,25 @@ Second half of S11b (Root, 2026-12-06 18:35Z), plus the cart summary step Root a
   - Accessibility: focus now moves to each new phase's heading and to the first problem on a blocked submit, a status region is always present, every field and radio has a label and its error or note by `aria-describedby`, and invalid fields get a thicker border, not colour alone.
 - **Root re-pins after merge:** `medusa-proof.ts`, `medusa-proof-core.ts`, `medusa-private.ts`, `customer-access.ts` (entry `summary`), and `scripts/security-smoke.mjs` if it is pinned.
 
+## S11d addendum (add to bag on the proof review page, 2026-12-06)
+
+Root (delegated) granted S11d at 19:20Z: `apps/web/src/components/editor/review.tsx`, a new add-to-bag component and tests, using the existing S7 quote route and S5 catalogue projection. At 19:40Z Root added a one-prop edit in `apps/web/src/app/customize/[compositionId]/review/page.tsx`. Nothing wrote the S11 bag before this step.
+
+- **Closed gate.** The page reads `commerceGateOpen(process.env)` per request (`force-dynamic`, as `/cart` does) and passes it as `commerce`. With it false, or with no prop, the review renders byte-for-byte as M3's, with no extra request. `apps/web/tests/commerce-add-to-bag.test.ts` pins sha256 goldens of every state, taken from main ebff0cb's `review.tsx`. M3 acceptance is unchanged.
+- **Open gate (ED-03, doc 21: "obtain server quote, put in cart if enabled").**
+  - Sizes come only from the catalogue projection (`GET /api/v1/catalog/black-oversized-tee`, `CatalogProductV1`). An unavailable size is shown but cannot be chosen, and a closed or malformed answer hides the add.
+  - Pressing Add to bag asks the S7 quote route for `{compositionVersionId, medusaVariantId}` with the CSRF header and an Idempotency-Key. The key is per composition, version and size, and is kept until a definite answer (a readable body below 500), so a retry replays the same quote.
+  - The quote is used only if it parses and names exactly this version and variant (ED-03 invariant). The add is also disabled when the review's identity does not match the opened version, when the version is blocked, or when the page moved to another version while the quote was in flight.
+  - The line goes into `vynvori.bag.v1` as an S11 line: no line id, with the projection's size label. The existing bag is re-read through `parseBag`, so lines the cart would drop are not written back. The same quote twice is one line, and a bag at the 50-line ceiling refuses.
+  - The S11b-2 flow then makes the server cart.
+- **Fetch policy.** Every call is in `review.tsx`, the editor file already on the security-smoke `fetch(` allowlist. They are same-origin, with no cache, `redirect: "error"` and a 30 s bound. The add-to-bag component and its model call nothing.
+- **Reviews.**
+  - React: HIGH mounted-ref (StrictMode), per-version keys, and in-flight version change were fixed; MEDIUM csrf network error and key release on unreadable answers were fixed.
+  - Accessibility: HIGH blocked-press announcement plus `aria-describedby`, and radiogroup `aria-invalid`, were fixed; MEDIUM error description on the radios, focus kept while adding, and no double announcement were fixed; LOW whole-row labels.
+  - Accepted and not changed: other-brand bag lines are dropped on write (one deploy serves one brand per origin, so none exist); the M3 issue list's plain codes (a closed-page change is out of scope); a quote's expiry is not re-checked before writing (it was just issued, and the cart shows expired quotes).
+- **Gaps.** No new CSS: the proof styles live in `missing-piece.css`, which is outside the grant, so the section uses existing classes. Size, legend and radios use browser defaults until a styling grant.
+- **Root re-pins after merge:** `review.tsx`, and `page.tsx` if pinned.
+
 ## Resources
 
 - **Connection budget.** S1 uses only Medusa's own pool (at most 5 connections per Medusa process in this repository's config). The declared M4 peak stays the plan's: one concurrency file at most 60, every other file at most 5, at most 8 other files, so at most 100 of the 230 allowed. Root confirms the sum with M3, M7 and M1b or serializes the Postgres suites with `--test-concurrency=1`. The CI-measured number is recorded when S8 closes.
