@@ -74,6 +74,8 @@ export interface SupportCasesPort {
   getCase(ownerProfileId: string, caseId: string): Promise<CustomerCaseReadOutcome>;
   listCases(ownerProfileId: string, page: Readonly<{ limit: number; after?: Readonly<{ createdAt: string; caseId: string }> | undefined }>): Promise<CustomerCaseListOutcome>;
   listNotices(ownerProfileId: string, page: Readonly<{ limit: number; after?: Readonly<{ createdAt: string; noticeId: string }> | undefined; caseId?: string | undefined }>): Promise<CustomerNoticeListOutcome>;
+  /** SA10d: the owner's own hold picture. Absent unless the runtime wired the ledger amounts read (its own database role); then the route answers NOT_CONFIGURED. */
+  holdView?(ownerProfileId: string, caseId: string): Promise<Readonly<{ ok: true; view: Readonly<{ caseId: string; status: string; heldUnits: number; settledUnits: number; releasedUnits: number }> }> | Readonly<{ ok: false; code: string }>>;
 }
 // ---- staff ports (SA10b). The database decides authority on every call; these routes only carry the verified session profile as the actor. ----------------------------
 export type StaffFailure = Readonly<{ ok: false; code: string; currentRevision?: number | undefined }>;
@@ -122,6 +124,10 @@ export interface SupportStaffPort {
   proposeReconciliation(input: CaseActor & Readonly<{ subjectKind: "reservation" | "promo_claim"; subjectId: string; outcome: ReconciliationOutcomeV1; operationId: string; expectedRevision: number; commandKey: string; stepUpAt: string | null }>): Promise<StaffOk<{ caseId: string; proposalId: string; outcome: string; replayed: boolean }> | StaffFailure>;
   approveReconciliation(input: CaseActor & Readonly<{ proposalId: string; operationId: string; expectedRevision: number; commandKey: string; stepUpAt: string | null }>): Promise<StaffOk<{ caseId: string; state: string; revision: number; decisionId: string; outcome: string; replayed: boolean }> | StaffFailure>;
   escalateReconciliation(input: CaseActor & Readonly<{ reasonCode: string; expectedRevision: number; commandKey: string }>): Promise<StaffOk<{ caseId: string; escalationId: string; replayed: boolean }> | StaffFailure>;
+  /** SA10d: held reservations of this storefront's open hold cases, older than the caller's cut-off. Absent unless the ledger finder (its own database role) is wired. */
+  overview?(input: Actor & Readonly<{ olderThan: string }>): Promise<StaffOk<{ overview: Readonly<{ held: readonly Readonly<{ reservationId: string; operationId: string }>[]; truncated: boolean }> }> | StaffFailure>;
+  /** SA10d: vendor-cost lines of the case's operation; the database allows only `billing:view_vendor_cost` first. Absent unless the cost reader (its own database role) is wired. */
+  vendorCost?(input: CaseActor): Promise<StaffOk<{ lines: readonly Readonly<{ evidenceKind: string; evidenceRef: string; amountUsdMicros: number | null; recordedAt: string }>[] }> | StaffFailure>;
   decideQuarantine(input: CaseActor & Readonly<{ outcome: QuarantineReleaseOutcomeV1; reasonCode: string; expectedRevision: number; commandKey: string; stepUpAt: string | null }>): Promise<StaffOk<{ caseId: string; state: string; revision: number; decisionId: string; outcome: string; replayed: boolean }> | StaffFailure>;
 }
 /** The step-up marker of the verified session (ISO time of the last fresh authentication), or null. No source exists in M1b yet, so the runtime passes none and every step-up permission is denied by the database. */
@@ -199,6 +205,15 @@ function strictBody(value: unknown, required: Readonly<Record<string, Rule>>, op
 }
 const matches = (pattern: RegExp): Rule => value => pattern.test(value);
 
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/;
+/** A `Z` instant whose calendar fields exist (month 1-12, a day of that month, hour 0-23, minute and second 0-59). No clock is read. */
+function realInstant(raw: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(raw);
+  if (m === null) return false;
+  const [year, month, day, hour, minute, second] = m.slice(1).map(Number) as [number, number, number, number, number, number];
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0), days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return year >= 1970 && month >= 1 && month <= 12 && days !== undefined && day >= 1 && day <= days && hour <= 23 && minute <= 59 && second <= 59;
+}
 const STEP_UP_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/;
 const REASON = /^[a-z][a-z0-9_]{0,63}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -461,6 +476,20 @@ export function supportHttpHandlers(config: SupportHttpConfig, deps?: SupportHtt
       if (read.case.view.caseId !== caseId) throw new SupportHttpError("UNAVAILABLE");
       return json({ case: caseView(read.case) });
     }),
+    /**
+     * GET /api/v1/support/cases/:caseId/hold (SA10d): the owner's own picture of a reconciliation hold: a two-value status and the held, settled and released credit units of THEIR reservations
+     * for the case's operation. A foreign, absent or non-hold case is the same NOT_FOUND. The amounts come from a ledger read over its own narrow database role; no staff, evidence, cost or other customer's field exists in the answer.
+     */
+    readHold: wrapped(async (request, params) => {
+      const ownerProfileId = await owner(request, false);
+      const cases = configured(deps!.cases), caseId = pathId(params, "caseId"), holdView = configured(cases.holdView);
+      await admit("CASE_READ", ownerProfileId);
+      const read = await holdView.call(cases, ownerProfileId, caseId);
+      if (!read.ok) throw fromCode(read.code);
+      const v = read.view;
+      if (v.caseId !== caseId || (v.status !== "open" && v.status !== "resolved")) throw new SupportHttpError("UNAVAILABLE");
+      return json({ hold: { caseId: v.caseId, status: v.status, heldUnits: v.heldUnits, settledUnits: v.settledUnits, releasedUnits: v.releasedUnits } });
+    }),
     /** GET /api/v1/support/notices?limit&after&caseId: this owner's in-app notices, newest first. A foreign case id gives an empty page, like a case with no notices. */
     listNotices: wrapped(async request => {
       const ownerProfileId = await owner(request, false);
@@ -630,6 +659,28 @@ export function supportHttpHandlers(config: SupportHttpConfig, deps?: SupportHtt
       const input = typedBody(await body(request), { reasonCode: sRule(REASON), expectedRevision: revision });
       const result = staffOk(await port.escalateReconciliation({ ...base, caseId, reasonCode: input.reasonCode as string, expectedRevision: input.expectedRevision as number, commandKey }));
       return json({ escalation: { caseId: result.caseId, escalationId: result.escalationId, replayed: result.replayed } }, result.replayed ? 200 : 201);
+    }),
+    /**
+     * GET /staff/reconciliation/overview?olderThan=<instant> (SA10d): held reservations whose operation has an open hold case in this storefront, never the staff member's own. The cut-off is REQUIRED (no
+     * default is invented); the database checks `case:read_evidence` first and audits the read, then the ledger finder runs over its own read role. Only reservation and operation ids are returned.
+     */
+    staffReconciliationOverview: wrapped(async (request, _params, correlationId) => {
+      const { port, base } = await staffActor(request, false, "STAFF_READ", correlationId);
+      const overview = configured(port.overview), raw = staffQuery(request, ["olderThan"]).get("olderThan");
+      if (raw === null || !ISO_INSTANT.test(raw)) throw new SupportHttpError("INVALID_REQUEST");
+      // The calendar must be real (no 02-31 or T24:00 that a lenient parser would roll over); the instant travels as the validated string and the runtime builds the date.
+      if (!realInstant(raw)) throw new SupportHttpError("INVALID_REQUEST");
+      const olderThan = raw;
+      const result = staffOk(await overview.call(port, { ...base, olderThan }));
+      return json({ overview: { held: result.overview.held.map(h => ({ reservationId: h.reservationId, operationId: h.operationId })), truncated: result.overview.truncated } });
+    }),
+    /** GET /staff/cases/:caseId/vendor-cost (SA10d): vendor cost lines for the case's operation, finance permission only (`billing:view_vendor_cost`; never support). Information for a human: never an input to a resolution. */
+    staffReadVendorCost: wrapped(async (request, params, correlationId) => {
+      const { port, base } = await staffActor(request, false, "STAFF_READ", correlationId);
+      const caseId = pathId(params, "caseId"), vendorCost = configured(port.vendorCost);
+      staffQuery(request, []);
+      const result = staffOk(await vendorCost.call(port, { ...base, caseId }));
+      return json({ vendorCost: { caseId, lines: result.lines.map(l => ({ evidenceKind: l.evidenceKind, evidenceRef: l.evidenceRef, amountUsdMicros: l.amountUsdMicros, recordedAt: l.recordedAt })) } });
     }),
   });
 }

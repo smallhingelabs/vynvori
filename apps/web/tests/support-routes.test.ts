@@ -325,16 +325,17 @@ test("review fixes: the handler invents no message length cap (the library enfor
 const webSrc = new URL("../src/", import.meta.url).pathname;
 const walk = (directory: string): string[] => readdirSync(directory).flatMap(name => { const path = join(directory, name); return statSync(path).isDirectory() ? walk(path) : [path]; });
 
-test("route files: exactly the four customer and thirteen staff route files, each forwards to its runtime operations, runs on nodejs and is never cached", () => {
+test("route files: exactly the five customer and fifteen staff route files, each forwards to its runtime operations, runs on nodejs and is never cached", () => {
   const base = join(webSrc, "app/api/v1/support");
   const files = walk(base).map(file => relative(base, file)).sort();
   assert.deepEqual(files, [
-    "cases/[caseId]/evidence/route.ts", "cases/[caseId]/route.ts", "cases/route.ts", "notices/route.ts",
+    "cases/[caseId]/evidence/route.ts", "cases/[caseId]/hold/route.ts", "cases/[caseId]/route.ts", "cases/route.ts", "notices/route.ts",
     "staff/cases/[caseId]/assign/route.ts", "staff/cases/[caseId]/notes/route.ts", "staff/cases/[caseId]/notices/route.ts", "staff/cases/[caseId]/quarantine-decision/route.ts",
     "staff/cases/[caseId]/reconciliation/approve/route.ts", "staff/cases/[caseId]/reconciliation/escalate/route.ts", "staff/cases/[caseId]/reconciliation/propose/route.ts", "staff/cases/[caseId]/reconciliation/route.ts",
-    "staff/cases/[caseId]/remedy/dry-run/route.ts", "staff/cases/[caseId]/remedy/route.ts", "staff/cases/[caseId]/route.ts", "staff/cases/[caseId]/transition/route.ts", "staff/cases/route.ts",
+    "staff/cases/[caseId]/remedy/dry-run/route.ts", "staff/cases/[caseId]/remedy/route.ts", "staff/cases/[caseId]/route.ts", "staff/cases/[caseId]/transition/route.ts", "staff/cases/[caseId]/vendor-cost/route.ts", "staff/cases/route.ts", "staff/reconciliation/overview/route.ts",
   ]);
-  const expected: Record<string, string[]> = { "cases/route.ts": ["openCase", "listCases"], "cases/[caseId]/route.ts": ["readCase"], "cases/[caseId]/evidence/route.ts": ["addEvidence"], "notices/route.ts": ["listNotices"],
+  const expected: Record<string, string[]> = { "cases/route.ts": ["openCase", "listCases"], "cases/[caseId]/route.ts": ["readCase"], "cases/[caseId]/evidence/route.ts": ["addEvidence"], "cases/[caseId]/hold/route.ts": ["readHold"], "notices/route.ts": ["listNotices"],
+    "staff/reconciliation/overview/route.ts": ["staffReconciliationOverview"], "staff/cases/[caseId]/vendor-cost/route.ts": ["staffReadVendorCost"],
     "staff/cases/route.ts": ["staffInbox"], "staff/cases/[caseId]/route.ts": ["staffReadCase"], "staff/cases/[caseId]/assign/route.ts": ["staffAssign"], "staff/cases/[caseId]/transition/route.ts": ["staffTransition"],
     "staff/cases/[caseId]/notes/route.ts": ["staffAddNote"], "staff/cases/[caseId]/notices/route.ts": ["staffNotices"], "staff/cases/[caseId]/remedy/route.ts": ["staffReadRemedy", "staffAuthorizeRemedy"],
     "staff/cases/[caseId]/remedy/dry-run/route.ts": ["staffDryRunRemedy"], "staff/cases/[caseId]/quarantine-decision/route.ts": ["staffDecideQuarantine"],
