@@ -25,7 +25,7 @@ loader._load = function (this: unknown, request: string, ...rest: unknown[]) {
   return request === "next/navigation" ? { useRouter: () => ({ refresh() {}, push() {} }) } : originalLoad.call(this, request, ...rest);
 };
 // biome-ignore lint/style/noCommonJs: the stub above must be in place before this module loads, which a hoisted import cannot do
-const { briefFromFields, digestOf, endpoint, keyFor, planFor, viewTargetFor } = require("../src/studio/screens/sim-controls") as Controls;
+const { briefFromFields, digestOf, endpoint, keyFor, planFor, softViewTarget, viewTargetFor } = require("../src/studio/screens/sim-controls") as Controls;
 loader._load = originalLoad;
 
 const WEB = resolve(import.meta.dirname, "..");
@@ -350,4 +350,39 @@ test("the project pages: gated and noindex like every mock page, read through th
     assert.ok(!/fetch\s*\(/.test(source), file);
   }
   assert.match(readFileSync(resolve(WEB, "src/app/studio/projects/[projectId]/history/page.tsx"), "utf8"), /screen\.screenId !== "ST-17"[\s\S]*notFound\(\)/);
+});
+
+// ---------- view tabs: soft navigation that keeps the link a real link ----------
+
+const PLAIN_CLICK = { button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, defaultPrevented: false };
+const TABS = ["/studio/projects/mp-test", "/studio/projects/mp-test?view=concepts", "/studio/projects/mp-test?view=refinement_1", "/studio/projects/mp-test?view=final", "/studio/projects/mp-test/history"];
+const TAB_CTX = { ...CTX, views: TABS.map((href, index) => ({ label: `Tab ${index}`, href })) } as typeof CTX;
+
+test("view tabs: a plain click on one of this project's own tabs soft-navigates to exactly that address", () => {
+  for (const href of TABS) assert.equal(softViewTarget(href, false, PLAIN_CLICK, TAB_CTX), href, href);
+});
+
+test("view tabs: a modified or non-primary click, an opening-elsewhere link and a handled click are left to the browser", () => {
+  for (const change of [{ button: 1 }, { button: 2 }, { metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { defaultPrevented: true }]) {
+    assert.equal(softViewTarget(TABS[1]!, false, { ...PLAIN_CLICK, ...change }, TAB_CTX), null, JSON.stringify(change));
+  }
+  assert.equal(softViewTarget(TABS[1]!, true, PLAIN_CLICK, TAB_CTX), null, "target=_blank");
+  assert.equal(softViewTarget(null, false, PLAIN_CLICK, TAB_CTX), null, "no href");
+});
+
+test("view tabs: an address that is not one of the page's own views never goes through the router", () => {
+  for (const href of ["/studio/projects/other", "/studio/projects/mp-test?view=unknown", "/studio/projects/mp-test/../x", "//evil.example/studio/projects/mp-test", "https://evil.example/studio/projects/mp-test", "/api/v1/studio/config", "/studio/projects/mp-test?view=concepts&x=1", "javascript:void(0)"]) {
+    assert.equal(softViewTarget(href, false, PLAIN_CLICK, TAB_CTX), null, href);
+  }
+  // A listed address is still refused if it is not under this project (a context cannot be used to reach another path).
+  assert.equal(softViewTarget("/studio/guide", false, PLAIN_CLICK, { ...TAB_CTX, views: [{ label: "x", href: "/studio/guide" }] } as typeof CTX), null);
+});
+
+test("view tabs: the nav links keep their href, are marked for the one delegated listener, and the listener goes through the router with the heading focus flag", () => {
+  const source = code(CONTROLS);
+  assert.match(source, /<a className="text-link" href=\{view\.href\} data-st-view="true">/);
+  assert.match(source, /a\[data-st-view\]/);
+  assert.match(source, /softViewTarget\(target\.getAttribute\("href"\)/);
+  assert.match(source, /pending\.current = true; startRefresh\(\(\) => router\.push\(soft\)\)/);
+  assert.equal((source.match(/router\.push\(/g) ?? []).length, 4, "the only router pushes: the moved-on final, the view target, the saved brief and the view tab");
 });

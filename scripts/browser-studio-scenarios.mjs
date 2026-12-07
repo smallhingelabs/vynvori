@@ -251,12 +251,9 @@ export async function runStudioScenarios({ browser, engine, root, check, result,
       for (let step = 0; step < MAX_STEPS && (await screenId(page)) === id && (await page.locator('[data-st-sim="advance"]').getAttribute("aria-disabled")) !== "true"; step++) await advance(page);
     };
     const checkbox = (page, name) => page.locator(`input[data-st-field="${name}"]`).first();
-    // The view tabs are plain links, so a click on one is a document load, exactly like `goto`. The WebKit CI log showed every one of the ten
-    // "access control checks" page errors sitting right before such a click (a `?view=` document request), with the prefetch batch that Next starts
-    // after a router refresh cancelled by that load. The router must be quiet before the click, as it is before `goto` and `reload`.
-    // Playwright scrolls the link into view before it clicks, and that scroll makes Next start its viewport prefetches (the header links) at the very
-    // moment of the click (CI log of #175: the batch started 6 ms before the `?view=` document request even after 1.5 s of quiet). So scroll first,
-    // let the router go quiet, then click.
+    // The view tabs are real links that the page's one delegated listener soft-navigates (the router renders the server's answer, no document load; a
+    // modified click still opens normally). The settle step before the click stays: Playwright scrolls the link into view first, and that scroll makes
+    // Next start its viewport prefetches (the header links) at the moment of the click, so scroll first, let the router go quiet, then click.
     const viewTo = async (page, name, id) => {
       const tab = page.locator('nav[aria-label="Views of this project"] a', { hasText: name }).first();
       await tab.scrollIntoViewIfNeeded(); await page.settleRsc(DOCUMENT_QUIET_MS);
