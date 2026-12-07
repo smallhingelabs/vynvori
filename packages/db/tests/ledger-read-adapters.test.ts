@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { Client } from "pg";
+import { Client, Pool } from "pg";
 import type { ProviderOutcomeEvidencePort } from "@vynvori/contracts/ledger-internal";
 import { LedgerError, type LedgerDb } from "../src/ledger-core";
 import { recordVendorCostEvidence, readVendorCostByOperation } from "../src/ledger-evidence";
@@ -9,7 +9,8 @@ import { resolveReservationHold } from "../src/ledger-hold-resolution";
 import { findOrphanedReservations, orphanFinderPort, ownerReservationAmounts } from "../src/ledger-invariants";
 import { authorizeQuote, recordWorkflowRef, type ReservationRecord } from "../src/ledger-reservations";
 import { holdReservation } from "../src/ledger-settlement";
-import { dropLedger, freshLedger, grantSyntheticCredits, ledgerPool, ledgerPoolAs, ledgerTarget, registerSyntheticGrantSource, syntheticProfileWithWallet } from "./ledger-fixture";
+import { connectLedgerReadPorts } from "../src/ledger-read-ports";
+import { databaseFor, dropLedger, freshLedger, grantSyntheticCredits, ledgerPool, ledgerPoolAs, ledgerTarget, registerSyntheticGrantSource, syntheticProfileWithWallet } from "./ledger-fixture";
 import { SYNTHETIC_BUNDLE_HOLD, SYNTHETIC_CHARGES, SYNTHETIC_HOLDS, consent, currentPricePolicy, eligibilityPort, issueTestQuote } from "./ledger-reservation-fixture";
 
 /**
@@ -186,6 +187,40 @@ test("ledger read adapters in disposable PostgreSQL", { skip: ledgerTarget.skip 
       assert.ok((await orphanFinderPort(checker).findOrphans(new Date(Date.now() + 3_600_000))).orphans.some(o => o.userId === h.user));
       await assert.rejects(ownerReservationAmounts(reader, h.user, h.r0.operationId), (error: unknown) => error instanceof LedgerError && error.code === "DATABASE_ERROR", "the cost role reads no reservation");
       await assert.rejects(ownerReservationAmounts(runtime, h.user, h.r0.operationId), (error: unknown) => error instanceof LedgerError && error.code === "DATABASE_ERROR");
+    });
+
+    await t.test("SA10d: connectLedgerReadPorts over three real LOGIN roles (one per read, read-only sessions): each port works, none can do another's read, the same role twice is refused, and the session cannot write", async () => {
+      const suffix = randomUUID().replace(/-/g, "").slice(0, 10), password = `pw_${randomUUID().replace(/-/g, "")}`;
+      const names = { finder: `sa10d_find_${suffix}`, cost: `sa10d_cost_${suffix}`, amounts: `sa10d_amt_${suffix}` };
+      for (const name of Object.values(names)) await client.query(`CREATE ROLE ${name} LOGIN PASSWORD '${password}' NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS`);
+      for (const name of Object.values(names)) await client.query(`GRANT USAGE ON SCHEMA vynvori_ledger TO ${name}`);
+      await client.query(`GRANT SELECT ON vynvori_ledger.credit_reservations, vynvori_ledger.ledger_entries TO ${names.finder}`);
+      await client.query(`GRANT SELECT ON vynvori_ledger.vendor_cost_evidence TO ${names.cost}`);
+      await client.query(`GRANT SELECT (user_id, operation_id, state, hold_units, charge_units) ON vynvori_ledger.credit_reservations TO ${names.amounts}`);
+      const urlFor = (role: string) => { const u = new URL(ledgerTarget.url!); u.pathname = "/" + databaseFor("readadapters"); u.username = role; u.password = password; return u.toString(); };
+      const h = await heldBundle();
+      const op = qid("op-ports");
+      await recordVendorCostEvidence(pool, { component: "worker", operationId: op, evidenceKind: "usage", evidenceRef: "usage-ports", amountUsdMicros: 9 });
+      const before = await counts();
+      const ports = connectLedgerReadPorts({ finder: urlFor(names.finder), cost: urlFor(names.cost), amounts: urlFor(names.amounts) });
+      try {
+        assert.deepEqual(await ports.amounts!.amountsFor(h.user, h.r0.operationId), { heldUnits: H[0], settledUnits: 0, releasedUnits: 0 });
+        assert.deepEqual((await ports.cost!.costFor(op)).map(l => l.evidenceRef), ["usage-ports"]);
+        assert.ok((await ports.finder!.findOrphans(new Date(Date.now() + 3_600_000))).orphans.some(o => o.userId === h.user));
+        // the cost role cannot read reservations and the amounts role cannot read cost: each port is only what its own role allows
+        const costOnly = connectLedgerReadPorts({ cost: urlFor(names.amounts) });
+        const amountsOnly = connectLedgerReadPorts({ amounts: urlFor(names.cost) });
+        try {
+          await assert.rejects(costOnly.cost!.costFor(op), (error: unknown) => error instanceof LedgerError && error.sqlstate === "42501");
+          await assert.rejects(amountsOnly.amounts!.amountsFor(h.user, h.r0.operationId), (error: unknown) => error instanceof LedgerError && error.code === "DATABASE_ERROR");
+        } finally { await costOnly.close(); await amountsOnly.close(); }
+        assert.throws(() => connectLedgerReadPorts({ finder: urlFor(names.finder), cost: urlFor(names.finder) }), /different database roles/);
+        assert.deepEqual(await counts(), before, "the composed reads wrote nothing");
+      } finally { await ports.close(); }
+      // the session setting makes a write fail even for a role that was (wrongly) granted INSERT
+      await client.query(`GRANT INSERT ON vynvori_ledger.vendor_cost_evidence TO ${names.cost}`);
+      const writer = new Pool({ connectionString: urlFor(names.cost), max: 1, options: "-c default_transaction_read_only=on" });
+      try { await assert.rejects(writer.query("INSERT INTO vynvori_ledger.vendor_cost_evidence DEFAULT VALUES"), (error: unknown) => (error as { code?: string }).code === "25006"); } finally { await writer.end(); }
     });
   } finally {
     for (const p of pools) await p.close().catch(() => undefined);

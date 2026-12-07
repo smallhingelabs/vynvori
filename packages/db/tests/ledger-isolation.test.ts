@@ -14,6 +14,7 @@ import * as ledgerSettlement from "../src/ledger-settlement";
 import * as ledgerEvidence from "../src/ledger-evidence";
 import * as ledgerInvariants from "../src/ledger-invariants";
 import * as ledgerHoldResolution from "../src/ledger-hold-resolution";
+import * as ledgerReadPorts from "../src/ledger-read-ports";
 import { holdReservation, settleReservation } from "../src/ledger-settlement";
 import { authorizeQuote, recordWorkflowRef, releaseReservation } from "../src/ledger-reservations";
 import { issueQuote, renewQuote } from "../src/ledger-quotes";
@@ -31,18 +32,20 @@ function walk(dir: string, out: string[] = []): string[] {
   }
   return out;
 }
-const ledgerSources = new Set(["packages/db/src/ledger-core.ts", "packages/db/src/ledger-migrations.ts", "packages/db/src/ledger-quotes.ts", "packages/db/src/ledger-promo.ts", "packages/db/src/ledger-reservations.ts", "packages/db/src/ledger-settlement.ts", "packages/db/src/ledger-evidence.ts", "packages/db/src/ledger-entitlements.ts", "packages/db/src/ledger-invariants.ts", "packages/db/src/ledger-hold-resolution.ts"]);
+const ledgerSources = new Set(["packages/db/src/ledger-core.ts", "packages/db/src/ledger-migrations.ts", "packages/db/src/ledger-quotes.ts", "packages/db/src/ledger-promo.ts", "packages/db/src/ledger-reservations.ts", "packages/db/src/ledger-settlement.ts", "packages/db/src/ledger-evidence.ts", "packages/db/src/ledger-entitlements.ts", "packages/db/src/ledger-invariants.ts", "packages/db/src/ledger-hold-resolution.ts", "packages/db/src/ledger-read-ports.ts"]);
+// M8a SA10d (founder decision D13 option A, 2026-12-07): exactly ONE app file may compose the ledger, and only through the read-only `ledger-read-ports` module. Pinned by the SA10d test below.
+const LEDGER_COMPOSITION_FILE = "apps/web/src/server/support-ledger-ports.ts";
 const files = ["apps", "packages", "services", "scripts"].flatMap(dir => { try { return walk(join(root, dir)); } catch { return []; } });
 
 test("no app or non-test module imports the ledger (D13)", () => {
   assert.ok(files.length > 20, "scanner found the repository sources");
   const importer = /(@vynvori\/db\/ledger|\bledger-core\b|\bledger-migrations\b|\/ledger-(?:quotes|reservations|settlement|evidence|entitlements|promo|invariants|hold-resolution))/;
-  const offenders = files.map(f => relative(root, f)).filter(f => !ledgerSources.has(f) && importer.test(readFileSync(join(root, f), "utf8")));
+  const offenders = files.map(f => relative(root, f)).filter(f => !ledgerSources.has(f) && f !== LEDGER_COMPOSITION_FILE && importer.test(readFileSync(join(root, f), "utf8")));
   // The only permitted mention outside the ledger sources is the package.json exports map that publishes the subpaths.
   assert.deepEqual(offenders.filter(f => f !== "packages/db/package.json"), []);
   const apps = files.map(f => relative(root, f)).filter(f => f.startsWith("apps/"));
   assert.ok(apps.length > 0, "scanner found app sources");
-  assert.deepEqual(apps.filter(f => /@vynvori\/db\/ledger|vynvori_ledger/.test(readFileSync(join(root, f), "utf8"))), [], "nothing under apps/ touches the ledger");
+  assert.deepEqual(apps.filter(f => f !== LEDGER_COMPOSITION_FILE && /@vynvori\/db\/ledger|vynvori_ledger/.test(readFileSync(join(root, f), "utf8"))), [], "nothing under apps/ touches the ledger except the one allow-listed composition file (D13 option A)");
 });
 
 test("packages/db/src exports no numeric constants and nothing that mints or registers credits", () => {
@@ -328,4 +331,21 @@ test("no source module can register a grant source or write the grant-source reg
 test("every feature flag still defaults to false", () => {
   assert.ok(Object.keys(featureDefaults).length > 0);
   for (const [flag, value] of Object.entries(featureDefaults)) assert.equal(value, false, flag);
+});
+
+test("SA10d (D13 option A): ONE allow-listed app file composes the ledger, only through the read-only ledger-read-ports module, and that module can read three things and write nothing", () => {
+  const composition = stripComments(readFileSync(join(root, LEDGER_COMPOSITION_FILE), "utf8"));
+  const importedModules = [...composition.matchAll(/from\s+"([^"]+)"/g)].map(m => m[1]!);
+  assert.deepEqual(importedModules.filter(m => /ledger/.test(m)), ["@vynvori/db/ledger-read-ports"], "the composition file imports exactly one ledger module");
+  assert.doesNotMatch(composition, /vynvori_ledger|credit_reservations|ledger_entries|vendor_cost|\.query\(/, "the composition file names no ledger table and runs no SQL");
+  // Nothing else under apps/ imports the composition file except the support runtime (the one caller).
+  const callers = files.map(f => relative(root, f)).filter(f => f.startsWith("apps/") && /support-ledger-ports/.test(readFileSync(join(root, f), "utf8")) && f !== LEDGER_COMPOSITION_FILE);
+  assert.deepEqual(callers, ["apps/web/src/server/support-runtime.ts"], "only the support runtime composes it");
+  assert.deepEqual(Object.keys(ledgerReadPorts), ["connectLedgerReadPorts"], "the read-ports module exports exactly one function");
+  const code = stripComments(readFileSync(join(root, "packages/db/src/ledger-read-ports.ts"), "utf8"));
+  const ledgerImports = [...code.matchAll(/from\s+"(\.\/ledger-[^"]+)"/g)].map(m => m[1]!).sort();
+  assert.deepEqual(ledgerImports, ["./ledger-evidence", "./ledger-invariants"], "only the two read-only adapter modules are imported");
+  assert.doesNotMatch(code, /\b(INSERT|UPDATE|DELETE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|SELECT|runLedgerCommand|runDefinerCommand|\.query\(|\.connect\()/i, "the module runs no SQL itself and calls no ledger command");
+  assert.match(code, /default_transaction_read_only=on/, "each connection is read-only by session setting");
+  assert.doesNotMatch(code, /vynvori_ledger|credit_reservations|ledger_entries|wallets|vendor_cost/, "it names no ledger table");
 });

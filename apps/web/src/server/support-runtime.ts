@@ -2,7 +2,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { addCustomerEvidence, addStaffEvidence, assignCase, getCaseForStaff, getCustomerCase, listCasesForStaff, listCustomerCases, openCustomerCase, parseCaseEvidenceLimits, transitionCase } from "@vynvori/db/support-cases";
 import { decideQuarantine } from "@vynvori/db/support-quarantine";
-import { approveReconciliation, escalateReconciliation, proposeReconciliation, readReconciliationCase } from "@vynvori/db/support-reconciliation";
+import { approveReconciliation, customerHoldView, escalateReconciliation, proposeReconciliation, readReconciliationCase, readVendorCost, reconciliationOverview } from "@vynvori/db/support-reconciliation";
 import { authorizeRemedy, dryRunRemedy, readRemedyForStaff } from "@vynvori/db/support-remedies";
 import { parseStaffStepUpMaxAge } from "@vynvori/db/support-staff";
 import { getNoticeLogForStaff, listCustomerNotices, type BrandNoticeMap } from "@vynvori/db/support-notifications";
@@ -12,6 +12,7 @@ import { activeBrand, BRANDS } from "../brands";
 import { supportHttpHandlers, type SupportHttpConfig, type SupportHttpDeps, type SupportRateOperation, type RatePolicy } from "../support/support-http";
 import { getIdentityRuntime } from "./auth-runtime";
 import { identitySettings } from "./identity-settings";
+import { supportLedgerPorts } from "./support-ledger-ports";
 
 /**
  * M8a SA10a composition root for the customer support routes (ADR-0027 D11; founder-delegated Root grant 2026-12-06 20:36Z). THE ONLY non-test module under apps/
@@ -67,6 +68,8 @@ export function createSupportRuntime(env: Env, flags: FlagDeps = defaultFlagDeps
   const identity = getIdentityRuntime();
   if (!identity.enabled || !identity.sessions || !identity.pool) throw new Error("Support requires the identity runtime");
   const sessions = identity.sessions, pool = identity.pool, brands = noticeBrands(), stepUpMaxAgeSeconds = parseStaffStepUpMaxAge(env);
+  // SA10d (D13 option A): the ledger is reached only through these read-only ports, each over its own database role, built only when the gate is open. An unset key leaves its route NOT_CONFIGURED.
+  const ledger = supportLedgerPorts(env), { finder, cost, amounts, providerEvidence } = ledger;
   const deps: SupportHttpDeps = {
     sessions: { async verify(secret) { return { userId: (await sessions.verify(secret)).userId }; } },
     cases: {
@@ -75,6 +78,7 @@ export function createSupportRuntime(env: Env, flags: FlagDeps = defaultFlagDeps
       getCase: (owner, caseId) => getCustomerCase(pool, owner, caseId),
       listCases: (owner, page) => listCustomerCases(pool, owner, page),
       listNotices: (owner, page) => listCustomerNotices(pool, owner, page, brands),
+      ...(amounts === undefined ? {} : { holdView: (owner: string, caseId: string) => customerHoldView(pool, amounts, owner, caseId) }),
     },
     limiter: { consume: input => consumeSupportRate(pool, input) },
     // SA10b: every staff command carries the verified session profile as the actor and the database decides (grant, storefront, step-up, self-dealing), writing its own audit row.
@@ -91,11 +95,14 @@ export function createSupportRuntime(env: Env, flags: FlagDeps = defaultFlagDeps
       authorizeRemedy: input => authorizeRemedy(pool, input, { stepUpMaxAgeSeconds }),
       dryRunRemedy: input => dryRunRemedy(pool, input, { stepUpMaxAgeSeconds }),
       decideQuarantine: input => decideQuarantine(pool, input, { stepUpMaxAgeSeconds }),
-      // Reconciliation: NO provider-outcome evidence port is wired. It would need a ledger composition that the ledger isolation rule (ADR-0021 D13) forbids until the founder decides
-      // the composition root (ADR-0027 "SA10 wiring"). Without it propose and approve answer EVIDENCE_REQUIRED and the hold stays; read and escalate need no ledger.
+      // Reconciliation. There is NO provider-outcome evidence port: no store of provider-outcome truth exists in the repository, so `providerEvidence` is undefined and propose and approve
+      // answer EVIDENCE_REQUIRED (the database also denies first without a step-up marker, which has no source in M1b). Read and escalate need no ledger.
       readReconciliation: input => readReconciliationCase(pool, input),
-      proposeReconciliation: input => proposeReconciliation(pool, input, { providerEvidence: undefined }, { stepUpMaxAgeSeconds }),
-      approveReconciliation: input => approveReconciliation(pool, input, { providerEvidence: undefined }, { stepUpMaxAgeSeconds }),
+      proposeReconciliation: input => proposeReconciliation(pool, input, { providerEvidence }, { stepUpMaxAgeSeconds }),
+      approveReconciliation: input => approveReconciliation(pool, input, { providerEvidence }, { stepUpMaxAgeSeconds }),
+      // SA10d: the overview and the vendor-cost read run the database's permission check first (audited), then the ledger read over the finder's or the cost reader's own role.
+      ...(finder === undefined ? {} : { overview: (input: Parameters<typeof reconciliationOverview>[2]) => reconciliationOverview(pool, finder, input) }),
+      ...(cost === undefined ? {} : { vendorCost: (input: Parameters<typeof readVendorCost>[2]) => readVendorCost(pool, cost, input) }),
       escalateReconciliation: input => escalateReconciliation(pool, input),
     },
   };
