@@ -8,6 +8,9 @@ const identityBffClients = new Set(["apps/web/src/components/auth-panel.tsx", "a
   // M6a SM8 (granted by Root, 2026-12-06): the mock Studio's one client script. Same-origin /api/v1/studio/* only, through its endpoint() guard;
   // apps/web/tests/studio-wire.test.ts fails if the file calls any other origin or path or a second transport. CSP connect-src 'self' is unchanged.
   "apps/web/src/studio/screens/sim-controls.tsx",
+  // M8a SA11 (granted by Root, 2026-12-06 21:18Z): the customer support client. Same-origin /api/auth/csrf and /api/v1/support/* only, through its
+  // request() path guard; apps/web/tests/support-ui.test.ts fails on any other origin, path or transport. (Kept above the commerce entries: another test pins the list's last item.)
+  "apps/web/src/support/ui/support-client.ts",
   // Payments P5b-1 (ADR-0029; founder go 2026-12-06 19:13Z): same-origin /api/v1/commerce/carts/* BFF and /api/auth/csrf only, targets
   // pinned by apps/web/tests/commerce-payment.test.ts; CSP connect-src 'self'.
   "apps/web/src/lib/commerce/checkout-client.ts",
