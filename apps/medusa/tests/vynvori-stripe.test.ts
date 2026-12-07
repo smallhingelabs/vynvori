@@ -288,3 +288,23 @@ test("the provider module is only registered through paymentProviderRegistration
   assert.ok(config.includes("paymentProviderRegistrations(process.env)"));
   assert.deepEqual(readdirSync(join(medusa, "src/modules/vynvori-stripe")).sort(), ["index.ts", "service.ts"]);
 });
+
+test("no Stripe Customer (founder 2026-12-07): account holders answer empty with no Stripe call; saved payment methods are refused", async () => {
+  const { provider, fake } = makeProvider();
+  const tripwire = new Proxy({}, { get: (_target, name) => { throw new Error(`Stripe customers.${String(name)} must not be called`); } });
+  (fake as unknown as { customers: unknown; setupIntents: unknown; paymentMethods: unknown }).customers = tripwire;
+  (fake as unknown as { setupIntents: unknown }).setupIntents = tripwire;
+  (fake as unknown as { paymentMethods: unknown }).paymentMethods = tripwire;
+  const customer = { id: "cus_SYNTHETIC", email: "synthetic@example.invalid", first_name: "Syn", last_name: "Thetic", phone: "000", billing_address: { city: "Synthetic", country_code: "us" } };
+  assert.deepEqual(await provider.createAccountHolder({ context: { customer, idempotency_key: "cus_SYNTHETIC" } } as never), {}, "empty: Medusa keeps no account holder");
+  assert.deepEqual(await provider.updateAccountHolder({ context: { customer, account_holder: { data: { id: "cus_SYNTHETICstripe" } } } } as never), {});
+  assert.deepEqual(await provider.deleteAccountHolder({ context: { account_holder: { data: { id: "cus_SYNTHETICstripe" } } } } as never), {});
+  assert.deepEqual(await provider.listPaymentMethods({ context: { account_holder: { data: { id: "cus_SYNTHETICstripe" } } } } as never), []);
+  await assert.rejects(provider.savePaymentMethod({ context: { account_holder: { data: { id: "cus_SYNTHETICstripe" } } }, data: {} } as never), /does not save payment methods/);
+  await assert.rejects(provider.deletePaymentMethod({ context: {}, data: { id: "pm_SYNTHETIC" } } as never), /does not save payment methods/);
+  assert.deepEqual(fake.calls, [], "nothing reached Stripe");
+  // The PaymentIntent names no Stripe customer either.
+  const id = ids();
+  await initiate(provider, id, { vynvori_input: serverInput("vynvori", id) });
+  assert.equal((fake.calls[0]!.params as Params).customer, undefined);
+});

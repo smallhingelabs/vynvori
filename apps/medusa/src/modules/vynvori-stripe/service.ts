@@ -18,6 +18,10 @@
  *   finding and throws: Medusa keeps no trace of a failed cancel (fact pay.cancel_throws_after_medusa_write_failure).
  * - getWebhookActionAndData verifies the signature (base class) and returns not_supported for any intent whose
  *   metadata.service is not this deployment's tag, so other services on the shared account are ignored.
+ * - No Stripe Customer (founder decision 2026-12-07, card "Turn it off"): the stock base creates one as the payment account
+ *   holder for a signed-in Medusa customer, sending the customer's email, name, phone and billing address to the shared
+ *   account. createAccountHolder answers empty (Medusa then keeps no account holder), the update and delete answer empty
+ *   without a call, no saved payment method is listed, and saving or deleting one refuses. Fact pay8.card_session_creates_no_stripe_customer.
  * Nothing here logs a key, a client secret or a card detail. Findings carry a code and Medusa ids only.
  */
 import { inspect } from "node:util";
@@ -199,6 +203,40 @@ class VynvoriStripeProviderService extends StripeProviderService {
       refuse("Card payment data has an unexpected shape");
     }
     return value as unknown as CardPaymentData;
+  }
+
+  /**
+   * Founder decision 2026-12-07 ("Turn it off"): no Stripe Customer on the shared account. An empty answer is Medusa's "no
+   * account holder was created" (payment module createAccountHolder), so no customer data leaves Medusa. None of these calls Stripe.
+   */
+  // biome-ignore lint/suspicious/noExplicitAny: Medusa's provider input types
+  async createAccountHolder(_input: any): Promise<any> {
+    return {};
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: Medusa's provider input types
+  async updateAccountHolder(_input: any): Promise<any> {
+    return {};
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: Medusa's provider input types
+  async deleteAccountHolder(_input: any): Promise<any> {
+    return {};
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: Medusa's provider input types
+  async listPaymentMethods(_input: any): Promise<any> {
+    return [];
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: Medusa's provider input types
+  async savePaymentMethod(_input: any): Promise<any> {
+    refuse("Card payment does not save payment methods");
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: Medusa's provider input types
+  async deletePaymentMethod(_input: any): Promise<any> {
+    refuse("Card payment does not save payment methods");
   }
 
   // biome-ignore lint/suspicious/noExplicitAny: Medusa's provider input types

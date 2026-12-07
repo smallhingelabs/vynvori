@@ -81,13 +81,13 @@ exports.default = async function ({ container }) {
       service: intent.metadata.service, metaBrand: intent.metadata.brand, suffix: intent.statement_descriptor_suffix, amountMinor: intent.amount, provider: payment.provider_id, captured: payment.captured_at !== null };
   }
   const cardEvents = await drain();
-  // Fact found here (P8): Medusa's stock Stripe base, which vynvori-stripe extends, creates a Stripe Customer as the payment account
-  // holder for the session's Medusa customer, sending the customer's email (and name, phone, billing address when present) to the
-  // shared Stripe account. P2 did not override it. Asserted as observed so a change is seen; escalated in ADR-0029 P8.
-  const stripeCustomers = stripe.customersCreated();
-  fact("pay8.card_session_creates_stripe_customer", { created: stripeCustomers.length, fields: [...new Set(stripeCustomers.flatMap(c => c.fields))].sort(), withIdempotencyKey: stripeCustomers.every(c => c.idempotencyKey) });
-  assert.equal(stripeCustomers.length, 2, "one Stripe Customer per Medusa customer that paid by card");
-  assert.ok(stripeCustomers.every(c => c.fields.includes("email")), "the customer's email is sent to Stripe");
+  // Found by this suite, then decided by the founder (2026-12-07, "Turn it off"): Medusa's stock Stripe base would create a Stripe
+  // Customer (email, name, phone, address) on the shared account for each signed-in card buyer. vynvori-stripe now answers the
+  // account-holder calls empty, so no Stripe Customer is made and Medusa stores no account holder for the card provider.
+  const holders = (await query.graph({ entity: "account_holder", fields: ["id", "provider_id"], filters: { provider_id: CARD } })).data;
+  fact("pay8.card_session_creates_no_stripe_customer", { stripeCustomers: stripe.customersCreated().length, accountHolders: holders.length });
+  assert.equal(stripe.customersCreated().length, 0, "no customer data reaches the shared Stripe account");
+  assert.equal(holders.length, 0, "Medusa keeps no account holder for the card provider");
   const cardView = Object.fromEntries(Object.entries(cardOrders).map(([b, o]) => [b, { brand: o.brand, metaBrand: o.metaBrand, suffix: o.suffix, service: o.service, provider: o.provider, captured: o.captured, amountMinor: o.amountMinor }]));
   fact("pay8.card_orders_two_brands", { orders: cardView, stripeCreates: stripe.calls().create, captureCreated: named(cardEvents, "payment.capture.created").length, orderPlaced: named(cardEvents, "order.placed").length });
   for (const brand of ["vynvori", "memeskins"]) {
