@@ -2,9 +2,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { Tender } from "./cart-model";
-import { checkoutAttempt, dropAttempt, keepAttempt, keptAttempt, readCtokensFigures, validTotal, type CheckoutAttempt, type ConfirmedTotal } from "@/lib/commerce/checkout-client";
+import { checkoutAttempt, dropAttempt, keepAttempt, keptAttempt, readCartOrder, readCtokensFigures, validTotal, type CheckoutAttempt, type ConfirmedTotal } from "@/lib/commerce/checkout-client";
 import type { CardHandle } from "@/lib/commerce/card-sdk";
-import { afterFirstSend, canPay, cardPhase, checkoutPhase, ctokensPhase, startPhase, type PaymentPhase, type RefusalReason } from "./payment-model";
+import { afterFirstSend, canPay, cardPhase, checkoutPhase, ctokensPhase, orderReadPhase, startPhase, type PaymentPhase, type RefusalReason } from "./payment-model";
 
 /**
  * Payments P5b-1 (ADR-0029 D1, D4, D5): the payment step of the open cart. Presentational `PaymentPanel` plus the `usePayment` hook
@@ -78,6 +78,8 @@ export type PaymentControl = Readonly<{ phase: PaymentPhase; pay: () => void; ch
  *  - One attempt (one Idempotency-Key) per pay press. It is kept in a ref and in this tab's session storage (checkout-client) before the first send, so a
  *    reload or remount while unclear comes back to "checking" with the same key, and a tender change cannot hide it.
  *  - Only the FIRST send's definite before-payment refusal releases the attempt. A re-check is read strictly (paid or checking).
+ *  - While unclear, the order the cart became is read first (a GET that cannot pay): on a reload with a kept attempt, and before every
+ *    "check again". A found order is paid; anything else leaves the page on checking and "check again" goes on to re-send the attempt.
  *  - Just before the first send the ctokens figures are read again; if the total changed, the new figures are shown and nothing is
  *    sent, so the customer pays only an amount they saw. (The server still re-checks caps at completion.)
  */
@@ -94,7 +96,17 @@ export function usePayment({ cartId, quoteIds, total, tender, card = null, fetch
     const doFetch = resolveFetch();
     if (cardStarted.current || (attempt.current && attempt.current.cartId === cartId)) return;
     attempt.current = cartId && doFetch ? keptAttempt(cartId, doFetch) : null;
-    if (attempt.current) { setPhase({ kind: "checking" }); return; }
+    if (attempt.current && doFetch) {
+      const kept = attempt.current;
+      setPhase({ kind: "checking" });
+      // A read only: if this cart already became an order, the kept attempt paid. Otherwise the customer checks again. Not tied to
+      // this effect run (a tender change re-runs it while the attempt pins the page); it applies only while the same attempt is kept.
+      void readCartOrder(kept.cartId, doFetch).then(answer => {
+        const paid = orderReadPhase(answer);
+        if (paid && attempt.current === kept && !busy.current) { dropAttempt(kept.cartId); setPhase(paid); }
+      });
+      return;
+    }
     if (!cartId || !tender || !doFetch) { setPhase(null); return; }
     if (tender === "card") { setPhase(card ? { kind: "card_ready", retry: false } : startPhase(tender)); return; }
     let live = true;
@@ -121,6 +133,14 @@ export function usePayment({ cartId, quoteIds, total, tender, card = null, fetch
     attempt.current = current; keepAttempt(current);
     return current;
   }, [quoteIds]);
+  /** Reads the order this attempt's cart became; true (and paid) when there is one. Never releases the attempt. */
+  const foundOrder = useCallback(async (current: CheckoutAttempt) => {
+    const doFetch = resolveFetch();
+    const paid = doFetch ? orderReadPhase(await readCartOrder(current.cartId, doFetch)) : null;
+    if (!paid) return false;
+    dropAttempt(current.cartId); setPhase(paid);
+    return true;
+  }, [resolveFetch]);
   /** Runs one step; a step that throws leaves the page on "checking" (never stuck on "paying", never "failed"). */
   const step = useCallback((work: () => Promise<void>) => {
     busy.current = true; setPhase({ kind: "paying" });
@@ -166,7 +186,9 @@ export function usePayment({ cartId, quoteIds, total, tender, card = null, fetch
     if (!current || busy.current) return;
     if (phase?.kind === "card_checking" && card) {
       step(async () => {
-        // Reads the intent; it never confirms again. Only "succeeded" moves on, and only to this attempt's checkout.
+        // No order read here: with the card form still open, the intent decides. If this tab's card was charged but the cart became an
+        // order through another tab's attempt, the order read would say paid and hide this charge; the checkout replay answers
+        // charged_no_order instead, which a person reviews. Reads the intent; it never confirms again. Only "succeeded" moves on, and only to this attempt's checkout.
         const outcome = await card.check();
         if (outcome === "succeeded") return firstSend(current, true);
         if (outcome === "open") { dropAttempt(current.cartId); attempt.current = null; cardStarted.current = false; setPhase({ kind: "card_ready", retry: true }); return; }
@@ -177,11 +199,12 @@ export function usePayment({ cartId, quoteIds, total, tender, card = null, fetch
     // "checking", or a card check with the form gone (tender switched, reload): re-send this attempt's checkout, read strictly.
     if (phase?.kind !== "checking" && phase?.kind !== "card_checking") return;
     step(async () => {
+      if (await foundOrder(current)) return;
       const next = checkoutPhase(await current.checkAgain(), { recheck: true });
       if (next.kind === "paid") dropAttempt(current.cartId);
       setPhase(next);
     });
-  }, [phase, card, step, firstSend]);
+  }, [phase, card, step, firstSend, foundOrder]);
 
   if (!phase) return null;
   return { phase, pay, checkAgain, payable: canPay(phase) && attempt.current === null && validTotal(total) };

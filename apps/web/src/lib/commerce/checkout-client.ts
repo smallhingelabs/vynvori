@@ -42,6 +42,15 @@ export function readCtokensFigures(cartId: string, fetchImpl: typeof fetch = fet
 }
 
 /**
+ * Payments P5b-3: the order this cart became, if any (M4 S11c GET /carts/:id/order, owner-only; another customer's cart is 404).
+ * A read: no CSRF token, no idempotency key, nothing sent that could pay. payment-model `orderReadPhase` reads the answer.
+ */
+export function readCartOrder(cartId: string, fetchImpl: typeof fetch = fetch): Promise<Answer | null> {
+  if (!CART_ID.test(cartId)) return Promise.resolve(null);
+  return call(`/api/v1/commerce/carts/${cartId}/order`, { method: "GET" }, fetchImpl);
+}
+
+/**
  * One checkout attempt. `send` is the first send; `checkAgain` re-sends the same key and the exact body. On the first send, a missing
  * CSRF token means nothing was sent (read as sign-in); on a re-check it is `null` ("checking"), because the first send may have paid.
  */

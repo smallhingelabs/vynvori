@@ -100,6 +100,19 @@ export function checkoutPhase(answer: Readonly<{ status: number; body: unknown }
 }
 
 /**
+ * Payments P5b-3: the order-by-cart read (GET /api/v1/commerce/carts/:id/order, M4 S11c) while a sent attempt is unclear. A cart
+ * becomes at most one order, so a 200 naming a well-formed order id means the kept attempt paid: `paid`. Anything else (`order: null`,
+ * a refusal, no answer, an unreadable body) proves nothing about the first send and is `null`: the page stays on checking and the
+ * caller may re-send the same attempt. This read is never a refusal and never releases the attempt.
+ */
+export function orderReadPhase(answer: Readonly<{ status: number; body: unknown }> | null): Extract<PaymentPhase, { kind: "paid" }> | null {
+  if (!answer || answer.status !== 200 || !answer.body || typeof answer.body !== "object") return null;
+  const order = (answer.body as { order?: unknown }).order;
+  const orderId = order && typeof order === "object" ? (order as { orderId?: unknown }).orderId : null;
+  return typeof orderId === "string" && ORDER_ID.test(orderId) ? { kind: "paid", orderId } : null;
+}
+
+/**
  * What a FIRST checkout send's phase means for the kept attempt. `charged` is true when the money already moved before the checkout
  * (a card intent that succeeded): then a refusal is `charged_no_order` and nothing is released. Otherwise paid or a definite
  * before-payment refusal ends the attempt (`forget`), and only a refusal frees the page for a new attempt (`release`).

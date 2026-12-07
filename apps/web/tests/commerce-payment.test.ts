@@ -3,8 +3,8 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { canPay, checkoutPhase, ctokensPhase, startPhase } from "../src/components/commerce/payment-model";
-import { ATTEMPT_STORAGE_KEY, validTotal, checkoutAttempt, dropAttempt, keepAttempt, keptAttempt, readCtokensFigures } from "../src/lib/commerce/checkout-client";
+import { canPay, checkoutPhase, ctokensPhase, orderReadPhase, startPhase } from "../src/components/commerce/payment-model";
+import { ATTEMPT_STORAGE_KEY, validTotal, checkoutAttempt, dropAttempt, keepAttempt, keptAttempt, readCartOrder, readCtokensFigures } from "../src/lib/commerce/checkout-client";
 
 // Payments P5b-1 (ADR-0029 D1, D4, D5; Payments-Plan P5). The payment states come only from the server's answers; "Pay N ctokens"
 // shows only figures that add up; once a checkout was sent, anything but a confirmed order or a before-payment refusal is "checking",
@@ -185,7 +185,7 @@ test("checkout client: the confirmed total has the server's bounds; an invalid o
 test("checkout client: it calls only the same-origin commerce BFF and the CSRF route (security-smoke allowlist pin)", () => {
   const source = readFileSync(path.join(web, "src/lib/commerce/checkout-client.ts"), "utf8");
   const targets = [...source.matchAll(/call\(\s*(`[^`]*`|"[^"]*")/g)].map(match => match[1]);
-  assert.deepEqual(targets.sort(), ['"/api/auth/csrf"', "`/api/v1/commerce/carts/${cartId}/checkout`", "`/api/v1/commerce/carts/${cartId}/ctokens-balance`"]);
+  assert.deepEqual(targets.sort(), ['"/api/auth/csrf"', "`/api/v1/commerce/carts/${cartId}/checkout`", "`/api/v1/commerce/carts/${cartId}/ctokens-balance`", "`/api/v1/commerce/carts/${cartId}/order`"]);
   assert.equal([...source.matchAll(/fetchImpl\(/g)].length, 1, "one network call site, inside call()");
   assert.doesNotMatch(source, /https?:\/\/|new URL\(|location\./, "no absolute or computed origin");
   assert.match(source, /credentials: "same-origin", redirect: "error"/);
@@ -195,6 +195,7 @@ test("checkout client: a malformed cart id makes no call", async () => {
   const fake = fakeFetch([]);
   assert.equal(await checkoutAttempt("../admin", [QUOTE_ID], TOTAL, fake.impl).send(), null);
   assert.equal(await readCtokensFigures("cart_1/../../x", fake.impl), null);
+  assert.equal(await readCartOrder("cart_1/../../x", fake.impl), null);
   assert.equal(fake.calls.length, 0);
 });
 
@@ -205,6 +206,44 @@ test("checkout client: the ctokens read is a same-origin GET of the BFF route, a
   assert.equal(fake.calls[0]!.init.method, "GET");
   assert.deepEqual(answer, { status: 200, body: null });
   assert.deepEqual(ctokensPhase(answer!.status, answer!.body), { kind: "refused", reason: "unavailable" });
+});
+
+test("P5b-3 order read: a same-origin GET with no CSRF token or idempotency key, read by orderReadPhase", async () => {
+  const fake = fakeFetch([json(200, { order: { orderId: "order_01ABC" } })]);
+  const answer = await readCartOrder("cart_01ABC", fake.impl);
+  assert.equal(fake.calls.length, 1, "one call: no CSRF fetch for a read");
+  assert.equal(fake.calls[0]!.url, "/api/v1/commerce/carts/cart_01ABC/order");
+  assert.equal(fake.calls[0]!.init.method, "GET");
+  assert.equal(fake.calls[0]!.init.body, undefined);
+  assert.equal(fake.calls[0]!.init.headers, undefined, "no idempotency key, no CSRF header");
+  assert.equal(fake.calls[0]!.init.credentials, "same-origin");
+  assert.equal(fake.calls[0]!.init.redirect, "error");
+  assert.deepEqual(orderReadPhase(answer), { kind: "paid", orderId: "order_01ABC" });
+});
+
+test("P5b-3 order read: only a 200 naming a well-formed order id is paid; everything else stays checking (null), never a refusal", () => {
+  assert.deepEqual(orderReadPhase({ status: 200, body: { order: { orderId: "order_01ABC_x" } } }), { kind: "paid", orderId: "order_01ABC_x" });
+  for (const answer of [
+    null, { status: 200, body: { order: null } }, { status: 200, body: {} }, { status: 200, body: null }, { status: 200, body: "order_01ABC" },
+    { status: 200, body: { order: { orderId: "cart_01ABC" } } }, { status: 200, body: { order: { orderId: "order_../x" } } }, { status: 200, body: { order: { orderId: 7 } } },
+    { status: 201, body: { order: { orderId: "order_01ABC" } } }, { status: 404, body: { error: { code: "COMMERCE_NOT_FOUND" } } },
+    { status: 401, body: { error: { code: "COMMERCE_AUTH_REQUIRED" } } }, { status: 429, body: { error: { code: "COMMERCE_RATE_LIMITED" } } }, { status: 503, body: null },
+  ]) assert.equal(orderReadPhase(answer), null, JSON.stringify(answer));
+});
+
+test("P5b-3 hook: a kept attempt reads the order on load, and every check-again reads it before re-sending the same attempt", () => {
+  const source = readFileSync(path.join(web, "src/components/commerce/payment-panel.tsx"), "utf8");
+  const restore = source.slice(source.indexOf("keptAttempt(cartId, doFetch)"), source.indexOf("if (!cartId || !tender || !doFetch)"));
+  assert.match(restore, /readCartOrder\(kept\.cartId, doFetch\)/, "a reload with a kept attempt reads the order");
+  assert.match(restore, /attempt\.current === kept && !busy\.current/, "the load read applies only while the same attempt is kept and idle");
+  assert.doesNotMatch(restore, /\.send\(|\.checkAgain\(|confirm\(/, "the load read never sends or confirms anything");
+  const again = source.slice(source.indexOf("const checkAgain = useCallback"), source.indexOf("if (!phase) return null;"));
+  const reads = [...again.matchAll(/await foundOrder\(current\)/g)].map(match => match.index!);
+  assert.equal(reads.length, 1, "only the re-send path reads the order; with the card form open the intent decides (a charge is never hidden)");
+  assert.ok(reads[0]! > again.indexOf("card.check()"), "the card-intent path has no order read");
+  assert.ok(reads[0]! < again.indexOf("current.checkAgain()"), "checking: the order read comes before re-sending");
+  const found = source.slice(source.indexOf("const foundOrder = useCallback"), source.indexOf("/** Runs one step"));
+  assert.doesNotMatch(found, /attempt\.current = null|cardStarted\.current = false/, "a found order never releases the attempt for a new payment");
 });
 
 // ---- rendering ----------------------------------------------------------------------------------------------------------------
