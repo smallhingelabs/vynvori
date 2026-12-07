@@ -94,6 +94,13 @@ export async function runSupportScenarios({ browser, root, check, result, axe })
     const csrf = ok({ csrfToken: "fixture-token" });
     async function axeScan(page, where) {
       await page.emulateMedia({ reducedMotion: "reduce" });
+      // A button the script just clicked is under the pointer, so its hover colours may still be in a 160 ms transition that started before the media change:
+      // WebKit keeps that running, and the contrast rule would read a colour half-way between two passing pairs. Let every running transition end and
+      // paint twice, so the rule reads the settled colours. The rule, its tags and the assertion are unchanged.
+      await page.evaluate(async () => {
+        await Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => undefined)));
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
       if ((await page.evaluate(() => typeof window.axe)) === "undefined") await page.addScriptTag({ content: axe });
       const audit = await page.evaluate(async tags => window.axe.run(document, { runOnly: { type: "tag", values: tags } }), AXE_TAGS);
       assert.deepEqual(audit.violations.map(v => ({ state: where, id: v.id, nodes: v.nodes.map(n => n.target) })), [], `axe violations at ${where}`);
