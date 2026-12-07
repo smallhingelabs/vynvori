@@ -26,6 +26,13 @@ function harness(over: { staff?: Partial<SupportStaffPort>; staffNull?: boolean;
     readRemedy: rec("readRemedy", { ok: true, remedy: { caseId: CASE_ID, caseState: "remedy_pending", caseRevision: 3, termsInForce: false, decision: null, dryRuns: [] } }),
     authorizeRemedy: rec("authorizeRemedy", { ok: true, caseId: CASE_ID, remedyDecisionId: DECISION_ID, remedyKind: "credit_adjustment", status: "authorized", replayed: false }),
     dryRunRemedy: rec("dryRunRemedy", { ok: true, caseId: CASE_ID, remedyDecisionId: DECISION_ID, dryRunId: CASE_ID, intendedEffect: "synthetic effect", replayed: false }),
+    readReconciliation: rec("readReconciliation", { ok: true, view: { caseId: CASE_ID, state: "reconciling", revision: 4, operationId: "op-1", ownerProfileId: OWNER,
+      proposals: [{ proposalId: DECISION_ID, subjectKind: "reservation", subjectId: CASE_ID, outcome: "reconciled_delivered", evidenceKind: "persisted_delivered", evidenceRef: "evidence-1", proposerGrantId: "leak-grant", createdAt: "t" }],
+      decision: { decisionId: DECISION_ID, proposalId: DECISION_ID, outcome: "reconciled_delivered", subjectKind: "reservation", subjectId: CASE_ID, evidenceKind: "persisted_delivered", evidenceRef: "evidence-1", proposerGrantId: "leak-grant", approverGrantId: "leak-grant", createdAt: "t" },
+      escalation: { escalationId: DECISION_ID, reasonCode: "needs_human", grantId: "leak-grant", createdAt: "t" } } }),
+    proposeReconciliation: rec("proposeReconciliation", { ok: true, caseId: CASE_ID, proposalId: DECISION_ID, outcome: "reconciled_delivered", replayed: false }),
+    approveReconciliation: rec("approveReconciliation", { ok: true, caseId: CASE_ID, state: "resolved_upheld", revision: 5, decisionId: DECISION_ID, outcome: "reconciled_delivered", replayed: false }),
+    escalateReconciliation: rec("escalateReconciliation", { ok: true, caseId: CASE_ID, escalationId: DECISION_ID, replayed: false }),
     decideQuarantine: rec("decideQuarantine", { ok: true, caseId: CASE_ID, state: "resolved_upheld", revision: 4, decisionId: DECISION_ID, outcome: "confirmed_threat", replayed: false }),
     ...over.staff,
   } as unknown as SupportStaffPort;
@@ -53,7 +60,7 @@ const input = (calls: Calls, name: string) => calls.staff.find(c => c.name === n
 
 test("closed by default: every staff operation answers 503 SUPPORT_DISABLED with no session read and no port call, and the closed runtime builds nothing", async () => {
   const handlers = createSupportRuntime({});
-  for (const operation of ["staffInbox", "staffReadCase", "staffAssign", "staffTransition", "staffAddNote", "staffNotices", "staffReadRemedy", "staffAuthorizeRemedy", "staffDryRunRemedy", "staffDecideQuarantine"] as const) {
+  for (const operation of ["staffInbox", "staffReadCase", "staffAssign", "staffTransition", "staffAddNote", "staffNotices", "staffReadRemedy", "staffAuthorizeRemedy", "staffDryRunRemedy", "staffDecideQuarantine", "staffReadReconciliation", "staffProposeReconciliation", "staffApproveReconciliation", "staffEscalateReconciliation"] as const) {
     const response = await handlers[operation](post({}), P);
     assert.equal(response.status, 503, operation);
     assert.equal(await code(response), "SUPPORT_DISABLED", operation);
@@ -61,7 +68,7 @@ test("closed by default: every staff operation answers 503 SUPPORT_DISABLED with
   let touched = 0;
   const boom = async () => { touched += 1; throw new Error("db"); };
   const closed = supportHttpHandlers({ gateOpen: false, appOrigin: "", storefrontId: "vynvori", maxJsonBytes: 4096, pageSizeMax: 20, rates: {}, evidenceLimits: {} },
-    { sessions: { verify: async () => { touched += 1; return { userId: STAFF }; } }, cases: null, limiter: { consume: boom }, staff: { inbox: boom, readCase: boom, assign: boom, transition: boom, addNote: boom, notices: boom, readRemedy: boom, authorizeRemedy: boom, dryRunRemedy: boom, decideQuarantine: boom } as unknown as SupportStaffPort });
+    { sessions: { verify: async () => { touched += 1; return { userId: STAFF }; } }, cases: null, limiter: { consume: boom }, staff: { inbox: boom, readCase: boom, assign: boom, transition: boom, addNote: boom, notices: boom, readRemedy: boom, authorizeRemedy: boom, dryRunRemedy: boom, decideQuarantine: boom, readReconciliation: boom, proposeReconciliation: boom, approveReconciliation: boom, escalateReconciliation: boom } as unknown as SupportStaffPort });
   assert.equal((await closed.staffInbox(get())).status, 503);
   assert.equal((await closed.staffAssign(post({ assigneeProfileId: ASSIGNEE, expectedRevision: 1 }), P)).status, 503);
   assert.equal(touched, 0);
@@ -266,4 +273,68 @@ test("review fixes: a staff actor's grant reference never leaves, a cross-site o
     assert.equal(response.status, 409, reason);
     assert.equal((await json(response)).error.reason, reason);
   }
+});
+
+const OP = "op-1";
+test("SA10c reconciliation: read is an allow-list with no grant ids, propose and approve carry only named fields plus the session step-up, escalate needs no step-up, and the actor is never from the request", async () => {
+  const { handlers, calls } = harness({ stepUp: { current: async () => "2026-12-06T10:00:00.000Z" } });
+  const read = await handlers.staffReadReconciliation(get(), P);
+  assert.equal(read.status, 200);
+  const text = JSON.stringify(await json(read));
+  assert.doesNotMatch(text, /leak|GrantId/);
+  assert.match(text, /evidence-1/);
+  const proposal = { subjectKind: "reservation", subjectId: CASE_ID, outcome: "reconciled_delivered", operationId: OP, expectedRevision: 4 };
+  assert.equal((await handlers.staffProposeReconciliation(post(proposal), P)).status, 201);
+  assert.deepEqual([input(calls, "proposeReconciliation").stepUpAt, input(calls, "proposeReconciliation").actorProfileId, input(calls, "proposeReconciliation").commandKey], ["2026-12-06T10:00:00.000Z", STAFF, KEY]);
+  assert.equal((await handlers.staffApproveReconciliation(post({ proposalId: DECISION_ID, operationId: OP, expectedRevision: 4 }), P)).status, 201);
+  assert.equal(input(calls, "approveReconciliation").proposalId, DECISION_ID);
+  assert.equal((await handlers.staffEscalateReconciliation(post({ reasonCode: "needs_human", expectedRevision: 4 }), P)).status, 201);
+  assert.equal("stepUpAt" in input(calls, "escalateReconciliation"), false, "escalation is not a step-up command");
+  const bad = [
+    [handlers.staffProposeReconciliation, { ...proposal, outcome: "released" }], [handlers.staffProposeReconciliation, { ...proposal, subjectKind: "wallet" }], [handlers.staffProposeReconciliation, { ...proposal, evidenceRef: "x" }],
+    [handlers.staffProposeReconciliation, { ...proposal, evidenceKind: "persisted_delivered" }], [handlers.staffProposeReconciliation, { ...proposal, operationId: "bad id" }], [handlers.staffProposeReconciliation, { ...proposal, amount: 5 }],
+    [handlers.staffApproveReconciliation, { proposalId: "nope", operationId: OP, expectedRevision: 4 }], [handlers.staffApproveReconciliation, { proposalId: DECISION_ID, operationId: OP, expectedRevision: 4, outcome: "reconciled_delivered" }],
+    [handlers.staffEscalateReconciliation, { reasonCode: "Bad Code", expectedRevision: 4 }], [handlers.staffEscalateReconciliation, { reasonCode: "x", expectedRevision: 4, actorProfileId: OWNER }],
+  ] as const;
+  for (const [handler, body] of bad) assert.equal((await handler(post(body), P)).status, 400, JSON.stringify(body));
+  assert.equal(calls.staff.filter(c => /Reconciliation/.test(c.name)).length, 4);
+});
+
+test("SA10c reconciliation refusals: evidence and approver rules are 409 with their fixed reason, missing proposal or subject 404, and a hold never moves from this layer", async () => {
+  const run = async (name: "proposeReconciliation" | "approveReconciliation", code: string) => {
+    const { handlers } = harness({ staff: { [name]: async () => ({ ok: false, code }) as never } });
+    return name === "proposeReconciliation"
+      ? handlers.staffProposeReconciliation(post({ subjectKind: "reservation", subjectId: CASE_ID, outcome: "reconciled_uncharged_failure", operationId: OP, expectedRevision: 1 }), P)
+      : handlers.staffApproveReconciliation(post({ proposalId: DECISION_ID, operationId: OP, expectedRevision: 1 }), P);
+  };
+  for (const reason of ["EVIDENCE_REQUIRED", "EVIDENCE_CHANGED", "EVIDENCE_INVALID", "SAME_APPROVER", "PROPOSER_NOT_ACTIVE", "NOT_RECONCILING", "OPERATION_MISMATCH", "LEDGER_IDEMPOTENCY_CONFLICT", "ALREADY_ESCALATED"]) {
+    const response = await run("approveReconciliation", reason);
+    assert.equal(response.status, 409, reason);
+    assert.equal((await json(response)).error.reason, reason);
+  }
+  assert.equal((await run("approveReconciliation", "PROPOSAL_NOT_FOUND")).status, 404);
+  assert.equal((await run("proposeReconciliation", "SUBJECT_NOT_FOUND")).status, 404);
+  assert.equal((await run("proposeReconciliation", "DENIED")).status, 403);
+  const source = readFileSync(new URL("../src/support/support-http.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  assert.doesNotMatch(source, /vynvori_ledger|hold_settle|hold_release|@vynvori\/db\/ledger/i, "the HTTP layer names no ledger table, function or module");
+  const runtime = readFileSync(new URL("../src/server/support-runtime.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  assert.doesNotMatch(runtime, /@vynvori\/db\/ledger|vynvori_ledger/);
+  assert.match(runtime, /providerEvidence: undefined/, "no provider-outcome evidence port is wired");
+});
+
+test("SA10c: the reconciliation read refuses a cross-site or prefetch request before the session, and stale revision, closed case and a repeated escalation are fixed answers", async () => {
+  const hostile = harness();
+  for (const headers of [{ cookie: cookies(), "sec-fetch-site": "cross-site" }, { cookie: cookies(), "sec-purpose": "prefetch" }]) assert.equal((await hostile.handlers.staffReadReconciliation(get("/x", headers), P)).status, 403);
+  assert.deepEqual([hostile.calls.verify, hostile.calls.limiter.length, hostile.calls.staff.length], [0, 0, 0]);
+  const escalate = async (value: Record<string, unknown>) => {
+    const response = await harness({ staff: { escalateReconciliation: async () => value as never } }).handlers.staffEscalateReconciliation(post({ reasonCode: "needs_human", expectedRevision: 2 }), P);
+    return [response.status, await json(response)] as const;
+  };
+  const stale = await escalate({ ok: false, code: "STALE_REVISION", currentRevision: 9 });
+  assert.deepEqual([stale[0], stale[1].error.code, stale[1].error.currentRevision], [409, "SUPPORT_CONFLICT", 9]);
+  assert.deepEqual([(await escalate({ ok: false, code: "CASE_CLOSED" }))[0], (await escalate({ ok: false, code: "ALREADY_ESCALATED", escalationId: DECISION_ID }))[0]], [409, 409]);
+  assert.doesNotMatch(JSON.stringify((await escalate({ ok: false, code: "ALREADY_ESCALATED", escalationId: DECISION_ID }))[1]), new RegExp(DECISION_ID));
+  const replay = await escalate({ ok: true, caseId: CASE_ID, escalationId: DECISION_ID, replayed: true });
+  assert.equal(replay[0], 200);
+  for (const extra of [{ stepUpAt: "2026-12-06T10:00:00Z" }, { ledgerId: "x" }]) assert.equal((await harness().handlers.staffProposeReconciliation(post({ subjectKind: "reservation", subjectId: CASE_ID, outcome: "reconciled_delivered", operationId: OP, expectedRevision: 1, ...extra }), P)).status, 400);
 });

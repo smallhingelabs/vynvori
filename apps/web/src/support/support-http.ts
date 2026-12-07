@@ -1,7 +1,7 @@
 import "server-only";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { compositionCookies } from "@vynvori/commerce/composition";
-import { QuarantineReleaseOutcomeV1Schema, SupportCaseStateV1Schema, type QuarantineReleaseOutcomeV1, type SupportCaseStateV1 } from "@vynvori/contracts/support-internal";
+import { QuarantineReleaseOutcomeV1Schema, ReconciliationOutcomeV1Schema, SupportCaseStateV1Schema, type QuarantineReleaseOutcomeV1, type ReconciliationOutcomeV1, type SupportCaseStateV1 } from "@vynvori/contracts/support-internal";
 
 /**
  * M8a SA10a: the framework-independent HTTP boundary for the CUSTOMER support routes (ADR-0027 D11; plan SA10). Next route files only forward `Request` and path
@@ -113,6 +113,15 @@ export interface SupportStaffPort {
     customerConsentId: string | null; remedy: RemedyPayload; stepUpAt: string | null;
   }>): Promise<StaffOk<{ caseId: string; remedyDecisionId: string; remedyKind: string; status: string; replayed: boolean }> | StaffFailure>;
   dryRunRemedy(input: CaseActor & Readonly<{ remedyDecisionId: string; commandKey: string; stepUpAt: string | null }>): Promise<StaffOk<{ caseId: string; remedyDecisionId: string; dryRunId: string; intendedEffect: string; replayed: boolean }> | StaffFailure>;
+  readReconciliation(input: CaseActor): Promise<StaffOk<{ view: Readonly<{
+    caseId: string; state: string; revision: number; operationId: string; ownerProfileId: string;
+    proposals: readonly Readonly<{ proposalId: string; subjectKind: string; subjectId: string; outcome: string; evidenceKind: string; evidenceRef: string; createdAt: string }>[];
+    decision: Readonly<{ decisionId: string; proposalId: string; outcome: string; subjectKind: string; subjectId: string; evidenceKind: string; evidenceRef: string; createdAt: string }> | null;
+    escalation: Readonly<{ escalationId: string; reasonCode: string; createdAt: string }> | null;
+  }> }> | StaffFailure>;
+  proposeReconciliation(input: CaseActor & Readonly<{ subjectKind: "reservation" | "promo_claim"; subjectId: string; outcome: ReconciliationOutcomeV1; operationId: string; expectedRevision: number; commandKey: string; stepUpAt: string | null }>): Promise<StaffOk<{ caseId: string; proposalId: string; outcome: string; replayed: boolean }> | StaffFailure>;
+  approveReconciliation(input: CaseActor & Readonly<{ proposalId: string; operationId: string; expectedRevision: number; commandKey: string; stepUpAt: string | null }>): Promise<StaffOk<{ caseId: string; state: string; revision: number; decisionId: string; outcome: string; replayed: boolean }> | StaffFailure>;
+  escalateReconciliation(input: CaseActor & Readonly<{ reasonCode: string; expectedRevision: number; commandKey: string }>): Promise<StaffOk<{ caseId: string; escalationId: string; replayed: boolean }> | StaffFailure>;
   decideQuarantine(input: CaseActor & Readonly<{ outcome: QuarantineReleaseOutcomeV1; reasonCode: string; expectedRevision: number; commandKey: string; stepUpAt: string | null }>): Promise<StaffOk<{ caseId: string; state: string; revision: number; decisionId: string; outcome: string; replayed: boolean }> | StaffFailure>;
 }
 /** The step-up marker of the verified session (ISO time of the last fresh authentication), or null. No source exists in M1b yet, so the runtime passes none and every step-up permission is denied by the database. */
@@ -199,6 +208,8 @@ const STAFF_REFUSALS: ReadonlySet<string> = new Set([
   "ILLEGAL_TRANSITION", "NOT_REMEDY_PENDING", "NOT_REMEDIABLE_CASE", "PACKAGE_MISMATCH", "REMEDY_EXISTS", "TERMS_NOT_APPROVED", "KIND_NOT_ALLOWED", "CONSENT_REQUIRED", "NO_REMEDY",
   "NOT_QUARANTINE_CASE", "NOT_QUARANTINED", "CONFIRMED_THREAT", "ALREADY_DECIDED", "RELEASE_NOT_PERMITTED", "TEMPLATE_MISMATCH",
   "INVALID_ASSIGNEE", "ALREADY_ASSIGNED", "USE_ASSIGN", "USE_RECONCILIATION",
+  "NOT_RECONCILIATION_CASE", "NOT_RECONCILING", "OPERATION_MISMATCH", "EVIDENCE_REQUIRED", "EVIDENCE_CHANGED", "EVIDENCE_INVALID", "SAME_APPROVER", "PROPOSER_NOT_ACTIVE",
+  "LEDGER_IDEMPOTENCY_CONFLICT", "INVALID_TRANSITION", "DUPLICATE_CAUSE", "ALREADY_ESCALATED",
 ]);
 
 type Field =
@@ -382,7 +393,7 @@ export function supportHttpHandlers(config: SupportHttpConfig, deps?: SupportHtt
   function staffFail(code: string, currentRevision?: number): SupportHttpError {
     switch (code) {
       case "DENIED": return new SupportHttpError("FORBIDDEN");
-      case "NOT_FOUND": case "REMEDY_NOT_FOUND": case "ASSET_NOT_FOUND": return new SupportHttpError("NOT_FOUND");
+      case "NOT_FOUND": case "REMEDY_NOT_FOUND": case "ASSET_NOT_FOUND": case "PROPOSAL_NOT_FOUND": case "SUBJECT_NOT_FOUND": return new SupportHttpError("NOT_FOUND");
       case "INVALID_REQUEST": return new SupportHttpError("INVALID_REQUEST");
       case "IDEMPOTENCY_CONFLICT": return new SupportHttpError("IDEMPOTENCY_CONFLICT");
       case "CASE_CLOSED": return new SupportHttpError("CASE_CLOSED");
@@ -571,6 +582,54 @@ export function supportHttpHandlers(config: SupportHttpConfig, deps?: SupportHtt
       const input = typedBody(await body(request), { outcome: { kind: "string", rule: value => QuarantineReleaseOutcomeV1Schema.safeParse(value).success }, reasonCode: sRule(REASON), expectedRevision: revision });
       const result = staffOk(await port.decideQuarantine({ ...base, caseId, outcome: input.outcome as QuarantineReleaseOutcomeV1, reasonCode: input.reasonCode as string, expectedRevision: input.expectedRevision as number, commandKey, stepUpAt: await stepUpAt(session) }));
       return json({ decision: { caseId: result.caseId, state: result.state, revision: result.revision, decisionId: result.decisionId, outcome: result.outcome, replayed: result.replayed } }, result.replayed ? 200 : 201);
+    }),
+
+    /** GET /staff/cases/:caseId/reconciliation: proposals, the decision and any escalation of a hold case (needs `case:read_evidence`; audited). Grant ids are never shown. */
+    staffReadReconciliation: wrapped(async (request, params, correlationId) => {
+      const { port, base } = await staffActor(request, false, "STAFF_READ", correlationId);
+      const caseId = pathId(params, "caseId");
+      staffQuery(request, []);
+      const result = staffOk(await port.readReconciliation({ ...base, caseId }));
+      const v = result.view;
+      if (v.caseId !== caseId) throw new SupportHttpError("UNAVAILABLE");
+      return json({ reconciliation: {
+        caseId: v.caseId, state: v.state, revision: v.revision, operationId: v.operationId, ownerProfileId: v.ownerProfileId,
+        proposals: v.proposals.map(p => ({ proposalId: p.proposalId, subjectKind: p.subjectKind, subjectId: p.subjectId, outcome: p.outcome, evidenceKind: p.evidenceKind, evidenceRef: p.evidenceRef, createdAt: p.createdAt })),
+        decision: v.decision === null ? null : { decisionId: v.decision.decisionId, proposalId: v.decision.proposalId, outcome: v.decision.outcome, subjectKind: v.decision.subjectKind, subjectId: v.decision.subjectId, evidenceKind: v.decision.evidenceKind, evidenceRef: v.decision.evidenceRef, createdAt: v.decision.createdAt },
+        escalation: v.escalation === null ? null : { escalationId: v.escalation.escalationId, reasonCode: v.escalation.reasonCode, createdAt: v.escalation.createdAt },
+      } });
+    }),
+    /**
+     * POST /staff/cases/:caseId/reconciliation/propose `{ subjectKind, subjectId, outcome, operationId, expectedRevision }`: staff A proposes how to resolve the hold. Moves nothing. The outcome is only one of the two
+     * authoritative ones; the evidence is read by the library from the provider-outcome port, never from this request. No such port is wired yet (it needs a ledger composition the founder has not decided), so
+     * the database answers EVIDENCE_REQUIRED and the hold stays; step-up is also absent, which the database denies first.
+     */
+    staffProposeReconciliation: wrapped(async (request, params, correlationId) => {
+      const { port, session, base } = await staffActor(request, true, "STAFF_WRITE", correlationId);
+      const caseId = pathId(params, "caseId"), commandKey = idempotencyKey(request);
+      const input = typedBody(await body(request), {
+        subjectKind: sRule(/^(reservation|promo_claim)$/), subjectId: { kind: "string", rule: uuidRule }, outcome: { kind: "string", rule: value => ReconciliationOutcomeV1Schema.safeParse(value).success },
+        operationId: sRule(/^[A-Za-z0-9._:-]{1,128}$/), expectedRevision: revision,
+      });
+      const result = staffOk(await port.proposeReconciliation({ ...base, caseId, subjectKind: input.subjectKind as "reservation" | "promo_claim", subjectId: input.subjectId as string, outcome: input.outcome as ReconciliationOutcomeV1,
+        operationId: input.operationId as string, expectedRevision: input.expectedRevision as number, commandKey, stepUpAt: await stepUpAt(session) }));
+      return json({ proposal: { caseId: result.caseId, proposalId: result.proposalId, outcome: result.outcome, replayed: result.replayed } }, result.replayed ? 200 : 201);
+    }),
+    /** POST /staff/cases/:caseId/reconciliation/approve `{ proposalId, operationId, expectedRevision }`: staff B approves a proposal made by someone else. B names only the proposal; the outcome and amounts come from the proposal and the ledger. */
+    staffApproveReconciliation: wrapped(async (request, params, correlationId) => {
+      const { port, session, base } = await staffActor(request, true, "STAFF_WRITE", correlationId);
+      const caseId = pathId(params, "caseId"), commandKey = idempotencyKey(request);
+      const input = typedBody(await body(request), { proposalId: { kind: "string", rule: uuidRule }, operationId: sRule(/^[A-Za-z0-9._:-]{1,128}$/), expectedRevision: revision });
+      const result = staffOk(await port.approveReconciliation({ ...base, caseId, proposalId: input.proposalId as string, operationId: input.operationId as string, expectedRevision: input.expectedRevision as number, commandKey, stepUpAt: await stepUpAt(session) }));
+      return json({ decision: { caseId: result.caseId, state: result.state, revision: result.revision, decisionId: result.decisionId, outcome: result.outcome, replayed: result.replayed } }, result.replayed ? 200 : 201);
+    }),
+    /** POST /staff/cases/:caseId/reconciliation/escalate `{ reasonCode, expectedRevision }`: records that a human must look. Changes no state and moves nothing; the hold stays held. */
+    staffEscalateReconciliation: wrapped(async (request, params, correlationId) => {
+      const { port, base } = await staffActor(request, true, "STAFF_WRITE", correlationId);
+      const caseId = pathId(params, "caseId"), commandKey = idempotencyKey(request);
+      const input = typedBody(await body(request), { reasonCode: sRule(REASON), expectedRevision: revision });
+      const result = staffOk(await port.escalateReconciliation({ ...base, caseId, reasonCode: input.reasonCode as string, expectedRevision: input.expectedRevision as number, commandKey }));
+      return json({ escalation: { caseId: result.caseId, escalationId: result.escalationId, replayed: result.replayed } }, result.replayed ? 200 : 201);
     }),
   });
 }
