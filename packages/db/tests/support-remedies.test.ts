@@ -144,10 +144,11 @@ test("pure (0009): additive, no grant, no new table or function, one constraint 
   assert.ok(!/\b(?:REVOKE|GRANT)\b/i.test(code), "privileges are those of 0007: CREATE OR REPLACE keeps owner and ACL");
 });
 
-test("pure (0009): the plan lists 0009 last, after 0008, with the pinned digest", () => {
+test("pure (0009): the plan lists 0009 after 0008, with the pinned digest", () => {
   const plan = JSON.parse(read("../support-migrations/plan.json")) as { migrations: { file: string; sha256: string }[] };
   const files = plan.migrations.map(m => m.file);
-  assert.equal(files[files.length - 1], "0009_remedies_hardening.sql");
+  assert.equal(files[files.length - 2], "0009_remedies_hardening.sql", "0010 (SA10a rate limits) is the only later file");
+  assert.equal(files[files.length - 1], "0010_rate_limits.sql");
   assert.ok(files.indexOf("0008_quarantine_releases.sql") < files.indexOf("0009_remedies_hardening.sql"));
 });
 
@@ -692,7 +693,7 @@ test("SA8 remedy authority and dry runs under support 0007 with dedicated non-su
 
     await t.test("rollback with data: refuses while remedy rows exist and while a later migration is applied; nothing is dropped and the rule stays", async () => {
       await assert.rejects(admin.query(ROLLBACK()), /later support migration is applied/);
-      await admin.query(read("../support-migrations/rollback/0009_remedies_hardening.down.sql") + "\n" + read("../support-migrations/rollback/0008_quarantine_releases.down.sql"));
+      await admin.query(read("../support-migrations/rollback/0010_rate_limits.down.sql") + "\n" + read("../support-migrations/rollback/0009_remedies_hardening.down.sql") + "\n" + read("../support-migrations/rollback/0008_quarantine_releases.down.sql"));
       await assert.rejects(admin.query(ROLLBACK()), /remedy records exist/);
       assert.ok((await admin.query("SELECT count(*)::int n FROM vynvori_support.remedy_decisions")).rows[0].n > 0, "rows survived the refused rollback");
       assert.equal((await admin.query("SELECT count(*)::int n FROM vynvori_support_migrations.applied WHERE file = '0007_remedies.sql'")).rows[0].n, 1, "the journal row stays");
@@ -712,7 +713,7 @@ test("SA8 rollback of an empty 0007 restores the 0003 transition, removes every 
   try {
     const definition = async () => (await admin.query("SELECT pg_get_functiondef('vynvori_support.support_case_transition(uuid,uuid,text,text,integer,text,text,text)'::regprocedure) AS d")).rows[0].d as string;
     assert.match(await definition(), /USE_RECONCILIATION/);
-    await admin.query(read("../support-migrations/rollback/0009_remedies_hardening.down.sql") + "\n" + read("../support-migrations/rollback/0008_quarantine_releases.down.sql"));
+    await admin.query(read("../support-migrations/rollback/0010_rate_limits.down.sql") + "\n" + read("../support-migrations/rollback/0009_remedies_hardening.down.sql") + "\n" + read("../support-migrations/rollback/0008_quarantine_releases.down.sql"));
     await admin.query(ROLLBACK());
     assert.doesNotMatch(await definition(), /USE_RECONCILIATION/, "the 0003 body is back");
     const left = (await admin.query(`SELECT (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND p.proname LIKE 'support_remedy_%')::int f,
@@ -744,6 +745,7 @@ test("SA8 hardening rollback of 0009 restores the 0007 constraint and function b
     assert.match(await def(termsDecide), /pg_advisory_xact_lock\(742110, 8\)/);
     const journal = async (file: string) => (await admin.query("SELECT count(*)::int n FROM vynvori_support_migrations.applied WHERE file = $1", [file])).rows[0].n as number;
     assert.equal(await journal("0009_remedies_hardening.sql"), 1);
+    await admin.query(read("../support-migrations/rollback/0010_rate_limits.down.sql")); // 0010 sits above 0009
     await admin.query(DOWN9());
     assert.doesNotMatch(await constraint(), /9007199254740991/, "the 0007 bound is back");
     assert.doesNotMatch(await def(staffGet), /LIMIT 1000/);

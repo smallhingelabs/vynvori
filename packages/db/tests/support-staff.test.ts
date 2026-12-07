@@ -28,7 +28,7 @@ const rollbackSql = () => readFileSync(here("../support-migrations/rollback/0002
 const rollback3Sql = () => readFileSync(here("../support-migrations/rollback/0003_cases.down.sql"), "utf8"); // 0003 sits above 0002: it is rolled back first
 const rollback5Sql = () => readFileSync(here("../support-migrations/rollback/0005_notifications.down.sql"), "utf8"); // 0005 (SA5) sits above 0003: it goes before that
 const rollback4Sql = () => readFileSync(here("../support-migrations/rollback/0004_policy_versions.down.sql"), "utf8"); // 0004 sits above 0003: it goes before it
-const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0009_remedies_hardening.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0007_remedies.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0006_reconciliation.down.sql"), "utf8"); // 0008 and 0006 (SA7, rolled back right after it) sit above 0003: it goes before it
+const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0010_rate_limits.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0009_remedies_hardening.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0007_remedies.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0006_reconciliation.down.sql"), "utf8"); // 0008 and 0006 (SA7, rolled back right after it) sit above 0003: it goes before it
 const stripSqlComments = (sql: string) => sql.split("\n").filter(line => !line.trim().startsWith("--")).join("\n");
 const SYNTHETIC_ISSUER = "https://synthetic.invalid";
 const MAX_POOL_CONNECTIONS = 5;
@@ -111,7 +111,7 @@ test("pure: the migration grants nothing, creates no role, seeds no row and keep
 });
 
 test("pure: the plan pins 0002 by SHA-256 and the runner accepts it", () => {
-  assert.deepEqual(supportMigrationPlan().migrations.map(migration => migration.file), ["0001_support_schema.sql", "0002_staff_grants.sql", "0003_cases.sql", "0004_policy_versions.sql", "0005_notifications.sql", "0006_reconciliation.sql", "0007_remedies.sql", "0008_quarantine_releases.sql", "0009_remedies_hardening.sql"]);
+  assert.deepEqual(supportMigrationPlan().migrations.map(migration => migration.file), ["0001_support_schema.sql", "0002_staff_grants.sql", "0003_cases.sql", "0004_policy_versions.sql", "0005_notifications.sql", "0006_reconciliation.sql", "0007_remedies.sql", "0008_quarantine_releases.sql", "0009_remedies_hardening.sql", "0010_rate_limits.sql"]);
 });
 
 test("pure: step-up age comes only from a positive whole number; anything else is unset (which denies)", () => {
@@ -204,11 +204,11 @@ test("pure: nothing under apps/ or packages/commerce imports the staff module, a
       const path = join(directory, name), info = statSync(path);
       if (info.isDirectory()) { walk(path); continue; }
       if (!/\.(ts|tsx|mjs|js)$/.test(name) || /\.test\.|[\\/]tests[\\/]/.test(path)) continue;
-      if (/@vynvori\/db\/support/.test(readFileSync(path, "utf8"))) offenders.push(path);
+      if (/@vynvori\/db\/support/.test(readFileSync(path, "utf8")) && !/[\\/]apps[\\/]web[\\/]src[\\/]server[\\/]support-runtime\.ts$/.test(path)) offenders.push(path); // SA10: the one gated composition root
     }
   };
   for (const root of roots) walk(root);
-  assert.deepEqual(offenders, [], "no runtime module imports @vynvori/db/support* until a gated route step does");
+  assert.deepEqual(offenders, [], "no runtime module imports @vynvori/db/support* except the SA10 gated composition root (apps/web/src/server/support-runtime.ts)");
   const source = readFileSync(here("../src/support-staff.ts"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").split("\n").filter(line => !line.trim().startsWith("//")).join("\n");
   assert.ok(!/staff_grant_issue|staff_grant_revoke|INSERT\s+INTO|UPDATE\s+vynvori|DELETE\s+FROM/i.test(source), "the library cannot create, change or delete a grant");
   assert.ok(!/setInterval|setTimeout|from "(openai|@anthropic-ai|stripe|@medusajs)/.test(source), "no timers, no provider clients");
@@ -308,9 +308,9 @@ test("0002 staff grants: journal, empty tables, definer set, catalogue equals th
       assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support'")).rows[0].n, 0, "no function is left behind");
       await assert.rejects(client.query(rollbackSql()), sqlMessage(/is not applied/), "a second rollback refuses");
       const result = await applySupportMigrations(client, { database: databaseFor("staff"), role: "synthetic", planSha256: supportMigrationPlan().digest });
-      assert.equal(result.applied, 8);
-      assert.equal((await client.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 9);
-      assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND prosecdef")).rows[0].n, 36, "three staff definers, ten case definers, three policy definers, seven notice definers (six commands and the case-event trigger), the five reconciliation definers, the seven remedy definers and the quarantine decision command");
+      assert.equal(result.applied, 9);
+      assert.equal((await client.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 10);
+      assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_support' AND prosecdef")).rows[0].n, 38, "two rate-limit commands, three staff definers, ten case definers, three policy definers, seven notice definers (six commands and the case-event trigger), the five reconciliation definers, the seven remedy definers and the quarantine decision command");
     });
   } finally { await client.end().catch(() => undefined); await dropSupport("staff").catch(() => undefined); }
 });
