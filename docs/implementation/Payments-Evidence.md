@@ -1,6 +1,6 @@
 # Payments (ADR-0029): evidence record (step P8)
 
-**Prepared 2026-12-06** against `main` @ `3d8a871` (after #181), plus open PR #190 (P5b-3). Architecture is in [ADR-0029](ADR-0029-Payment-Tenders-Stripe-and-Ctokens.md) and the plan in [Payments-Plan.md](Payments-Plan.md). Founder-only steps are in [Payments-Sandbox-Checklists.md](Payments-Sandbox-Checklists.md), and the TCM patch inputs are in [TCM-Patch-Briefs.md](TCM-Patch-Briefs.md).
+**Prepared 2026-12-06**, updated 2026-12-07 against `main` @ `a18aade` (after #190). Architecture is in [ADR-0029](ADR-0029-Payment-Tenders-Stripe-and-Ctokens.md) and the plan in [Payments-Plan.md](Payments-Plan.md). Founder-only steps are in [Payments-Sandbox-Checklists.md](Payments-Sandbox-Checklists.md), and the TCM patch inputs are in [TCM-Patch-Briefs.md](TCM-Patch-Briefs.md).
 
 This record approves nothing and changes no flag. It does not edit the acceptance matrix: section 5 lists **proposed** ACC effects, and the founder decides them.
 
@@ -23,8 +23,8 @@ P7 (buying ctokens) is **not built**. It waits on TCM patch TP-2, so every row t
 | P5a | Tender choice, server half | #163 | 2026-12-06 16:26Z (`833413e`) | 12/12 green ([db-integration](https://github.com/smallhingelabs/vynvori/actions/runs/47670894727/job/146149546291): `# pass 1291`, `Payments tender facts recorded: 6`) |
 | P6 | Reconciliation pass and operator refund | #172 | 2026-12-06 18:33Z (`41bc371`) | 12/12 green ([db-integration](https://github.com/smallhingelabs/vynvori/actions/runs/47684734669/job/146193763422): `# pass 1384`, `Payments reconcile facts recorded: 7`) |
 | P5b-1 | Checkout payment states (UI) | #174 | 2026-12-06 19:23Z (`ea21913`) | 12/12 green ([db-integration](https://github.com/smallhingelabs/vynvori/actions/runs/47690436179/job/146211765108): `# pass 1404`) |
-| P5b-2 | Card form (Stripe.js 10.5.0, CSP for three Stripe hosts, test mode only) | #181 | 2026-12-06 20:01Z (`263c87c`) | 11 of 12 green. `security` was red from `main`'s `commerce-delivery.test.ts` (#183, fixed by M4's #184, which was still open when this was written). [db-integration](https://github.com/smallhingelabs/vynvori/actions/runs/47693895479/job/146222502195): `# pass 1419`, `# fail 0` |
-| P5b-3 | Resolve "checking" from the order the cart became | #190 | open, assigned to the founder | `PENDING` |
+| P5b-2 | Card form (Stripe.js 10.5.0, CSP for three Stripe hosts, test mode only) | #181 | 2026-12-06 20:01Z (`263c87c`) | 11 of 12 green. `security` was red from `main`'s `commerce-delivery.test.ts` (#183, fixed by M4's #184). [db-integration](https://github.com/smallhingelabs/vynvori/actions/runs/47693895479/job/146222502195): `# pass 1419`, `# fail 0` |
+| P5b-3 | Resolve "checking" from the order the cart became | #190 | 2026-12-07 05:38Z (`df227a8`) | 11 of 12 green. `security` was red only from `main`'s `commerce-delivery.test.ts` (fixed by #184). `db-integration` was green after one re-run: its first run hit a `support-staff.test.ts` flake (1 run in 1,024), since fixed by #191 |
 | P7 | Buy ctokens (headless, embedded relics Checkout) | none | **not built** | `BLOCKED (TP-2)` |
 | P8 | This record, the checklists, the TCM patch briefs | this PR | open | docs only |
 | P8 suite | Payments acceptance suite, harness section 13 (Root grant 2026-12-06 22:52Z) | next PR, after this one | not opened | `PENDING` until its `db-integration` job runs |
