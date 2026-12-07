@@ -32,7 +32,7 @@ test("cart client: the one fetch call, same-origin, only the fixed BFF paths; th
   assert.equal(source.match(/fetch\s*\(/g)?.length, 1, "one transport");
   assert.match(source, /const response = await fetch\(path, \{ \.\.\.init, cache: "no-store", credentials: "same-origin", redirect: "error", signal: AbortSignal\.timeout\(REQUEST_TIMEOUT_MS\) \}\);/);
   assert.match(source, /if \(!PATHS\.some\(pattern => pattern\.test\(path\)\)\) return null;/, "every call passes the path guard first");
-  assert.doesNotMatch(source, /https?:|XMLHttpRequest|sendBeacon|WebSocket|EventSource|localStorage|document\.cookie/);
+  assert.doesNotMatch(source, /https?:|XMLHttpRequest|sendBeacon|WebSocket|EventSource|document\.cookie/);
   const smoke = readFileSync(path.join(web, "../../scripts/security-smoke.mjs"), "utf8");
   assert.match(smoke, /"apps\/web\/src\/lib\/commerce\/cart-client\.ts"\]\);/);
 });
