@@ -12,6 +12,7 @@
     { "file": "0006_reconciliation.sql", "sha256": "d4a06bf9de59aa732f75e2b346efa5530191a74ed5afb318b4fa420896072f12" },
     { "file": "0007_remedies.sql", "sha256": "3f260a40ace63e4c470ef30a31fa5c62da03f6557cef8a691430566e4a7c3a45" },
     { "file": "0008_quarantine_releases.sql", "sha256": "5f724526aa90752cb3dc2af1c231f10c8ec2558c40b6b878617ae0dbba4dd7fc" },
-    { "file": "0009_remedies_hardening.sql", "sha256": "ad1e1b8dcfb56613df6e60122610c14f16f75dcb8381a0b4089d088a035fa2f9" }
+    { "file": "0009_remedies_hardening.sql", "sha256": "ad1e1b8dcfb56613df6e60122610c14f16f75dcb8381a0b4089d088a035fa2f9" },
+    { "file": "0010_rate_limits.sql", "sha256": "192a36afe92b6333eb3d9da23d26378719b2aa7efcc16420e9d45fb26cd6d1cb" }
   ]
 }

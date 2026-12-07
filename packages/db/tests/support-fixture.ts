@@ -3,7 +3,7 @@ import { Client, Pool } from "pg";
 import { applySupportMigrations, supportMigrationPlan, SUPPORT_TEST_DATABASE } from "../src/support-migrations";
 
 /** Fixture allow-list (ADR-0027 D15). Later support steps append their file's name here. */
-export const SUPPORT_TEST_NAMES = ["migrations", "fixture", "staff", "cases", "concurrency", "policy", "notifications", "quarantine", "reconciliation", "remedies", "monitors"] as const;
+export const SUPPORT_TEST_NAMES = ["migrations", "fixture", "staff", "cases", "concurrency", "policy", "notifications", "quarantine", "reconciliation", "remedies", "monitors", "rate"] as const;
 export type SupportTestName = (typeof SUPPORT_TEST_NAMES)[number];
 export const databaseFor = (name: SupportTestName) => `vynvori_m8a_${name}_test`;
 

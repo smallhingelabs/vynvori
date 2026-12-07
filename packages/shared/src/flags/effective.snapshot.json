@@ -22,7 +22,8 @@
         "composition.uploads": "out_of_scope",
         "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
-        "payments.ctokens_purchase": "out_of_scope"
+        "payments.ctokens_purchase": "out_of_scope",
+        "support.routes": "out_of_scope"
       },
       "ci": {
         "identity.central_sso": "out_of_scope",
@@ -43,7 +44,8 @@
         "composition.uploads": "out_of_scope",
         "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
-        "payments.ctokens_purchase": "out_of_scope"
+        "payments.ctokens_purchase": "out_of_scope",
+        "support.routes": "out_of_scope"
       },
       "preview": {
         "identity.central_sso": "not_activated",
@@ -64,7 +66,8 @@
         "composition.uploads": "not_activated",
         "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
-        "payments.ctokens_purchase": "out_of_scope"
+        "payments.ctokens_purchase": "out_of_scope",
+        "support.routes": "out_of_scope"
       },
       "production": {
         "identity.central_sso": "out_of_scope",
@@ -85,7 +88,8 @@
         "composition.uploads": "out_of_scope",
         "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
-        "payments.ctokens_purchase": "out_of_scope"
+        "payments.ctokens_purchase": "out_of_scope",
+        "support.routes": "out_of_scope"
       }
     },
     "memeskins": {
@@ -108,7 +112,8 @@
         "composition.uploads": "out_of_scope",
         "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
-        "payments.ctokens_purchase": "out_of_scope"
+        "payments.ctokens_purchase": "out_of_scope",
+        "support.routes": "out_of_scope"
       },
       "ci": {
         "identity.central_sso": "out_of_scope",
@@ -129,7 +134,8 @@
         "composition.uploads": "out_of_scope",
         "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
-        "payments.ctokens_purchase": "out_of_scope"
+        "payments.ctokens_purchase": "out_of_scope",
+        "support.routes": "out_of_scope"
       },
       "preview": {
         "identity.central_sso": "out_of_scope",
@@ -150,7 +156,8 @@
         "composition.uploads": "out_of_scope",
         "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
-        "payments.ctokens_purchase": "out_of_scope"
+        "payments.ctokens_purchase": "out_of_scope",
+        "support.routes": "out_of_scope"
       },
       "production": {
         "identity.central_sso": "out_of_scope",
@@ -171,7 +178,8 @@
         "composition.uploads": "out_of_scope",
         "commerce.sandbox": "out_of_scope",
         "payments.ctokens_live": "out_of_scope",
-        "payments.ctokens_purchase": "out_of_scope"
+        "payments.ctokens_purchase": "out_of_scope",
+        "support.routes": "out_of_scope"
       }
     }
   }

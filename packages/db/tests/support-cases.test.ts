@@ -27,7 +27,7 @@ const migrationSql = () => readFileSync(here("../support-migrations/0003_cases.s
 const rollbackSql = () => readFileSync(here("../support-migrations/rollback/0003_cases.down.sql"), "utf8");
 const rollback5Sql = () => readFileSync(here("../support-migrations/rollback/0005_notifications.down.sql"), "utf8");
 const rollback4Sql = () => readFileSync(here("../support-migrations/rollback/0004_policy_versions.down.sql"), "utf8"); // 0004 sits above 0003: it goes first
-const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0009_remedies_hardening.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0007_remedies.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0006_reconciliation.down.sql"), "utf8"); // 0008 (SA9) and 0006 (SA7, rolled back right after it) sit above 0003: it goes first
+const rollback8Sql = () => readFileSync(here("../support-migrations/rollback/0010_rate_limits.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0009_remedies_hardening.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0008_quarantine_releases.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0007_remedies.down.sql"), "utf8") + "\n" + readFileSync(here("../support-migrations/rollback/0006_reconciliation.down.sql"), "utf8"); // 0008 (SA9) and 0006 (SA7, rolled back right after it) sit above 0003: it goes first
 const strip = (sql: string) => sql.split("\n").filter(line => !line.trim().startsWith("--")).join("\n");
 const STATES = SupportCaseStateV1Schema.options, KINDS = SupportCaseKindV1Schema.options;
 
@@ -124,11 +124,11 @@ test("pure: nothing under apps/ or packages/commerce imports the case module", (
       const path = join(directory, name), info = statSync(path);
       if (info.isDirectory()) { walk(path); continue; }
       if (!/\.(ts|tsx|mjs|js)$/.test(name) || /\.test\.|[\\/]tests[\\/]/.test(path)) continue;
-      if (/@vynvori\/db\/support/.test(readFileSync(path, "utf8"))) offenders.push(path);
+      if (/@vynvori\/db\/support/.test(readFileSync(path, "utf8")) && !/[\\/]apps[\\/]web[\\/]src[\\/]server[\\/]support-runtime\.ts$/.test(path)) offenders.push(path); // SA10: the one gated composition root
     }
   };
   for (const root of roots) walk(root);
-  assert.deepEqual(offenders, [], "no runtime module imports @vynvori/db/support* until a gated route step does");
+  assert.deepEqual(offenders, [], "no runtime module imports @vynvori/db/support* except the SA10 gated composition root (apps/web/src/server/support-runtime.ts)");
 });
 
 // ---- pure: library behaviour without a database ------------------------------------------------------------------------------------
@@ -273,8 +273,8 @@ test("0003 cases: journal, five empty tables, ten definers, privileges and rollb
       assert.ok((await admin.query("SELECT to_regclass('vynvori_support.staff_grants') AS t")).rows[0].t !== null, "the staff tables remain");
       await assert.rejects(admin.query(rollbackSql()), sqlMessage(/is not applied/), "a second rollback refuses");
       const result = await applySupportMigrations(admin, { database: databaseFor("cases"), role: "synthetic", planSha256: supportMigrationPlan().digest });
-      assert.equal(result.applied, 7, "0003, 0004, 0005, 0006, 0007, 0008 and 0009 apply again");
-      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 9);
+      assert.equal(result.applied, 8, "0003, 0004, 0005, 0006, 0007, 0008, 0009 and 0010 apply again");
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_support_migrations.applied")).rows[0].n, 10);
       for (const table of CASE_TABLES) assert.equal((await admin.query(`SELECT count(*)::int AS n FROM vynvori_support.${table}`)).rows[0].n, 0);
     });
   } finally { await admin.end().catch(() => undefined); await dropSupport("cases").catch(() => undefined); }

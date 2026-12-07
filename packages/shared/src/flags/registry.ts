@@ -36,6 +36,8 @@ export const FLAG_KEYS = [
   // Payments P0 (ADR-0029): the two ctokens flags, appended after the F4 switches. Both are closed with no scope and no activation.
   "payments.ctokens_live",
   "payments.ctokens_purchase",
+  // M8a SA10 (ADR-0027 D11): the closed support routes (customer cases now, staff routes next). Appended; closed, with no approved scope.
+  "support.routes",
 ] as const;
 export type FlagKey = (typeof FLAG_KEYS)[number];
 export type RegisteredFlag = FlagDefinition<FlagKey>;
@@ -167,6 +169,15 @@ const definitions: Record<FlagKey, RegisteredFlag> = {
     description: "Buying ctokens on a storefront through relics' embedded Checkout. Opens only after TCM patch TP-2 is done (ADR-0029 D8).",
     brands: [], deployments: [], requires: NO_REQUIREMENTS,
     evidence: ["ACC-25"], reviewBy: REVIEW_BY,
+  },
+  // M8a SA10 (founder-delegated Root grant 2026-12-06 20:36Z). ADR-0027 D11 first named an environment gate key (M8A_SUPPORT_ROUTES); ADR-0028 lets
+  // environment only close a flag, so the gate is this flag instead. No brand or deployment is approved, so it cannot open anywhere, and the routes
+  // additionally need the staging identity canary and every M8A_LIMIT_* value they use.
+  "support.routes": {
+    kind: "launch-gate", risk: "legal", owner: "M8a",
+    description: "Support case routes (customer, later staff) under /api/v1/support. Needs the staging identity canary and the M8A_LIMIT_* values; never open in production.",
+    brands: [], deployments: [], requires: { flags: ["identity.central_sso"], config: [] },
+    evidence: ["ACC-22"], reviewBy: REVIEW_BY,
   },
 };
 
