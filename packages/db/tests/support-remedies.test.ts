@@ -258,11 +258,11 @@ test("pure: the dry-run executor has exactly one method, no execute exists anywh
       if (name === "node_modules" || name === ".next") continue;
       const path = join(dir, name), info = statSync(path);
       if (info.isDirectory()) walk(path);
-      else if (/\.(ts|tsx|mjs|js)$/.test(name) && /support-remedies|remedy-dry-run/.test(readFileSync(path, "utf8"))) offenders.push(path);
+      else if (/\.(ts|tsx|mjs|js)$/.test(name) && /support-remedies|remedy-dry-run/.test(readFileSync(path, "utf8")) && !/[\\/]apps[\\/]web[\\/]src[\\/]server[\\/]support-runtime\.ts$/.test(path)) offenders.push(path);
     }
   };
   walk(appsRoot);
-  assert.deepEqual(offenders, [], "no app imports the remedy library yet (SA10 adds the gated routes)");
+  assert.deepEqual(offenders, [], "only the reviewed SA10 runtime (support-runtime.ts) imports the remedy library; dry-run executor and live execution stay absent");
 });
 
 test("pure: linked idempotency keys come from the one decision id; classification never retries and sends unknown to a human (fakes only)", async () => {

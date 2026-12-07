@@ -1,7 +1,10 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import { addCustomerEvidence, getCustomerCase, listCustomerCases, openCustomerCase, parseCaseEvidenceLimits } from "@vynvori/db/support-cases";
-import { listCustomerNotices, type BrandNoticeMap } from "@vynvori/db/support-notifications";
+import { addCustomerEvidence, addStaffEvidence, assignCase, getCaseForStaff, getCustomerCase, listCasesForStaff, listCustomerCases, openCustomerCase, parseCaseEvidenceLimits, transitionCase } from "@vynvori/db/support-cases";
+import { decideQuarantine } from "@vynvori/db/support-quarantine";
+import { authorizeRemedy, dryRunRemedy, readRemedyForStaff } from "@vynvori/db/support-remedies";
+import { parseStaffStepUpMaxAge } from "@vynvori/db/support-staff";
+import { getNoticeLogForStaff, listCustomerNotices, type BrandNoticeMap } from "@vynvori/db/support-notifications";
 import { consumeSupportRate } from "@vynvori/db/support-rate";
 import { assertNoRetiredOpeners, contextFromEnv, defaultFlagDeps, type FlagDeps, isOpen } from "@vynvori/shared/flags";
 import { activeBrand, BRANDS } from "../brands";
@@ -34,7 +37,7 @@ function wholeNumber(env: Env, key: string, ceiling: number): number | undefined
 /** `M8A_LIMIT_RATE_<OPERATION>_WINDOW_SECONDS` and `_MAX`: both must be set and valid, else that operation has no policy and its routes answer NOT_CONFIGURED. */
 export function parseSupportRates(env: Env): Partial<Record<SupportRateOperation, RatePolicy>> {
   const out: Partial<Record<SupportRateOperation, RatePolicy>> = {};
-  for (const operation of ["CASE_OPEN", "CASE_READ"] as const) {
+  for (const operation of ["CASE_OPEN", "CASE_READ", "STAFF_READ", "STAFF_WRITE"] as const) {
     const windowSeconds = wholeNumber(env, `M8A_LIMIT_RATE_${operation}_WINDOW_SECONDS`, RATE_WINDOW_CEILING), max = wholeNumber(env, `M8A_LIMIT_RATE_${operation}_MAX`, RATE_MAX_CEILING);
     if (windowSeconds !== undefined && max !== undefined) out[operation] = Object.freeze({ windowSeconds, max });
   }
@@ -62,7 +65,7 @@ export function createSupportRuntime(env: Env, flags: FlagDeps = defaultFlagDeps
   if (!gateOpen) return supportHttpHandlers(config);
   const identity = getIdentityRuntime();
   if (!identity.enabled || !identity.sessions || !identity.pool) throw new Error("Support requires the identity runtime");
-  const sessions = identity.sessions, pool = identity.pool, brands = noticeBrands();
+  const sessions = identity.sessions, pool = identity.pool, brands = noticeBrands(), stepUpMaxAgeSeconds = parseStaffStepUpMaxAge(env);
   const deps: SupportHttpDeps = {
     sessions: { async verify(secret) { return { userId: (await sessions.verify(secret)).userId }; } },
     cases: {
@@ -73,6 +76,21 @@ export function createSupportRuntime(env: Env, flags: FlagDeps = defaultFlagDeps
       listNotices: (owner, page) => listCustomerNotices(pool, owner, page, brands),
     },
     limiter: { consume: input => consumeSupportRate(pool, input) },
+    // SA10b: every staff command carries the verified session profile as the actor and the database decides (grant, storefront, step-up, self-dealing), writing its own audit row.
+    // The step-up window is the founder's value (unset: every step-up permission is denied). No step-up marker source exists in M1b yet, so none is wired: `stepUp` is absent and
+    // every step-up command is sent with `stepUpAt: null`, which the database denies.
+    staff: {
+      inbox: input => listCasesForStaff(pool, input),
+      readCase: input => getCaseForStaff(pool, input),
+      assign: input => assignCase(pool, input),
+      transition: input => transitionCase(pool, input),
+      addNote: (input, limits) => addStaffEvidence(pool, input, limits),
+      notices: input => getNoticeLogForStaff(pool, input),
+      readRemedy: input => readRemedyForStaff(pool, input),
+      authorizeRemedy: input => authorizeRemedy(pool, input, { stepUpMaxAgeSeconds }),
+      dryRunRemedy: input => dryRunRemedy(pool, input, { stepUpMaxAgeSeconds }),
+      decideQuarantine: input => decideQuarantine(pool, input, { stepUpMaxAgeSeconds }),
+    },
   };
   return supportHttpHandlers(config, deps);
 }
@@ -82,7 +100,9 @@ export type SupportOperation = keyof ReturnType<typeof createSupportRuntime>;
 export async function invokeSupportRoute(operation: SupportOperation, request: Request, params: Record<string, string> = {}): Promise<Response> {
   try { return await (current ??= createSupportRuntime(process.env))[operation](request, params); }
   catch {
-    return Response.json({ error: { code: "SUPPORT_UNAVAILABLE", message: "Support is temporarily unavailable.", retryable: true, correlationId: randomUUID() } },
+    const correlationId = randomUUID();
+    console.error(JSON.stringify({ event: "support_route_unavailable", correlationId }));
+    return Response.json({ error: { code: "SUPPORT_UNAVAILABLE", message: "Support is temporarily unavailable.", retryable: true, correlationId } },
       { status: 503, headers: { "cache-control": "private, no-store, max-age=0", pragma: "no-cache", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff", vary: "Cookie" } });
   }
 }
