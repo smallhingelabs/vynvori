@@ -125,7 +125,7 @@ export interface SupportStaffPort {
   approveReconciliation(input: CaseActor & Readonly<{ proposalId: string; operationId: string; expectedRevision: number; commandKey: string; stepUpAt: string | null }>): Promise<StaffOk<{ caseId: string; state: string; revision: number; decisionId: string; outcome: string; replayed: boolean }> | StaffFailure>;
   escalateReconciliation(input: CaseActor & Readonly<{ reasonCode: string; expectedRevision: number; commandKey: string }>): Promise<StaffOk<{ caseId: string; escalationId: string; replayed: boolean }> | StaffFailure>;
   /** SA10d: held reservations of this storefront's open hold cases, older than the caller's cut-off. Absent unless the ledger finder (its own database role) is wired. */
-  overview?(input: Actor & Readonly<{ olderThan: Date }>): Promise<StaffOk<{ overview: Readonly<{ held: readonly Readonly<{ reservationId: string; operationId: string }>[]; truncated: boolean }> }> | StaffFailure>;
+  overview?(input: Actor & Readonly<{ olderThan: string }>): Promise<StaffOk<{ overview: Readonly<{ held: readonly Readonly<{ reservationId: string; operationId: string }>[]; truncated: boolean }> }> | StaffFailure>;
   /** SA10d: vendor-cost lines of the case's operation; the database allows only `billing:view_vendor_cost` first. Absent unless the cost reader (its own database role) is wired. */
   vendorCost?(input: CaseActor): Promise<StaffOk<{ lines: readonly Readonly<{ evidenceKind: string; evidenceRef: string; amountUsdMicros: number | null; recordedAt: string }>[] }> | StaffFailure>;
   decideQuarantine(input: CaseActor & Readonly<{ outcome: QuarantineReleaseOutcomeV1; reasonCode: string; expectedRevision: number; commandKey: string; stepUpAt: string | null }>): Promise<StaffOk<{ caseId: string; state: string; revision: number; decisionId: string; outcome: string; replayed: boolean }> | StaffFailure>;
@@ -206,6 +206,14 @@ function strictBody(value: unknown, required: Readonly<Record<string, Rule>>, op
 const matches = (pattern: RegExp): Rule => value => pattern.test(value);
 
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/;
+/** A `Z` instant whose calendar fields exist (month 1-12, a day of that month, hour 0-23, minute and second 0-59). No clock is read. */
+function realInstant(raw: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(raw);
+  if (m === null) return false;
+  const [year, month, day, hour, minute, second] = m.slice(1).map(Number) as [number, number, number, number, number, number];
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0), days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return year >= 1970 && month >= 1 && month <= 12 && days !== undefined && day >= 1 && day <= days && hour <= 23 && minute <= 59 && second <= 59;
+}
 const STEP_UP_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/;
 const REASON = /^[a-z][a-z0-9_]{0,63}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -660,8 +668,9 @@ export function supportHttpHandlers(config: SupportHttpConfig, deps?: SupportHtt
       const { port, base } = await staffActor(request, false, "STAFF_READ", correlationId);
       const overview = configured(port.overview), raw = staffQuery(request, ["olderThan"]).get("olderThan");
       if (raw === null || !ISO_INSTANT.test(raw)) throw new SupportHttpError("INVALID_REQUEST");
-      const olderThan = new Date(raw);
-      if (Number.isNaN(olderThan.getTime())) throw new SupportHttpError("INVALID_REQUEST");
+      // The calendar must be real (no 02-31 or T24:00 that a lenient parser would roll over); the instant travels as the validated string and the runtime builds the date.
+      if (!realInstant(raw)) throw new SupportHttpError("INVALID_REQUEST");
+      const olderThan = raw;
       const result = staffOk(await overview.call(port, { ...base, olderThan }));
       return json({ overview: { held: result.overview.held.map(h => ({ reservationId: h.reservationId, operationId: h.operationId })), truncated: result.overview.truncated } });
     }),

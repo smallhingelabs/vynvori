@@ -319,7 +319,11 @@ test("SA10c reconciliation refusals: evidence and approver rules are 409 with th
   assert.doesNotMatch(source, /vynvori_ledger|hold_settle|hold_release|@vynvori\/db\/ledger/i, "the HTTP layer names no ledger table, function or module");
   const runtime = readFileSync(new URL("../src/server/support-runtime.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   assert.doesNotMatch(runtime, /@vynvori\/db\/ledger|vynvori_ledger/);
-  assert.match(runtime, /providerEvidence: undefined/, "no provider-outcome evidence port is wired");
+  // SA10d: the runtime takes the evidence port from the one ledger composition file, and that file pins it to undefined: no provider-outcome evidence source exists, so propose and approve stay EVIDENCE_REQUIRED.
+  const composition = readFileSync(new URL("../src/server/support-ledger-ports.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  assert.equal([...composition.matchAll(/providerEvidence/g)].length, 3, "declared, defaulted and returned, nowhere assigned a value");
+  assert.doesNotMatch(composition, /providerEvidence:\s*(?!undefined)[^\s]/, "no provider-outcome evidence port is wired");
+  assert.match(runtime, /\{ providerEvidence \}, \{ stepUpMaxAgeSeconds \}/, "propose and approve are given only the composition's evidence port");
 });
 
 test("SA10c: the reconciliation read refuses a cross-site or prefetch request before the session, and stale revision, closed case and a repeated escalation are fixed answers", async () => {

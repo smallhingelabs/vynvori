@@ -79,9 +79,9 @@ test("staff overview: the cut-off is required and strict; the actor is only the 
   const body = await json(ok);
   assert.deepEqual(body.overview, { held: [{ reservationId: CASE_ID, operationId: "op-1" }], truncated: false });
   assert.equal(calls.overview.length, 1);
-  assert.deepEqual({ ...calls.overview[0], olderThan: (calls.overview[0]!.olderThan as Date).toISOString() }, { actorProfileId: STAFF, storefrontId: "vynvori", correlationId: calls.overview[0]!.correlationId, olderThan: "2026-12-07T00:00:00.000Z" });
+  assert.deepEqual(calls.overview[0], { actorProfileId: STAFF, storefrontId: "vynvori", correlationId: calls.overview[0]!.correlationId, olderThan: "2026-12-07T00:00:00Z" });
   assert.deepEqual(calls.limiter, ["STAFF_READ"]);
-  for (const bad of ["", "?olderThan=", "?olderThan=yesterday", "?olderThan=2026-12-07", "?olderThan=2026-12-07T00:00:00+02:00", "?olderThan=2026-13-45T99:00:00Z", "?olderThan=2026-12-07T00:00:00Z&olderThan=2026-12-06T00:00:00Z", "?olderThan=2026-12-07T00:00:00Z&storefrontId=memeskins", "?olderThan=2026-12-07T00:00:00Z&actorProfileId=" + OTHER]) {
+  for (const bad of ["", "?olderThan=", "?olderThan=yesterday", "?olderThan=2026-12-07", "?olderThan=2026-12-07T00:00:00+02:00", "?olderThan=2026-13-45T99:00:00Z", "?olderThan=2026-02-31T00:00:00Z", "?olderThan=2026-12-07T24:00:00Z", "?olderThan=2026-12-07T00:00:00Z&olderThan=2026-12-06T00:00:00Z", "?olderThan=2026-12-07T00:00:00Z&storefrontId=memeskins", "?olderThan=2026-12-07T00:00:00Z&actorProfileId=" + OTHER]) {
     assert.equal((await handlers.staffReconciliationOverview(get("/x" + bad))).status, 400, bad);
   }
   for (const headers of [{ cookie, "sec-fetch-site": "cross-site" }, { cookie, "sec-purpose": "prefetch" }]) {
@@ -127,7 +127,8 @@ test("the ledger composition is closed per port: unset keys give no ports, one b
   try {
     assert.equal(supportLedgerPorts({ M8A_LEDGER_FINDER_DATABASE_URL: "not a url" }), NO_LEDGER_PORTS);
     assert.equal(supportLedgerPorts({ M8A_LEDGER_FINDER_DATABASE_URL: "mysql://a@h/d" }), NO_LEDGER_PORTS);
-    assert.equal(supportLedgerPorts({ M8A_LEDGER_FINDER_DATABASE_URL: "postgres://same@h/d", M8A_LEDGER_COST_DATABASE_URL: "postgres://same@h/d" }), NO_LEDGER_PORTS);
+    assert.equal(supportLedgerPorts({ M8A_LEDGER_FINDER_DATABASE_URL: "postgres://same@h/d?sslmode=require", M8A_LEDGER_COST_DATABASE_URL: "postgres://same@h/d?sslmode=require" }), NO_LEDGER_PORTS);
+    assert.equal(supportLedgerPorts({ M8A_LEDGER_FINDER_DATABASE_URL: "postgres://f@remote.example/d" }), NO_LEDGER_PORTS, "a remote host without TLS is refused");
   } finally { console.error = quiet; }
   const only = supportLedgerPorts({ M8A_LEDGER_COST_DATABASE_URL: "postgres://cost_reader:pw@127.0.0.1:1/d" });
   assert.ok(only.cost !== undefined && only.finder === undefined && only.amounts === undefined);

@@ -101,7 +101,7 @@ export function createSupportRuntime(env: Env, flags: FlagDeps = defaultFlagDeps
       proposeReconciliation: input => proposeReconciliation(pool, input, { providerEvidence }, { stepUpMaxAgeSeconds }),
       approveReconciliation: input => approveReconciliation(pool, input, { providerEvidence }, { stepUpMaxAgeSeconds }),
       // SA10d: the overview and the vendor-cost read run the database's permission check first (audited), then the ledger read over the finder's or the cost reader's own role.
-      ...(finder === undefined ? {} : { overview: (input: Parameters<typeof reconciliationOverview>[2]) => reconciliationOverview(pool, finder, input) }),
+      ...(finder === undefined ? {} : { overview: (input: Omit<Parameters<typeof reconciliationOverview>[2], "olderThan"> & { olderThan: string }) => reconciliationOverview(pool, finder, { ...input, olderThan: new Date(input.olderThan) }) }),
       ...(cost === undefined ? {} : { vendorCost: (input: Parameters<typeof readVendorCost>[2]) => readVendorCost(pool, cost, input) }),
       escalateReconciliation: input => escalateReconciliation(pool, input),
     },

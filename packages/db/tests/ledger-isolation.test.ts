@@ -39,7 +39,7 @@ const files = ["apps", "packages", "services", "scripts"].flatMap(dir => { try {
 
 test("no app or non-test module imports the ledger (D13)", () => {
   assert.ok(files.length > 20, "scanner found the repository sources");
-  const importer = /(@vynvori\/db\/ledger|\bledger-core\b|\bledger-migrations\b|\/ledger-(?:quotes|reservations|settlement|evidence|entitlements|promo|invariants|hold-resolution))/;
+  const importer = /(@vynvori\/db\/ledger|\bledger-core\b|\bledger-migrations\b|\/ledger-(?:quotes|reservations|settlement|evidence|entitlements|promo|invariants|hold-resolution|read-ports))/;
   const offenders = files.map(f => relative(root, f)).filter(f => !ledgerSources.has(f) && f !== LEDGER_COMPOSITION_FILE && importer.test(readFileSync(join(root, f), "utf8")));
   // The only permitted mention outside the ledger sources is the package.json exports map that publishes the subpaths.
   assert.deepEqual(offenders.filter(f => f !== "packages/db/package.json"), []);
@@ -335,16 +335,22 @@ test("every feature flag still defaults to false", () => {
 
 test("SA10d (D13 option A): ONE allow-listed app file composes the ledger, only through the read-only ledger-read-ports module, and that module can read three things and write nothing", () => {
   const composition = stripComments(readFileSync(join(root, LEDGER_COMPOSITION_FILE), "utf8"));
-  const importedModules = [...composition.matchAll(/from\s+"([^"]+)"/g)].map(m => m[1]!);
+  // Every import syntax: static (either quote), `export ... from`, dynamic `import(`, `require(` and `import "x"`.
+  const specifiers = (text: string) => [...text.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bimport\s+)(["'`])([^"'`]+)\1/g)].map(m => m[2]!);
+  const importedModules = specifiers(composition);
+  assert.deepEqual([...importedModules].sort(), ["@vynvori/db/ledger-read-ports", "server-only"], "the composition file's only import specifiers, by any syntax");
   assert.deepEqual(importedModules.filter(m => /ledger/.test(m)), ["@vynvori/db/ledger-read-ports"], "the composition file imports exactly one ledger module");
   assert.doesNotMatch(composition, /vynvori_ledger|credit_reservations|ledger_entries|vendor_cost|\.query\(/, "the composition file names no ledger table and runs no SQL");
   // Nothing else under apps/ imports the composition file except the support runtime (the one caller).
   const callers = files.map(f => relative(root, f)).filter(f => f.startsWith("apps/") && /support-ledger-ports/.test(readFileSync(join(root, f), "utf8")) && f !== LEDGER_COMPOSITION_FILE);
   assert.deepEqual(callers, ["apps/web/src/server/support-runtime.ts"], "only the support runtime composes it");
+  // The read-ports module is named by no other file in the repository (any path style) except its own test, the composition file, the exports map and the isolation test.
+  const namers = files.map(f => relative(root, f)).filter(f => /ledger-read-ports/.test(readFileSync(join(root, f), "utf8"))).sort();
+  assert.deepEqual(namers, [LEDGER_COMPOSITION_FILE, "packages/db/package.json", "packages/db/src/ledger-read-ports.ts"].sort().filter(f => namers.includes(f)), "nothing else names the read-ports module");
+  assert.ok(namers.includes(LEDGER_COMPOSITION_FILE) && namers.includes("packages/db/package.json"), "the scanner found the composition file and the exports map");
   assert.deepEqual(Object.keys(ledgerReadPorts), ["connectLedgerReadPorts"], "the read-ports module exports exactly one function");
   const code = stripComments(readFileSync(join(root, "packages/db/src/ledger-read-ports.ts"), "utf8"));
-  const ledgerImports = [...code.matchAll(/from\s+"(\.\/ledger-[^"]+)"/g)].map(m => m[1]!).sort();
-  assert.deepEqual(ledgerImports, ["./ledger-evidence", "./ledger-invariants"], "only the two read-only adapter modules are imported");
+  assert.deepEqual(specifiers(code).sort(), ["./ledger-evidence", "./ledger-invariants", "pg"], "only the two read-only adapter modules and the driver are imported, by any syntax");
   assert.doesNotMatch(code, /\b(INSERT|UPDATE|DELETE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|SELECT|runLedgerCommand|runDefinerCommand|\.query\(|\.connect\()/i, "the module runs no SQL itself and calls no ledger command");
   assert.match(code, /default_transaction_read_only=on/, "each connection is read-only by session setting");
   assert.doesNotMatch(code, /vynvori_ledger|credit_reservations|ledger_entries|wallets|vendor_cost/, "it names no ledger table");
