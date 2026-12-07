@@ -27,7 +27,7 @@ P7 (buying ctokens) is **not built**. It waits on TCM patch TP-2, so every row t
 | P5b-3 | Resolve "checking" from the order the cart became | #190 | 2026-12-07 05:38Z (`df227a8`) | 11 of 12 green. `security` was red only from `main`'s `commerce-delivery.test.ts` (fixed by #184). `db-integration` was green after one re-run: its first run hit a `support-staff.test.ts` flake (1 run in 1,024), since fixed by #191 |
 | P7 | Buy ctokens (headless, embedded relics Checkout) | none | **not built** | `BLOCKED (TP-2)` |
 | P8 | This record, the checklists, the TCM patch briefs | this PR | open | docs only |
-| P8 suite | Payments acceptance suite, harness section 13 (Root grant 2026-12-06 22:52Z) | next PR, after this one | not opened | `PENDING` until its `db-integration` job runs |
+| P8 suite | Payments acceptance suite, harness section 13 (Root grant 2026-12-06 22:52Z) | the suite PR (opened 2026-12-07 after #193) | open | `PENDING` until its `db-integration` job runs |
 
 ## 2. What CI has executed
 
@@ -79,7 +79,7 @@ Every row cites the `db-integration` job of run [47693895479](https://github.com
 | Card refund and partial refund on Stripe test mode, and the reconcile pass finding nothing afterwards | `NOT_RUN` | Checklist C4 and C5 |
 | A foreign service's Stripe event being ignored by a deployed webhook | `NOT_RUN` | Unit-tested only. Checklist C6 |
 | ctokens order against the TCM **development** relics | `NOT_RUN` | Needs TP-5 (F3). Checklist K1 to K4 |
-| Card and ctokens orders end to end through Medusa and Postgres, on **two brands** in one run, with replay, refunds and a reconcile pass | `PENDING` | Built as harness section 13 (`apps/medusa/tests/payments-surface/acceptance-probes.cjs`, 9 `pay8.*` facts) in the PR after this one. It counts only once that PR's `db-integration` job runs it. A local Postgres run passed, which is feedback only |
+| Card and ctokens orders end to end through Medusa and Postgres, on **two brands** in one run, with replay, refunds and a reconcile pass | `PENDING` | Built as harness section 13 (`apps/medusa/tests/payments-surface/acceptance-probes.cjs`, 9 `pay8.*` facts) in the suite PR opened after #193. It counts only once that PR's `db-integration` job runs it. A local Postgres run passed, which is feedback only |
 | One M4 intake per capture under replay, per tender | Partly | Section 13 asserts one `payment.capture.created` and one `order.placed` per order for both tenders, and none on a replayed completion (the events M4 intake reads). Intake itself (Neon rows) is M4's evidence ([M4-Evidence.md](M4-Evidence.md)), run with the sandbox system provider |
 | Buying ctokens (P7) | `BLOCKED (TP-2)` | Not built |
 | Live ctokens | `BLOCKED (TP-1, TP-3, TP-4, TP-6)` | Flag `payments.ctokens_live` stays false |
