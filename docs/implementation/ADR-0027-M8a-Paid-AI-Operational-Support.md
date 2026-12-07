@@ -438,3 +438,22 @@ Each block is executed verbatim (with generated names) in `support-reconciliatio
 **Security review (fresh-context `security-reviewer`).** No CRITICAL, HIGH or MEDIUM; confirmed by reading the SQL that nothing in this layer can move credits and that the hold moves only inside `support_reconciliation_approve` (not run here). **Fixed:** the stale library header. **Recorded, not fixed:** (L1) `support_reconciliation_approve` returns `UNAVAILABLE` before `staff_authorize` when the ledger journal is not at `0012`, so a signed-in user with no grant can tell the deployment state and that call leaves no audit row (fix with an additive hardening migration in SA13 or the ledger-composition step); (L3) an escalation is a one-shot permanent row with a free-form reason code and no notification (use a closed reason list when the operator screens exist); (L4) the read view's proposals are not capped, reachable only once step-up exists.
 
 **Tests.** Four more tests in `support-staff-routes.test.ts` (reconciliation read allow-list with no grant ids, step-up sourcing, strict bodies, refusal mapping, cross-site read refusal, runtime pins `providerEvidence: undefined` and no ledger import). The database behaviour is SA7's suite, which counts only from CI `db-integration`.
+
+## SA13 acceptance, grants proposal and evidence (local draft; no pull request yet)
+
+**What it adds.** No migration and no source change. `docs/implementation/M8a-Runtime-Grants-Proposal.md` (a proposal, **not applied**), `M8a-Evidence.md`, `M8a-Closure-Checklists.md` and
+`packages/db/tests/support-acceptance.test.ts`. The test reads the proposal's SQL blocks, runs them verbatim as a non-superuser executor on a disposable database, then drives the real library as
+real logins that hold one role each.
+
+**Decisions.**
+- Six `NOLOGIN` roles: the definer (owner of every non-pure function, no members), the runtime (EXECUTE on 22 commands, no table privilege), the worker (notice dispatch), the pruner (`support_rate_prune`),
+  the monitor (SELECT and four read functions) and the operator (the six founder-run commands: staff grants, policy versions, remedy terms). The operator role is attached to a login only for a bootstrap.
+  Operator commands are not granted to the executor: a function re-owned to the definer is not executable by its former owner, so a dedicated role is the only way to keep them founder-run without a superuser.
+- The ledger and composition links (resolve-hold, promo decision, quarantine record) and the roles the plan names for them (attested caller, finance reader, reconciliation reader) are **held** with decision D13;
+  they are proven in their own step tests with the same definer shape, and the proposal says so (§2, §7).
+- Step 6 (end state) runs before the logins are attached; a second check (`logins_state`) covers the logins. Both return zero rows or the apply stops.
+- Dropping an object needs only schema ownership, so the 0010 rollback runs as the executor after the re-own; a rollback that restores a function with `CREATE OR REPLACE` (0007, 0009) needs `reown_back` first.
+
+**Residuals and limits.** Per-grant necessity is proven only for the case, notice, staff and rate flows; remedy, reconciliation and quarantine table grants rest on their step tests. The roles are cluster-global.
+No real-database rehearsal exists (founder). `support_rate_prune` is unscheduled (launch blocker). Step-up has no source (M1b), so remedy, quarantine and reconciliation propose and approve stay inert.
+**Evidence status:** local only (PostgreSQL 16, feedback); CI `db-integration` will count when the pull request exists. Items needing SA11 or SA10d are NOT_RUN in the evidence record.
