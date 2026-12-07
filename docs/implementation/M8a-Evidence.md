@@ -47,7 +47,8 @@ traceability test fails when a row below names a test that does not exist.
 | Item | Why | Needs |
 | --- | --- | --- |
 | Everything above marked "CI: pending" | No pull request has run these files yet | The SA13 pull request and its `db-integration` and `unit` jobs |
-| Staff screens (SA11), overview, vendor cost and the customer hold view (SA10d) | Not built | SA11 and SA10d, and the D13 decision on ledger composition |
+| Staff screens (SA11) | Not built | SA11 |
+| Ledger read roles for overview, vendor cost and the customer hold view (SA10d routes, merged #202) | Proposal and tested SQL blocks written (`M8a-Ledger-Read-Roles-Proposal.md`, `ledger-read-roles.test.ts`); never applied to a real database; CI db-integration result: pending | Founder rehearsal on a real database; the three connection strings |
 | Reconciliation propose and approve through the routes | Step-up has no source; no provider-evidence port; no ledger composition | M1b step-up marker, Plane B evidence port, founder decision D13 |
 | Remedy authorise, quarantine decide through the routes | Step-up has no source | M1b step-up marker; value 7 (`M8A_STAFF_STEP_UP_MAX_AGE_SECONDS`) |
 | `support_rate_prune` on a schedule | Deployment work, not repository work | Launch blocker (proposal §7) |
