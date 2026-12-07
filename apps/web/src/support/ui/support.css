@@ -41,3 +41,15 @@
 @media (max-width:480px) {
   .sp-facts>div { grid-template-columns:minmax(0,1fr); }
 }
+
+/* Staff screens (SA11): same scope, same role variables. */
+.sp-staff { max-width:960px; }
+.sp-group { display:grid; gap:14px; }
+.sp-h3 { font-size:clamp(16px,1.6vw,19px); letter-spacing:-.01em; }
+.sp-timeline { display:grid; gap:10px; }
+.sp-timeline li { padding:8px 0; border-top:1px solid var(--rule); }
+.sp-filter .sp-field select,.sp-field select,.sp-field input { width:100%; box-sizing:border-box; min-height:48px; padding:10px 12px; border:1px solid var(--control); border-radius:0; background:var(--surface); color:var(--foreground); font:inherit; }
+.sp-field input[readonly],.sp-field textarea[readonly] { border-style:dashed; }
+.sp-staff .sp-message,.sp-staff .sp-meta,.sp-staff dd,.sp-staff li p { unicode-bidi:isolate; } /* text a customer wrote cannot reorder the words around it */
+.sp-staff h3[tabindex="-1"]:focus { outline:none; }
+.sp-staff h3[tabindex="-1"]:focus-visible { outline:3px solid var(--focus); outline-offset:3px; }

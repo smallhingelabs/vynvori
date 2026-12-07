@@ -1,7 +1,8 @@
 /**
- * M8a SA11 (Root grant 2026-12-06 21:18Z): the one file of the customer support screens that may call `fetch` (scripts/security-smoke.mjs lists exactly this
- * path; apps/web/tests/support-ui.test.ts pins it and fails on another origin, another path or a second transport). Same-origin only, through `request()`, which
- * refuses every path but the fixed ones below: the customer support routes of SA10a and the M1b CSRF endpoint. No cache, no redirects, a bound on every wait.
+ * M8a SA11 (Root grant 2026-12-06 21:18Z; staff paths added on the coordinator's word of 2026-12-06 22:49Z, no second file and no second smoke entry): the one file of the
+ * customer and staff support screens that may call `fetch` (scripts/security-smoke.mjs lists exactly this
+ * path; apps/web/tests/support-ui.test.ts and support-staff-ui.test.ts pin it and fail on another origin, another path, a wrong method or a second transport). Same-origin only, through `request()`, which
+ * refuses every path but the fixed ones below, by method: the customer support routes of SA10a, the staff support routes of SA10b/SA10c and the M1b CSRF endpoint. No cache, no redirects, a bound on every wait.
  * A write carries the M1b double-submit CSRF header and the caller's Idempotency-Key, so a retry of the same message with the same key is answered from the
  * server's stored result and never sends it twice. Answers are handed back unread: `support-model.ts` decides what a screen shows, and nothing here decides a state.
  */
@@ -9,20 +10,30 @@ export type Answer = Readonly<{ status: number; body: unknown }>;
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const CURSOR = "[A-Za-z0-9_-]{1,200}";
 const KEY = /^[A-Za-z0-9._:-]{8,128}$/;
-/** The only paths this file may call. A query holds at most `after` and, for notices, `caseId`, each once. */
-const PATHS: readonly RegExp[] = Object.freeze([
+/** The only paths this file may call, by method. A query holds only the named keys, each once. Staff paths are the same-origin SA10b/SA10c routes under /api/v1/support/staff/. */
+const SUPPORT = "/api/v1/support", STAFF = `${SUPPORT}/staff`;
+const STATE = "[a-z_]{1,32}";
+const READS: readonly RegExp[] = Object.freeze([
   /^\/api\/auth\/csrf$/,
-  new RegExp(`^/api/v1/support/cases(?:\\?after=${CURSOR})?$`),
-  new RegExp(`^/api/v1/support/cases/${UUID}$`),
-  new RegExp(`^/api/v1/support/cases/${UUID}/evidence$`),
-  new RegExp(`^/api/v1/support/notices(?:\\?(?:after=${CURSOR}|caseId=${UUID})(?:&(?:after=${CURSOR}|caseId=${UUID}))?)?$`),
+  new RegExp(`^${SUPPORT}/cases(?:\\?after=${CURSOR})?$`),
+  new RegExp(`^${SUPPORT}/cases/${UUID}$`),
+  new RegExp(`^${SUPPORT}/notices(?:\\?(?:after=${CURSOR}|caseId=${UUID})(?:&(?:after=${CURSOR}|caseId=${UUID}))?)?$`),
+  new RegExp(`^${STAFF}/cases(?:\\?(?:after=${CURSOR}|state=${STATE}|assignee=${UUID})(?:&(?:after=${CURSOR}|state=${STATE}|assignee=${UUID})){0,2})?$`),
+  new RegExp(`^${STAFF}/cases/${UUID}(?:\\?evidence=(?:true|false))?$`),
+  new RegExp(`^${STAFF}/cases/${UUID}/(?:notices|remedy|reconciliation)$`),
+]);
+const WRITES: readonly RegExp[] = Object.freeze([
+  new RegExp(`^${SUPPORT}/cases/${UUID}/evidence$`),
+  new RegExp(`^${STAFF}/cases/${UUID}/(?:assign|transition|notes|reconciliation/escalate)$`),
 ]);
 /** Time to wait for one answer. An engineering bound, not a business value. */
 export const REQUEST_TIMEOUT_MS = 30_000;
 
 /** The one transport. Exported for the pinning test only. */
 export async function request(path: string, init: Readonly<{ method: "GET" | "POST"; headers?: Record<string, string>; body?: string }>): Promise<Answer | null> {
-  if (!PATHS.some(pattern => pattern.test(path))) return null;
+  if (!(init.method === "GET" ? READS : WRITES).some(pattern => pattern.test(path))) return null;
+  const keys = [...new URLSearchParams(path.split("?")[1] ?? "").keys()];
+  if (new Set(keys).size !== keys.length) return null; // a query key at most once
   try {
     const response = await fetch(path, { ...init, cache: "no-store", credentials: "same-origin", redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     let body: unknown = null;
@@ -61,3 +72,28 @@ export async function sendMessage(caseId: string, body: string, key: string): Pr
 }
 
 export const newKey = () => crypto.randomUUID();
+
+// ---- staff (SA11, staff screens). Reads are GET with no body; every write is a POST with the CSRF header and the caller's Idempotency-Key. ----------------------------
+const staffQuery = (entries: readonly (readonly [string, string | null | undefined])[]) => query(entries);
+export const staffInbox = (options: Readonly<{ after?: string | null; state?: string | null; assignee?: string | null }> = {}) =>
+  request(`${STAFF}/cases${staffQuery([["state", options.state], ["assignee", options.assignee], ["after", options.after]])}`, { method: "GET" });
+export const staffCase = (caseId: string, evidence = false) => request(`${STAFF}/cases/${caseId}${evidence ? "?evidence=true" : ""}`, { method: "GET" });
+export const staffNotices = (caseId: string) => request(`${STAFF}/cases/${caseId}/notices`, { method: "GET" });
+export const staffRemedy = (caseId: string) => request(`${STAFF}/cases/${caseId}/remedy`, { method: "GET" });
+export const staffReconciliation = (caseId: string) => request(`${STAFF}/cases/${caseId}/reconciliation`, { method: "GET" });
+
+/** One staff command. No token and nothing is posted: unreachable is `null`, a refusal reads as "sign in". Same contract as `sendMessage`. */
+async function staffCommand(path: string, payload: Readonly<Record<string, unknown>>, key: string): Promise<Answer | null> {
+  if (!KEY.test(key)) return null;
+  const token = await csrfToken();
+  if (token === null) return null;
+  if (token === "refused") return { status: 401, body: { error: { code: "SUPPORT_AUTH_REQUIRED" } } };
+  return request(path, { method: "POST", headers: { "content-type": "application/json", "x-vynvori-csrf": token, "idempotency-key": key }, body: JSON.stringify(payload) });
+}
+export const staffAssign = (caseId: string, assigneeProfileId: string, expectedRevision: number, key: string) =>
+  staffCommand(`${STAFF}/cases/${caseId}/assign`, { assigneeProfileId, expectedRevision }, key);
+export const staffTransition = (caseId: string, toState: string, reasonCode: string, expectedRevision: number, key: string) =>
+  staffCommand(`${STAFF}/cases/${caseId}/transition`, { toState, reasonCode, expectedRevision }, key);
+export const staffNote = (caseId: string, body: string, key: string) => staffCommand(`${STAFF}/cases/${caseId}/notes`, { kind: "staff_note", body }, key);
+export const staffEscalate = (caseId: string, reasonCode: string, expectedRevision: number, key: string) =>
+  staffCommand(`${STAFF}/cases/${caseId}/reconciliation/escalate`, { reasonCode, expectedRevision }, key);

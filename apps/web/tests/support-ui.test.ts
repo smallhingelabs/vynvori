@@ -259,14 +259,14 @@ async function withFetch<T>(responder: (path: string, init: RequestInit) => { st
 test("client: request() refuses every path but the fixed ones and never reaches fetch for them", async () => {
   const refused = ["https://evil.example/api/v1/support/cases", "//evil.example/api/v1/support/cases", "/api/v1/support", "/api/v1/support/cases/../notices", "/api/v1/support/cases?limit=5",
     "/api/v1/support/cases?after=a b", "/api/v1/support/cases?after=a&after=b", "/api/v1/support/cases/not-a-uuid", `/api/v1/support/cases/${OPEN.caseId}/other`, `/api/v1/support/cases/${OPEN.caseId}?x=1`,
-    "/api/v1/support/notices?caseId=x", "/api/v1/support/notices?foo=bar", "/api/v1/commerce/carts", "/api/auth/session", "/api/auth/csrf?x=1", "/api/v1/support/cases#x", "", "api/v1/support/cases"];
+    "/api/v1/support/notices?caseId=x", "/api/v1/support/notices?foo=bar", `/api/v1/support/cases/${OPEN.caseId}/evidence`, "/api/v1/commerce/carts", "/api/auth/session", "/api/auth/csrf?x=1", "/api/v1/support/cases#x", "", "api/v1/support/cases"];
   const { calls, result } = await withFetch(() => ({ status: 200, body: {} }), async () => Promise.all(refused.map(path => request(path, { method: "GET" }))));
   assert.deepEqual(result, refused.map(() => null));
   assert.equal(calls.length, 0);
 });
 
 test("client: allowed paths go out same-origin, uncached, without redirects and with a bound on the wait; an answer is handed back unread", async () => {
-  const paths = ["/api/auth/csrf", "/api/v1/support/cases", "/api/v1/support/cases?after=abc_1-2", `/api/v1/support/cases/${OPEN.caseId}`, `/api/v1/support/cases/${OPEN.caseId}/evidence`,
+  const paths = ["/api/auth/csrf", "/api/v1/support/cases", "/api/v1/support/cases?after=abc_1-2", `/api/v1/support/cases/${OPEN.caseId}`,
     "/api/v1/support/notices", "/api/v1/support/notices?after=abc", `/api/v1/support/notices?caseId=${OPEN.caseId}`, `/api/v1/support/notices?caseId=${OPEN.caseId}&after=abc`];
   const { calls, result } = await withFetch(() => ({ status: 200, body: { ok: true } }), async () => Promise.all(paths.map(path => request(path, { method: "GET" }))));
   assert.deepEqual(result, paths.map(() => ({ status: 200, body: { ok: true } })));
@@ -326,7 +326,7 @@ test("pin: support-client.ts is the only file under support/ui that may call fet
   assert.equal([...source.matchAll(/\bfetch\s*\(/g)].length, 1, "one transport");
   assert.doesNotMatch(source, /https?:\/\/|XMLHttpRequest|WebSocket|EventSource|sendBeacon|local\u0053torage|sessionStorage|document\.cookie/);
   assert.match(source, /request\(path: string, init/);
-  assert.match(source, /if \(!PATHS\.some\(pattern => pattern\.test\(path\)\)\) return null/);
+  assert.match(source, /if \(!\(init\.method === "GET" \? READS : WRITES\)\.some\(pattern => pattern\.test\(path\)\)\) return null/);
 });
 
 // ---------- the container and the pages ----------
