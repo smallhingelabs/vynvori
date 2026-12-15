@@ -31,6 +31,7 @@ const sqlCode = (code: string) => (error: unknown) => (error as { code?: string 
 const sqlMessage = (pattern: RegExp) => (error: unknown) => pattern.test((error as Error).message);
 const COMPOSITION_0005 = () => read("../composition-migrations/0005_quarantine_release.sql");
 const COMPOSITION_0005_DOWN = () => read("../composition-migrations/rollback/0005_quarantine_release.down.sql");
+const COMPOSITION_0006_DOWN = () => read("../composition-migrations/rollback/0006_print_profile_approval_refs.down.sql"); // M5 S2: sits above 0005, so it goes down first
 const SUPPORT_0008 = () => read("../support-migrations/0008_quarantine_releases.sql");
 const SUPPORT_0008_DOWN = () => read("../support-migrations/rollback/0008_quarantine_releases.down.sql");
 const SUPPORT_0010_DOWN = () => read("../support-migrations/rollback/0010_rate_limits.down.sql");
@@ -549,6 +550,7 @@ test("SA9 quarantine release across composition 0005 and support 0008 under dedi
       await admin.query(SUPPORT_0010_DOWN());
       await admin.query(SUPPORT_0009_DOWN());
       await assert.rejects(admin.query(SUPPORT_0008_DOWN()), sqlMessage(/rows exist in quarantine_decisions/));
+      await admin.query(COMPOSITION_0006_DOWN()); // M5 S2: composition 0006 sits above 0005
       await assert.rejects(admin.query(COMPOSITION_0005_DOWN()), sqlMessage(/quarantine decisions exist/));
       for (const script of [SUPPORT_0008_DOWN(), COMPOSITION_0005_DOWN()]) {
         await admin.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
@@ -571,6 +573,7 @@ test("SA9 quarantine release across composition 0005 and support 0008 under dedi
       assert.deepEqual((await admin.query("SELECT file FROM vynvori_support_migrations.applied ORDER BY file")).rows.map(row => row.file), ["0001_support_schema.sql", "0002_staff_grants.sql", "0003_cases.sql", "0004_policy_versions.sql", "0005_notifications.sql", "0006_reconciliation.sql", "0007_remedies.sql"]);
       await assert.rejects(admin.query(SUPPORT_0008_DOWN()), sqlMessage(/is not applied/));
       ({ staff, qaProfile, qaGrant } = await seedPeople());
+      await admin.query(COMPOSITION_0006_DOWN());
       await admin.query(COMPOSITION_0005_DOWN());
       assert.equal((await admin.query("SELECT to_regclass('vynvori_composition.asset_quarantine_decisions') AS t")).rows[0].t, null);
       assert.equal((await admin.query("SELECT to_regprocedure($1) AS p", [RECORD_SIG])).rows[0].p, null);
@@ -587,8 +590,8 @@ test("SA9 quarantine release across composition 0005 and support 0008 under dedi
       const c = await quarantineCase(owner, randomUUID());
       assert.deepEqual(await decide(c.caseId, c.revision, "released_for_rescan"), { ok: false, code: "UNAVAILABLE" });
       assert.deepEqual(await caseRow(admin, c.caseId), { state: "under_review", revision: c.revision });
-      assert.equal(await applyCompositionPlan(admin, 4), 1, "composition 0005 re-applies");
-      assert.deepEqual((await admin.query("SELECT file FROM vynvori_composition_migrations.applied ORDER BY file")).rows.map(row => row.file).slice(-1), ["0005_quarantine_release.sql"]);
+      assert.equal(await applyCompositionPlan(admin, 4), 2, "composition 0005 and 0006 re-apply");
+      assert.deepEqual((await admin.query("SELECT file FROM vynvori_composition_migrations.applied ORDER BY file")).rows.map(row => row.file).slice(-2), ["0005_quarantine_release.sql", "0006_print_profile_approval_refs.sql"]);
       assert.equal((await admin.query("SELECT count(*)::int AS n FROM vynvori_composition.asset_quarantine_decisions")).rows[0].n, 0, "a re-applied table starts empty");
     });
   } finally {
