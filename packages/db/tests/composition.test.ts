@@ -8,7 +8,7 @@ import { connectionString, freshComposition } from "./composition-fixture";
 const requirePg = process.env.CI_REQUIRE_PG_TESTS === "1";
 
 test("composition migration plan pins exact reviewed SQL and refuses any non-local target", async () => {
-  const plan = compositionMigrationPlan(); assert.equal(plan.migrations.length, 5); assert.match(plan.digest, /^[a-f0-9]{64}$/);
+  const plan = compositionMigrationPlan(); assert.equal(plan.migrations.length, 6); assert.match(plan.digest, /^[a-f0-9]{64}$/);
   const client = new Client({ host: "db.example.neon.tech", ssl: true });
   for (const expected of [{ database: "vynvori_creative_staging", role: "vynvori_staging_app" }, { database: "vynvori_m3_migration_test", role: "synthetic" }, { database: "production", role: "synthetic" }]) {
     await assert.rejects(applyCompositionMigrations(client, { ...expected, planSha256: plan.digest }), (e: unknown) => e instanceof CompositionMigrationError && e.code === "TARGET_REJECTED");
@@ -78,6 +78,8 @@ test("composition DDL: replay, drift, immutability, ownership and no-print guara
         const down0003 = readFileSync(new URL("../composition-migrations/rollback/0003_storefront_tag.down.sql", import.meta.url), "utf8");
         const down0004 = readFileSync(new URL("../composition-migrations/rollback/0004_guest_object_removals.down.sql", import.meta.url), "utf8");
         const down0005 = readFileSync(new URL("../composition-migrations/rollback/0005_quarantine_release.down.sql", import.meta.url), "utf8");
+        const down0006 = readFileSync(new URL("../composition-migrations/rollback/0006_print_profile_approval_refs.down.sql", import.meta.url), "utf8");
+        await second.query(down0006);
         await second.query(down0005);
         await second.query(down0004);
         await second.query(down0003);
