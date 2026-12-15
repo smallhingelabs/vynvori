@@ -53,20 +53,26 @@ CREATE TABLE vynvori_production.print_profile_approvals (
 
 -- Structural completeness of a stored v2 definition (the TypeScript store validates the full schema before it writes; this is the
 -- database-side floor, so a row written around the store still cannot be approved while a required key or a check class is missing).
+-- NULL-safe by construction (a NULL here would read as "not false" in an IF and let an incomplete definition through): the whole
+-- expression is COALESCEd to false and every set-returning or length helper sits behind a CASE on the JSON type, so a scalar where an
+-- array or object belongs is a plain false, never an error and never a NULL.
 CREATE FUNCTION vynvori_production.print_profile_definition_complete(def jsonb) RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $fn$
-  SELECT def ->> 'schemaVersion' = 'print-profile.v2'
+  SELECT COALESCE(
+     def ->> 'schemaVersion' IS NOT DISTINCT FROM 'print-profile.v2'
      AND def ?& ARRAY['profileId', 'version', 'status', 'supplierRef', 'label', 'productFamily', 'zones', 'minEffectivePpi',
                       'minEffectivePpiBasis', 'acceptedFormats', 'colour', 'transparentBackground', 'whiteUnderbase', 'checks',
                       'smallStrokeMinMm', 'approvalRef', 'approvalSha256']
-     AND pg_catalog.jsonb_typeof(def -> 'zones') = 'array' AND pg_catalog.jsonb_array_length(def -> 'zones') >= 1
-     AND pg_catalog.jsonb_typeof(def -> 'acceptedFormats') = 'array' AND pg_catalog.jsonb_array_length(def -> 'acceptedFormats') >= 1
-     AND pg_catalog.jsonb_typeof(def -> 'checks') = 'object'
-     AND (SELECT pg_catalog.count(*) FROM pg_catalog.jsonb_object_keys(def -> 'checks') AS k(code)
-           WHERE k.code IN ('ALPHA_MISSING', 'ASSET_HASH_MISSING', 'FONT_UNLICENSED', 'FORMAT_UNSUPPORTED', 'GRADIENT_RISK',
-                            'LAYER_FORBIDDEN_OVERLAP', 'LAYER_OUT_OF_BOUNDS', 'LOW_EFFECTIVE_PPI', 'MISSING_PIXELS', 'OVERSIZE',
-                            'SMALL_STROKE', 'UNDERBASE_NOTE')) = 12
-     AND (SELECT pg_catalog.count(*) FROM pg_catalog.jsonb_object_keys(def -> 'checks')) = 12
-     AND pg_catalog.jsonb_typeof(def -> 'minEffectivePpi') = 'number' AND pg_catalog.jsonb_typeof(def -> 'smallStrokeMinMm') = 'number'
+     AND CASE WHEN pg_catalog.jsonb_typeof(def -> 'zones') = 'array' THEN pg_catalog.jsonb_array_length(def -> 'zones') >= 1 ELSE false END
+     AND CASE WHEN pg_catalog.jsonb_typeof(def -> 'acceptedFormats') = 'array' THEN pg_catalog.jsonb_array_length(def -> 'acceptedFormats') >= 1 ELSE false END
+     AND CASE WHEN pg_catalog.jsonb_typeof(def -> 'checks') = 'object' THEN
+           (SELECT pg_catalog.count(*) FROM pg_catalog.jsonb_object_keys(def -> 'checks')) = 12
+           AND (SELECT pg_catalog.count(*) FROM pg_catalog.jsonb_object_keys(def -> 'checks') AS k(code)
+                 WHERE k.code IN ('ALPHA_MISSING', 'ASSET_HASH_MISSING', 'FONT_UNLICENSED', 'FORMAT_UNSUPPORTED', 'GRADIENT_RISK',
+                                  'LAYER_FORBIDDEN_OVERLAP', 'LAYER_OUT_OF_BOUNDS', 'LOW_EFFECTIVE_PPI', 'MISSING_PIXELS', 'OVERSIZE',
+                                  'SMALL_STROKE', 'UNDERBASE_NOTE')) = 12
+         ELSE false END
+     AND pg_catalog.jsonb_typeof(def -> 'minEffectivePpi') = 'number' AND pg_catalog.jsonb_typeof(def -> 'smallStrokeMinMm') = 'number',
+     false)
 $fn$;
 
 -- INSERT guard (security-critical). Concurrency needs no lock: two writers racing for the same seq collide on the UNIQUE constraint and

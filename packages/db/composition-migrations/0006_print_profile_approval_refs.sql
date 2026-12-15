@@ -30,12 +30,15 @@ ALTER TABLE vynvori_composition.print_profiles
 ALTER TABLE vynvori_composition.print_profiles
   ADD CONSTRAINT print_profiles_status_v2 CHECK (status IN ('synthetic_unapproved', 'draft_unapproved', 'supplier_approved')),
   ADD CONSTRAINT print_profiles_approval_agrees CHECK ((status = 'supplier_approved') = supplier_approved),
+  -- Every comparison below is NULL-safe (COALESCE or IS [NOT] DISTINCT FROM): a CHECK that evaluates to NULL PASSES in PostgreSQL, so a
+  -- NULL reference or a missing JSON key must evaluate to false, never to NULL.
   ADD CONSTRAINT print_profiles_approval_evidence CHECK (
-    (supplier_approved AND approval_ref ~ '^[A-Za-z0-9._:-]{1,128}$' AND approval_sha256 ~ '^[a-f0-9]{64}$')
+    (supplier_approved AND COALESCE(approval_ref ~ '^[A-Za-z0-9._:-]{1,128}$', false) AND COALESCE(approval_sha256 ~ '^[a-f0-9]{64}$', false))
     OR (NOT supplier_approved AND approval_ref IS NULL AND approval_sha256 IS NULL)),
-  ADD CONSTRAINT print_profiles_approved_is_v2 CHECK (NOT supplier_approved OR definition ->> 'schemaVersion' = 'print-profile.v2'),
+  ADD CONSTRAINT print_profiles_approved_is_v2 CHECK (NOT supplier_approved OR definition ->> 'schemaVersion' IS NOT DISTINCT FROM 'print-profile.v2'),
   ADD CONSTRAINT print_profiles_v2_definition_agrees CHECK (
     definition ->> 'schemaVersion' IS DISTINCT FROM 'print-profile.v2'
-    OR (definition ->> 'profileId' = profile_id AND definition ->> 'version' = version AND definition ->> 'status' = status
+    OR (definition ->> 'profileId' IS NOT DISTINCT FROM profile_id AND definition ->> 'version' IS NOT DISTINCT FROM version
+        AND definition ->> 'status' IS NOT DISTINCT FROM status
         AND definition ->> 'approvalRef' IS NOT DISTINCT FROM approval_ref
         AND definition ->> 'approvalSha256' IS NOT DISTINCT FROM approval_sha256));

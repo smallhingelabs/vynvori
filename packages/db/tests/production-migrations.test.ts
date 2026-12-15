@@ -17,9 +17,9 @@ const DOWN_0002 = () => readFileSync(join(planDir, "rollback/0002_print_profile_
 const strip = (sql: string) => sql.replace(/--.*$/gm, "");
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here.
-const GOLDEN_PLAN_JSON_SHA256 = "7c513235bf98d80774f376d507536407511e7afc10b2dce9a217349d43422f62";
+const GOLDEN_PLAN_JSON_SHA256 = "2f768fc7f45953346d5ca8c91df1bbd3b8fd29b16e1f6b463da2a71a52965b31";
 const GOLDEN_0001_SQL_SHA256 = "088b94a6981d5b9ae0ffa9fba44b88417b3a1a7f38b54460b3c6c97177abcc73";
-const GOLDEN_0002_SQL_SHA256 = "9c8991517e2423c56c96abd7e5ce0c76bba11cd35bb71e0ea5ff0b7a071f3682"; // M5 S2
+const GOLDEN_0002_SQL_SHA256 = "7b13232bd4c01c71490b220b2ccd1a78100f4e89ae916bb6e37a983ebd406182"; // M5 S2
 const INTAKE_FN = "vynvori_production.intake_production_job";
 const STATES = ["pending_asset_verification", "cancelled_before_release", "production_exception"];
 
