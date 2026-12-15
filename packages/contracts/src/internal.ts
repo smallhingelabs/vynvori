@@ -107,3 +107,6 @@ export const RemedyExecutionInternalV1Schema = z.union([
   }).strict(),
 ]);
 export type RemedyExecutionInternalV1 = z.infer<typeof RemedyExecutionInternalV1Schema>;
+
+// M5 production contracts (ADR-0031), server-only like this module.
+export * from "./production-internal";
