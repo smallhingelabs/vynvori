@@ -28,6 +28,9 @@
     "./commerce-internal": "./src/commerce-internal.ts",
     "./commerce-events": "./src/commerce-events.ts",
     "./commerce-payments": "./src/commerce-payments.ts",
+    "./production-internal": "./src/production-internal.ts",
+    "./production-public": "./src/production-public.ts",
+    "./print-profile-v2": "./src/print-profile-v2.ts",
     ".": "./src/index.ts"
   },
   "scripts": {
