@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PREFLIGHT_CHECK_CODES, type CompositionSceneV1, type LicensedFontV1 } from "@vynvori/contracts";
 import type { PreflightCompletedEventV1, PreflightIssueV2, RenderRequestV1, RightsDecisionOutcome, RightsDecisionPort } from "@vynvori/contracts/production-internal";
-import { preflightSceneSha256, printProfileDefinitionSha256, runPrintPreflight } from "../src/print-preflight";
+import { preflightSceneSha256, printProfileDefinitionSha256 } from "../src/print-preflight";
 import {
   INTAKE_CONFIG_KEYS, ORDER_PAID_VERIFIED_TOPIC, intakeConfig, renderIdempotencyKeyFor, runProductionIntake,
   type IntakeAssetRow, type IntakeJobRecord, type IntakeMessage, type IntakeOutboxPort, type IntakePreflightOutcome, type PrintRenderHost,
@@ -111,9 +111,11 @@ function world(opts: Opts = {}) {
   });
   const outbox: IntakeOutboxPort & { messages: Leased[]; state: typeof outboxState; expireLeases(): void; enqueue(payload?: Record<string, unknown>, id?: string): Leased } = {
     messages, state: outboxState,
-    async claim({ topics, limit }) {
+    async claim({ topics, limit, maxAttempts }) {
       const due = messages.filter(m => m.status === "pending" && topics.includes(m.topic)).slice(0, limit);
-      return due.map(m => { m.status = "leased"; (m as { attempts: number }).attempts += 1; (m as { claimToken: string }).claimToken = randomUUID(); return { ...m }; });
+      const spent = due.filter(m => m.attempts >= maxAttempts); spent.forEach(m => { m.status = "dead"; });
+      const live = due.filter(m => m.attempts < maxAttempts);
+      return { claimed: live.map(m => { m.status = "leased"; (m as { attempts: number }).attempts += 1; (m as { claimToken: string }).claimToken = randomUUID(); return { ...m }; }), deadLettered: spent.map(m => ({ ...m })) };
     },
     async ack(id, token) {
       if (outboxState.failAckOnce) { outboxState.failAckOnce = false; throw new Error("crash before acknowledgement"); }
@@ -160,7 +162,7 @@ function world(opts: Opts = {}) {
   };
   const rights: RightsDecisionPort | undefined = opts.rights === null ? undefined : (opts.rights ?? { async decide(request) { return approve(request); } });
   const deps: ProductionIntakeDeps = {
-    outbox, store, renderer, storage: { async put(variant, hash) { calls.puts.push(`${variant}:${hash}`); } }, rights, licensedFonts: opts.fonts ?? new Map(), knownStorefronts: opts.knownStorefronts, now: () => NOW,
+    outbox, store, renderer, storage: { async put(variant, hash) { calls.puts.push(`${variant}:${hash}`); } }, rights, licensedFonts: opts.fonts ?? new Map(), knownStorefronts: opts.knownStorefronts === undefined ? new Set(["vynvori", "memeskins"]) : opts.knownStorefronts,
   };
   return { job, jobId, orderId, deps, outbox, calls, outcomes, events, exceptions, rows, links, eventPayload, run: () => runProductionIntake(deps, CONFIG, SIGNAL()), writeFor };
 }
@@ -369,6 +371,7 @@ test("API-R2-09: payment captured with a failed profile check never reaches huma
   } };
   ran(await runProductionIntake({ ...hard.deps, renderer: wrapped }, CONFIG, SIGNAL()));
   assert.equal(hard.job.state, "preflight_blocked"); assert.equal(reasonOf(hard), "RENDER_HARD_ERRORS"); assert.equal(hard.links.length, 0);
+  assert.equal(hard.events[0]?.payload.result, "blocked", "the event states the job's real outcome, not the clean report's");
 });
 
 test("unmeasured gradient and stroke analysis (null from the renderer) fail closed under hard checks and pass under advisory ones", async () => {
@@ -464,4 +467,79 @@ test("every blocked reason is recorded with a hash and a code, and every excepti
   }
   const w = world({ storefront: "memeskins" }); w.outbox.enqueue(); ran(await w.run());
   assert.match(w.exceptions[0]!.evidence, /^intake-evidence:[a-f0-9]{64}$/);
+});
+
+// ---- review findings (independent security review, 2026-12-20) ----------------------------------------------------------------------------
+
+test("a message whose attempts were spent before it came due is dead-lettered by the claim and its job still reaches exception", async () => {
+  const w = world(); const m = w.outbox.enqueue(); (m as { attempts: number }).attempts = 3;
+  const report = ran(await w.run());
+  assert.equal(report.deadLettered, 1); assert.equal(report.claimed, 0);
+  assert.equal(w.job.state, "production_exception"); assert.equal(w.exceptions[0]?.reason, "INTAKE_ATTEMPTS_EXHAUSTED");
+});
+
+test("the last delivery moves the job to exception BEFORE the message is dead-lettered; if that fails the message stays leased and the next claim finishes it", async () => {
+  const w = world({ render: () => ({ kind: "transient", code: "RENDER_TIMEOUT" }) }); w.outbox.enqueue();
+  for (let attempt = 1; attempt <= 2; attempt += 1) { ran(await w.run()); w.outbox.expireLeases(); }
+  const real = w.deps.store.markException; let broken = true;
+  const flaky: ProductionIntakeDeps = { ...w.deps, store: { ...w.deps.store, async markException(...args) { if (broken) throw new Error("db blip"); return real(...args); } } };
+  const third = ran(await runProductionIntake(flaky, CONFIG, SIGNAL()));
+  assert.deepEqual(third.unresolved, [w.jobId]);
+  assert.equal(w.outbox.messages[0]?.status, "leased", "not dead-lettered: the job would have been stranded");
+  assert.equal(w.job.state, "preflight_pending");
+  broken = false; w.outbox.expireLeases();
+  const fourth = ran(await runProductionIntake(flaky, CONFIG, SIGNAL()));
+  assert.equal(fourth.deadLettered, 1); assert.deepEqual(fourth.unresolved, []);
+  assert.equal(w.outbox.messages[0]?.status, "dead"); assert.equal(w.job.state, "production_exception");
+});
+
+test("a clean asset quarantined while the renders ran is caught before anything is stored, and the next pass blocks it", async () => {
+  let ref: ReturnType<typeof world> | undefined;
+  const w = world({ render: request => { if (request.outputVariant === "qa_proof") (ref!.job.assets as IntakeAssetRow[])[0] = cleanRow({ scanStatus: "quarantined" }); return null; } }); ref = w; w.outbox.enqueue();
+  assert.equal(ran(await w.run()).retried, 1);
+  assert.equal(w.job.state, "preflight_pending"); assert.equal(w.rows.size, 0, "no manifest stored under a stale report"); assert.equal(w.calls.recordOutcome, 0);
+  w.outbox.expireLeases(); ran(await w.run());
+  assert.equal(w.job.state, "preflight_blocked"); assert.equal(reasonOf(w), "ASSET_QUARANTINED");
+});
+
+test("a worker that read a stale state cannot push a job another worker already advanced into exception", async () => {
+  let ref: ReturnType<typeof world> | undefined;
+  const w = world({ render: () => { ref!.job.state = "awaiting_human_qa"; return { kind: "failed", code: "SCENE_HASH_MISMATCH" }; } }); ref = w; w.outbox.enqueue();
+  assert.equal(ran(await w.run()).acknowledged, 1);
+  assert.equal(w.job.state, "awaiting_human_qa"); assert.equal(w.calls.markException, 0);
+});
+
+test("an absent brand allow-list or a non-Map font registry closes the runner; an empty allow-list refuses every job", async () => {
+  const w = world(); w.outbox.enqueue();
+  assert.deepEqual(await runProductionIntake({ ...w.deps, knownStorefronts: undefined }, CONFIG, SIGNAL()), { state: "closed", reason: "PORT_ABSENT" });
+  assert.deepEqual(await runProductionIntake({ ...w.deps, licensedFonts: {} as never }, CONFIG, SIGNAL()), { state: "closed", reason: "PORT_ABSENT" });
+  assert.equal(w.outbox.messages[0]?.status, "pending");
+  ran(await runProductionIntake({ ...w.deps, knownStorefronts: new Set() }, CONFIG, SIGNAL()));
+  assert.equal(w.exceptions[0]?.reason, "STOREFRONT_UNKNOWN");
+});
+
+test("config values above the database's own ceilings close the runner instead of throwing every pass", () => {
+  const good = { M5_INTAKE_BATCH_LIMIT: "10", M5_INTAKE_LEASE_SECONDS: "300", M5_INTAKE_MAX_ATTEMPTS: "3", M5_INTAKE_RETRY_AFTER_SECONDS: "60" };
+  for (const [key, ok, over] of [["M5_INTAKE_BATCH_LIMIT", "1000", "1001"], ["M5_INTAKE_LEASE_SECONDS", "86400", "86401"], ["M5_INTAKE_MAX_ATTEMPTS", "10000", "10001"], ["M5_INTAKE_RETRY_AFTER_SECONDS", "2592000", "2592001"]] as const) {
+    assert.equal(intakeConfig({ ...good, [key]: ok }).state, "open", key);
+    const state = intakeConfig({ ...good, [key]: over }); assert.equal(state.state, "closed", key); assert.deepEqual(state.state === "closed" && state.invalid, [key]);
+  }
+});
+
+test("a message whose aggregate is not the order its payload names is poison; an unexpected error reports its class and never its message", async () => {
+  const w = world(); const m = w.outbox.enqueue(); (m as { aggregateId: string }).aggregateId = "order_other";
+  assert.equal(ran(await w.run()).deadLettered, 1); assert.equal(w.outbox.state.failCalls[0]?.errorCode, "MESSAGE_INVALID");
+  const boom = world(); boom.outbox.enqueue();
+  const report = ran(await runProductionIntake({ ...boom.deps, store: { ...boom.deps.store, async readJob() { throw new TypeError("secret 12 Main St"); } } }, CONFIG, SIGNAL()));
+  assert.deepEqual(report.jobs.map(j => j.outcome), ["error:TypeError"]); assert.doesNotMatch(JSON.stringify(report), /Main St/);
+});
+
+test("a wrong output variant from the renderer is a contract breach, not a stored manifest", async () => {
+  const w = world(); w.outbox.enqueue();
+  const inner = w.deps.renderer;
+  const lying: PrintRenderHost = { engineVersion: ENGINE, async render(request, ports, signal) {
+    return inner.render(request, { ...ports, store: { get: ports.store.get, putOnce: (key, write) => ports.store.putOnce(key, { ...write, manifest: { ...write.manifest, outputVariant: request.outputVariant === "print_master" ? "qa_proof" : "print_master" } }) } }, signal);
+  } };
+  ran(await runProductionIntake({ ...w.deps, renderer: lying }, CONFIG, SIGNAL()));
+  assert.equal(w.job.state, "production_exception"); assert.equal(w.exceptions[0]?.reason, "RENDER_HOST_CONTRACT"); assert.equal(w.rows.size, 0);
 });

@@ -45,7 +45,7 @@ import { ProductionStorageError, createRenderManifestStore, type ProductionArtif
 
 export const INTAKE_CONFIG_KEYS = Object.freeze({
   batchLimit: "M5_INTAKE_BATCH_LIMIT", // messages leased per pass
-  leaseSeconds: "M5_INTAKE_LEASE_SECONDS", // how long one pass owns a message before another worker may take it (must exceed a render)
+  leaseSeconds: "M5_INTAKE_LEASE_SECONDS", // how long one pass owns a message before another worker may take it (must exceed batchLimit x one job's render time: all leased messages are processed in turn, and a message whose lease lapses is reclaimed by another pass, spends an attempt and renders again)
   maxAttempts: "M5_INTAKE_MAX_ATTEMPTS", // deliveries of one message before it is dead-lettered and its jobs go to production_exception
   retryAfterSeconds: "M5_INTAKE_RETRY_AFTER_SECONDS", // delay before a failed delivery is due again
 });
@@ -54,14 +54,16 @@ export type IntakeConfigState =
   | Readonly<{ state: "open"; config: IntakeConfig }>
   | Readonly<{ state: "closed"; missing: string[]; invalid: string[] }>;
 
-/** Positive plain-decimal integers only. Anything else closes the runner; nothing is guessed. */
+/** The database's own ceilings for these arguments (claim and fail validate them): a value above one closes the runner instead of throwing every pass. */
+const CONFIG_CEILING: Readonly<Record<keyof IntakeConfig, number>> = Object.freeze({ batchLimit: 1000, leaseSeconds: 86_400, maxAttempts: 10_000, retryAfterSeconds: 86_400 * 30 });
+/** Positive plain-decimal integers within the ceilings. Anything else closes the runner; nothing is guessed. */
 export function intakeConfig(env: Readonly<Record<string, string | undefined>>): IntakeConfigState {
   const values: Record<string, number> = {}, missing: string[] = [], invalid: string[] = [];
   for (const [field, key] of Object.entries(INTAKE_CONFIG_KEYS)) {
     const raw = env[key];
     if (raw === undefined || raw === "") { missing.push(key); continue; }
     const value = /^[1-9][0-9]{0,15}$/.test(raw) ? Number(raw) : Number.NaN;
-    if (!Number.isSafeInteger(value)) { invalid.push(key); continue; }
+    if (!Number.isSafeInteger(value) || value > CONFIG_CEILING[field as keyof IntakeConfig]) { invalid.push(key); continue; }
     values[field] = value;
   }
   if (missing.length > 0 || invalid.length > 0) return Object.freeze({ state: "closed" as const, missing, invalid });
@@ -77,7 +79,8 @@ export const INTAKE_SOURCE_FORMATS: ReadonlySet<string> = new Set(["png", "jpeg"
 export type IntakeMessage = Readonly<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: Record<string, unknown>; attempts: number; claimToken: string }>;
 /** Implemented over M4's `ackOutbox` and `failOutbox` plus a topic-filtered claim (`@vynvori/db/production-intake-store`). */
 export interface IntakeOutboxPort {
-  claim(options: Readonly<{ topics: readonly string[]; limit: number; leaseSeconds: number; maxAttempts: number }>): Promise<IntakeMessage[]>;
+  /** `deadLettered` are messages whose attempts were already spent when they came due: the claim dead-letters them and hands them back so their jobs are not stranded. */
+  claim(options: Readonly<{ topics: readonly string[]; limit: number; leaseSeconds: number; maxAttempts: number }>): Promise<{ claimed: IntakeMessage[]; deadLettered: IntakeMessage[] }>;
   ack(id: string, claimToken: string): Promise<void>;
   fail(id: string, claimToken: string, options: Readonly<{ retryAfterSeconds: number; maxAttempts: number; errorCode: string }>): Promise<"pending" | "dead">;
 }
@@ -143,11 +146,10 @@ export type ProductionIntakeDeps = Readonly<{
   rights: RightsDecisionPort | undefined;
   /** The licensed font files, by font asset id. An empty map blocks every text layer (nothing is licensed until the founder decides). */
   licensedFonts: ReadonlyMap<string, LicensedFontV1>;
-  /** Optional allow-list of brands. A job for another brand is an exception, never a default (D13). */
-  knownStorefronts?: ReadonlySet<string> | undefined;
-  now: () => Date;
+  /** The brands this deployment may print for. A job for another brand is an exception, never a default (D13). Absent closes the runner; an empty set refuses every job. */
+  knownStorefronts: ReadonlySet<string> | undefined;
 }>;
-type LiveDeps = ProductionIntakeDeps & { rights: RightsDecisionPort };
+type LiveDeps = ProductionIntakeDeps & { rights: RightsDecisionPort; knownStorefronts: ReadonlySet<string> };
 
 // ---- helpers --------------------------------------------------------------------------------------------------------------------------------
 
@@ -330,17 +332,26 @@ async function settle(deps: ProductionIntakeDeps, jobId: string): Promise<LineRe
 }
 
 async function moveToException(deps: ProductionIntakeDeps, jobId: string, reason: string, evidence: string): Promise<LineResult> {
+  // Re-read first: a worker that started from a stale read must not push a job another worker has already advanced.
+  const current = await deps.store.readJob(jobId);
+  if (!current) return { kind: "poison", code: "JOB_NOT_FOUND" };
+  if (!RESUMABLE.has(current.state)) return done(current.state);
   try { return done(await deps.store.markException(jobId, reason, evidence)); }
   catch (error) { if (isDefiner(error, "STATE_CONFLICT", "NOT_FOUND")) return settle(deps, jobId); throw error; }
 }
 
-function preflightEvent(deps: ProductionIntakeDeps, job: IntakeJobRecord, report: PreflightReportV2, correlation: string): PreflightCompletedEventV1 {
+/**
+ * `occurredAt` is the paid event's `verifiedAt`, not the clock: the body is part of the outbox row's payload hash, so a replay of the same
+ * report must be byte-identical (a different timestamp would be an EVENT_CONFLICT that rolls the state change back). The wall-clock time of
+ * the decision is the outbox row's own `created_at`. `result` is the job's real outcome, never the report's alone.
+ */
+function preflightEvent(job: IntakeJobRecord, report: PreflightReportV2, occurredAt: string, correlation: string, result: PreflightReportV2["result"] = report.result): PreflightCompletedEventV1 {
   const key = `preflight_completed:${job.jobId}:${report.reportSha256}`;
   return PreflightCompletedEventV1Schema.parse({
-    eventId: key, eventType: "composition.preflight_completed.v1", occurredAt: deps.now().toISOString(), producer: "vynvori-production", schemaVersion: 1,
+    eventId: key, eventType: "composition.preflight_completed.v1", occurredAt, producer: "vynvori-production", schemaVersion: 1,
     aggregateType: "production_job", aggregateId: job.jobId, correlationId: `intake:${correlation}`.slice(0, 160).replace(/[^A-Za-z0-9._:-]/g, "_"), idempotencyKey: key,
     payload: { productionJobId: job.jobId, storefrontId: job.storefrontId, compositionVersionId: job.compositionVersionId, sceneSha256: job.sceneSha256,
-      printProfileId: job.printProfileId, printProfileVersion: job.printProfileVersion, result: report.result, reportSha256: report.reportSha256 },
+      printProfileId: job.printProfileId, printProfileVersion: job.printProfileVersion, result, reportSha256: report.reportSha256 },
   });
 }
 
@@ -367,7 +378,7 @@ async function blockWithoutReport(deps: ProductionIntakeDeps, job: IntakeJobReco
 const factsOf = (issues: readonly PreflightIssueV2[]) => [...issues].map(issue => ({ code: issue.code, zoneId: issue.zoneId, layerId: issue.layerId, detail: issue.detail }))
   .sort((a, b) => compareText(canonicalJson(a), canonicalJson(b)));
 
-async function processJob(deps: LiveDeps, message: IntakeMessage, line: { jobId: string; medusaOrderId: string; storefrontId: string; compositionVersionId: string; sceneSha256: string }, signal: AbortSignal): Promise<LineResult> {
+async function processJob(deps: LiveDeps, message: IntakeMessage, line: { jobId: string; medusaOrderId: string; storefrontId: string; compositionVersionId: string; sceneSha256: string; verifiedAt: string }, signal: AbortSignal): Promise<LineResult> {
   const loaded = await deps.store.readJob(line.jobId);
   if (!loaded) return { kind: "poison", code: "JOB_NOT_FOUND" };
   let job: IntakeJobRecord = loaded;
@@ -378,7 +389,7 @@ async function processJob(deps: LiveDeps, message: IntakeMessage, line: { jobId:
   const except = (reason: string) => moveToException(deps, job.jobId, reason, evidenceRef(intakeEvidenceSha256(job, "verification", [reason])));
   // D13: a missing or unknown brand is an exception, never a default.
   if (job.storefrontId !== line.storefrontId) return except("STOREFRONT_MISMATCH");
-  if (deps.knownStorefronts && !deps.knownStorefronts.has(job.storefrontId)) return except("STOREFRONT_UNKNOWN");
+  if (!deps.knownStorefronts.has(job.storefrontId)) return except("STOREFRONT_UNKNOWN");
 
   const sceneParsed = CompositionSceneV1Schema.safeParse(job.scene);
   if (!sceneParsed.success) return except("JOB_RECORD_INVALID");
@@ -402,7 +413,7 @@ async function processJob(deps: LiveDeps, message: IntakeMessage, line: { jobId:
   try { early = runPrintPreflight({ compositionVersionId: job.compositionVersionId, scene, profile: job.profile, assets: new Map(), fonts: deps.licensedFonts, supportedSourceFormats: INTAKE_SOURCE_FORMATS }); }
   catch (error) { if (error instanceof PreflightInputError) return exceptionNow("JOB_RECORD_INVALID"); throw error; }
   if (early.result === "profile_incomplete") {
-    return recordOutcome(deps, job, { outcome: "blocked", reportSha256: early.reportSha256, reason: "PROFILE_INCOMPLETE" }, preflightEvent(deps, job, early, message.idempotencyKey));
+    return recordOutcome(deps, job, { outcome: "blocked", reportSha256: early.reportSha256, reason: "PROFILE_INCOMPLETE" }, preflightEvent(job, early, line.verifiedAt, message.idempotencyKey));
   }
   // The stored definition hash is the one every manifest binds: a profile whose bytes are not the stored ones is never rendered.
   if (early.profileDefinitionSha256 !== job.profileDefinitionSha256) return exceptionNow("JOB_RECORD_INVALID");
@@ -448,6 +459,16 @@ async function processJob(deps: LiveDeps, message: IntakeMessage, line: { jobId:
   catch (error) { if (error instanceof PreflightInputError) return exceptionNow("JOB_RECORD_INVALID"); throw error; }
   if (report.profileDefinitionSha256 === null) return exceptionNow("JOB_RECORD_INVALID");
 
+  // 4b. The scan state was read at the start and a clean asset can still be quarantined (clean -> quarantined is a legal edge) while the
+  //     renders ran. Re-read it before anything is stored; a change is a retry, and the next pass blocks at verification.
+  const reread = await deps.store.readJob(job.jobId);
+  if (!reread) return { kind: "poison", code: "JOB_NOT_FOUND" };
+  if (!RESUMABLE.has(reread.state)) return done(reread.state);
+  for (const image of visibleSubjects(scene).images.values()) {
+    const row = reread.assets.find(asset => asset.assetId === image.assetId);
+    if (!row || row.sha256 !== image.sha256 || row.scanStatus !== "clean") return { kind: "retry", code: "ASSET_SCAN_CHANGED", exhausted: "ASSET_VERIFICATION_EXHAUSTED" };
+  }
+
   // 5. Persist both manifests (object first, then the immutable row), bound to this report. A manifest that already exists under a
   //    DIFFERENT report is a non-reproducible render: a human looks, nothing is overwritten.
   const manifestStore = createRenderManifestStore({ repository: deps.store.manifests, storage: deps.storage,
@@ -462,7 +483,7 @@ async function processJob(deps: LiveDeps, message: IntakeMessage, line: { jobId:
         continue;
       }
       const held = capture.held.get(key);
-      if (!held) return await exceptionNow("RENDER_HOST_CONTRACT");
+      if (!held || held.manifest.outputVariant !== variant) return await exceptionNow("RENDER_HOST_CONTRACT");
       const put = await manifestStore.putOnce(key, held);
       manifests.set(variant, { id: put.record.manifest.manifestId, state: put.record.result.state });
     }
@@ -475,21 +496,26 @@ async function processJob(deps: LiveDeps, message: IntakeMessage, line: { jobId:
     throw error;
   }
   const master = manifests.get("print_master") as { id: string; state: string }, proof = manifests.get("qa_proof") as { id: string; state: string };
-  const event = preflightEvent(deps, job, report, message.idempotencyKey);
+  const decisionEvent = (result?: PreflightReportV2["result"]) => preflightEvent(job, report, line.verifiedAt, message.idempotencyKey, result);
 
   // 6. The decision. Anything but a clean report AND two clean renders is blocked, with the report hash as evidence.
-  if (report.result !== "passed") return recordOutcome(deps, job, { outcome: "blocked", reportSha256: report.reportSha256, reason: "PREFLIGHT_HARD_ISSUES" }, event);
-  if (master.state !== "rendered" || proof.state !== "rendered") return recordOutcome(deps, job, { outcome: "blocked", reportSha256: report.reportSha256, reason: "RENDER_HARD_ERRORS" }, event);
+  if (report.result !== "passed") return recordOutcome(deps, job, { outcome: "blocked", reportSha256: report.reportSha256, reason: "PREFLIGHT_HARD_ISSUES" }, decisionEvent());
+  if (master.state !== "rendered" || proof.state !== "rendered") return recordOutcome(deps, job, { outcome: "blocked", reportSha256: report.reportSha256, reason: "RENDER_HARD_ERRORS" }, decisionEvent("blocked"));
   try { await deps.store.manifests.link(proof.id, master.id); }
   catch (error) { return exceptionNow(isDefiner(error, "REPLAY_CONTENT_MISMATCH", "BINDING_MISMATCH") ? "RENDER_NOT_REPRODUCIBLE" : "JOB_RECORD_INVALID"); }
-  return recordOutcome(deps, job, { outcome: "passed", reportSha256: report.reportSha256, proofManifestId: proof.id, masterManifestId: master.id, evidenceRef: verificationEvidence }, event);
+  return recordOutcome(deps, job, { outcome: "passed", reportSha256: report.reportSha256, proofManifestId: proof.id, masterManifestId: master.id, evidenceRef: verificationEvidence }, decisionEvent());
 }
 
 // ---- the runner --------------------------------------------------------------------------------------------------------------------------------
 
 export type IntakeRunReport =
   | Readonly<{ state: "closed"; reason: "CONFIG" | "RIGHTS_PORT_ABSENT" | "PORT_ABSENT" }>
-  | Readonly<{ state: "ran"; claimed: number; acknowledged: number; retried: number; deadLettered: number; staleClaims: number; jobs: readonly Readonly<{ jobId: string; outcome: string }>[] }>;
+  | Readonly<{
+    state: "ran"; claimed: number; acknowledged: number; retried: number; deadLettered: number; staleClaims: number;
+    /** Jobs whose message is spent but whose move to production_exception failed this pass. A message left leased is dead-lettered and tried again at the next claim; one already dead needs an operator (S14 stuck-job detection also finds it). */
+    unresolved: readonly string[];
+    jobs: readonly Readonly<{ jobId: string; outcome: string }>[];
+  }>;
 
 type Settled =
   | Readonly<{ kind: "ack" }>
@@ -498,17 +524,23 @@ type Settled =
 
 async function handleMessage(deps: LiveDeps, message: IntakeMessage, signal: AbortSignal, jobs: { jobId: string; outcome: string }[]): Promise<Settled> {
   const parsed = OrderPaidVerifiedEventV1Schema.safeParse(message.payload);
-  if (message.topic !== ORDER_PAID_VERIFIED_TOPIC || !parsed.success || parsed.data.idempotencyKey !== message.idempotencyKey) return { kind: "poison", code: "MESSAGE_INVALID" };
+  if (message.topic !== ORDER_PAID_VERIFIED_TOPIC || !parsed.success || parsed.data.idempotencyKey !== message.idempotencyKey
+    || message.aggregateId !== parsed.data.payload.medusaOrderId) return { kind: "poison", code: "MESSAGE_INVALID" };
   const event = parsed.data;
   const retries: { jobId: string; code: string; exhausted: string }[] = [];
   let poison: string | null = null;
   for (const line of event.payload.lines) {
-    let result: LineResult;
+    let result: LineResult, note: string | null = null;
     try {
       result = await processJob(deps, message, { jobId: line.productionJobId, medusaOrderId: event.payload.medusaOrderId, storefrontId: event.payload.storefrontId,
-        compositionVersionId: line.compositionVersionId, sceneSha256: line.sceneSha256 }, signal);
-    } catch { result = { kind: "retry", code: "INTAKE_UNEXPECTED", exhausted: "INTAKE_ATTEMPTS_EXHAUSTED" }; }
-    jobs.push({ jobId: line.productionJobId, outcome: result.kind === "done" ? result.state : `${result.kind}:${result.code}` });
+        compositionVersionId: line.compositionVersionId, sceneSha256: line.sceneSha256, verifiedAt: event.payload.verifiedAt }, signal);
+    } catch (error) {
+      // The class name only (never the message, which may carry ids or query text) so an operator can tell a bug from an outage.
+      const name = error instanceof Error && /^[A-Za-z0-9]{1,40}$/.test(error.name) ? error.name : "unknown";
+      result = { kind: "retry", code: "INTAKE_UNEXPECTED", exhausted: "INTAKE_ATTEMPTS_EXHAUSTED" };
+      note = `error:${name}`;
+    }
+    jobs.push({ jobId: line.productionJobId, outcome: note ?? (result.kind === "done" ? result.state : `${result.kind}:${result.code}`) });
     if (result.kind === "retry") retries.push({ jobId: line.productionJobId, code: result.code, exhausted: result.exhausted });
     else if (result.kind === "poison") poison ??= result.code;
   }
@@ -525,6 +557,13 @@ async function exhaust(deps: ProductionIntakeDeps, jobId: string, reason: string
   await moveToException(deps, jobId, safeCode(reason, "INTAKE_ATTEMPTS_EXHAUSTED"), evidenceRef(intakeEvidenceSha256(job, "verification", [reason])));
 }
 
+/** Tries to exhaust every job; the ones that could not be moved are returned (never thrown, so one failure does not hide the others). */
+async function exhaustAll(deps: ProductionIntakeDeps, lines: readonly { jobId: string; exhausted: string }[]): Promise<string[]> {
+  const failed: string[] = [];
+  for (const line of lines) { try { await exhaust(deps, line.jobId, line.exhausted); } catch { failed.push(line.jobId); } }
+  return failed;
+}
+
 /**
  * ONE pass of the in-process claim-and-ack runner (G-08): claim up to `batchLimit` due `commerce.order_paid_verified.v1` messages
  * (topic-filtered, so another consumer's messages are never leased or failed by this one), process every line of each, and acknowledge
@@ -533,29 +572,39 @@ async function exhaust(deps: ProductionIntakeDeps, jobId: string, reason: string
 export async function runProductionIntake(deps: ProductionIntakeDeps, configState: IntakeConfigState, signal: AbortSignal): Promise<IntakeRunReport> {
   if (configState.state !== "open") return { state: "closed", reason: "CONFIG" };
   if (!deps.rights) return { state: "closed", reason: "RIGHTS_PORT_ABSENT" };
-  if (!deps.renderer || !deps.store || !deps.storage || !deps.outbox) return { state: "closed", reason: "PORT_ABSENT" };
+  if (!deps.renderer || !deps.store || !deps.storage || !deps.outbox || !deps.knownStorefronts || !(deps.licensedFonts instanceof Map)) return { state: "closed", reason: "PORT_ABSENT" };
   if (!(signal instanceof AbortSignal)) throw new TypeError("production intake needs an AbortSignal");
   const config = configState.config, live = deps as LiveDeps;
-  const messages = await deps.outbox.claim({ topics: [ORDER_PAID_VERIFIED_TOPIC], limit: config.batchLimit, leaseSeconds: config.leaseSeconds, maxAttempts: config.maxAttempts });
+  const { claimed, deadLettered: spent } = await deps.outbox.claim({ topics: [ORDER_PAID_VERIFIED_TOPIC], limit: config.batchLimit, leaseSeconds: config.leaseSeconds, maxAttempts: config.maxAttempts });
   const jobs: { jobId: string; outcome: string }[] = [];
+  const unresolved: string[] = [];
   let acknowledged = 0, retried = 0, deadLettered = 0, staleClaims = 0;
-  for (const message of messages) {
+  // Messages whose attempts were spent before this pass: already dead-lettered by the claim, so their jobs are moved to exception now.
+  for (const message of spent) {
+    deadLettered += 1;
+    const parsed = OrderPaidVerifiedEventV1Schema.safeParse(message.payload);
+    if (parsed.success) unresolved.push(...await exhaustAll(live, parsed.data.payload.lines.map(line => ({ jobId: line.productionJobId, exhausted: "INTAKE_ATTEMPTS_EXHAUSTED" }))));
+  }
+  for (const message of claimed) {
     const settled = await handleMessage(live, message, signal, jobs);
     try {
       if (settled.kind === "ack") { await deps.outbox.ack(message.id, message.claimToken); acknowledged += 1; continue; }
+      if (settled.kind === "retry" && message.attempts >= config.maxAttempts) {
+        // This delivery is the last one: stop the jobs waiting BEFORE the message is dead-lettered. If a job cannot be moved now, the message is
+        // left leased: its lease lapses, the next claim dead-letters it and hands it back, and the move is tried again.
+        const failed = await exhaustAll(live, settled.lines);
+        if (failed.length > 0) { unresolved.push(...failed); continue; }
+      }
       const failed = await deps.outbox.fail(message.id, message.claimToken, {
         retryAfterSeconds: config.retryAfterSeconds, errorCode: settled.code,
         // A poison message is dead-lettered at once by naming the attempts it has already used as the cap.
         maxAttempts: settled.kind === "poison" ? message.attempts : config.maxAttempts,
       });
-      if (failed === "dead") {
-        deadLettered += 1;
-        if (settled.kind === "retry") for (const line of settled.lines) await exhaust(live, line.jobId, line.exhausted);
-      } else retried += 1;
+      if (failed === "dead") deadLettered += 1; else retried += 1;
     } catch (error) {
       if (codeOf(error) === "STALE_CLAIM") { staleClaims += 1; continue; } // the lease expired and another worker owns the message now
       throw error;
     }
   }
-  return { state: "ran", claimed: messages.length, acknowledged, retried, deadLettered, staleClaims, jobs };
+  return { state: "ran", claimed: claimed.length, acknowledged, retried, deadLettered, staleClaims, unresolved, jobs };
 }

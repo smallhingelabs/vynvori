@@ -101,10 +101,10 @@ test("intake store against disposable PostgreSQL: reads, topic-filtered claim, a
     await t.test("claimOutboxTopics leases only the named topic; a second claim finds nothing; ack and fail match the claim token", async () => {
       await newJob(); await newJob();
       await enqueueOutbox(pool as never, { topic: "other.topic.v1", aggregateId: "agg_other", idempotencyKey: "other-key-1", payload: { x: 1 } });
-      const claimed = await outbox.claim({ topics: [TOPIC], limit: 1, leaseSeconds: 300, maxAttempts: 3 });
+      const { claimed } = await outbox.claim({ topics: [TOPIC], limit: 1, leaseSeconds: 300, maxAttempts: 3 });
       assert.equal(claimed.length, 1); assert.equal(claimed[0]!.topic, TOPIC); assert.equal(claimed[0]!.attempts, 1); assert.match(claimed[0]!.claimToken, /^[0-9a-f-]{36}$/);
       assert.equal((await q("SELECT state FROM vynvori_commerce.integration_outbox WHERE idempotency_key='other-key-1'")).rows[0]!.state, "pending", "another consumer's message is never leased");
-      const rest = await outbox.claim({ topics: [TOPIC], limit: 50, leaseSeconds: 300, maxAttempts: 3 });
+      const { claimed: rest } = await outbox.claim({ topics: [TOPIC], limit: 50, leaseSeconds: 300, maxAttempts: 3 });
       assert.ok(rest.every(message => message.topic === TOPIC && message.id !== claimed[0]!.id), "a leased message is not claimed again");
       await assert.rejects(outbox.ack(claimed[0]!.id, randomUUID()), (error: unknown) => error instanceof CommerceStoreError && error.code === "STALE_CLAIM");
       await outbox.ack(claimed[0]!.id, claimed[0]!.claimToken);
@@ -115,6 +115,21 @@ test("intake store against disposable PostgreSQL: reads, topic-filtered claim, a
       // A retryable one stays pending with a delay.
       const retry = rest[1];
       if (retry) assert.equal(await outbox.fail(retry.id, retry.claimToken, { retryAfterSeconds: 60, maxAttempts: 3, errorCode: "RENDER_TIMEOUT" }), "pending");
+    });
+
+    await t.test("a message whose attempts were spent when it came due is dead-lettered BY the claim and handed back, not lost", async () => {
+      const { orderId } = await newJob();
+      const row = (await q("SELECT id::text AS id FROM vynvori_commerce.integration_outbox WHERE aggregate_id=$1 AND topic=$2", [orderId, TOPIC])).rows[0]!;
+      // The outbox guard allows only legal moves, so the state is reached the real way: three one-second leases that lapse unacknowledged.
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const leased = await outbox.claim({ topics: [TOPIC], limit: 50, leaseSeconds: 1, maxAttempts: 3 });
+        assert.ok(leased.claimed.some(m => m.id === row.id && m.attempts === attempt), `attempt ${attempt}`);
+        await new Promise(resolve => setTimeout(resolve, 1100));
+      }
+      const result = await outbox.claim({ topics: [TOPIC], limit: 50, leaseSeconds: 300, maxAttempts: 3 });
+      const mine = result.deadLettered.filter(m => m.id === row.id); assert.equal(mine.length, 1); assert.equal(mine[0]!.attempts, 3);
+      assert.ok(!result.claimed.some(m => m.id === row.id));
+      assert.equal((await q("SELECT state FROM vynvori_commerce.integration_outbox WHERE id=$1", [row.id])).rows[0]!.state, "dead");
     });
 
     await t.test("recordOutcome commits the definer's state change and the event's outbox row together; a replay after the move changes nothing", async () => {

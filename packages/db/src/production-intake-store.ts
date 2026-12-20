@@ -83,7 +83,7 @@ const positive = (value: unknown, max: number): number => {
  * would lease (and, by failing, spend attempts on) messages meant for another. Same lease, attempt-cap and dead-letter semantics, same
  * SKIP LOCKED single statement; acknowledge and fail with M4's `ackOutbox` and `failOutbox`, which match on the claim token.
  */
-export async function claimOutboxTopics(db: CommerceDb, options: Readonly<{ topics: readonly string[]; limit: number; leaseSeconds: number; maxAttempts: number }>): Promise<OutboxMessage[]> {
+export async function claimOutboxTopics(db: CommerceDb, options: Readonly<{ topics: readonly string[]; limit: number; leaseSeconds: number; maxAttempts: number }>): Promise<{ claimed: OutboxMessage[]; deadLettered: OutboxMessage[] }> {
   if (!Array.isArray(options?.topics) || options.topics.length < 1 || options.topics.length > 8 || !options.topics.every(topic => typeof topic === "string" && TOPIC.test(topic))) throw new RangeError("production intake: invalid topics");
   const limit = positive(options.limit, MAX_BATCH), lease = positive(options.leaseSeconds, 86_400), max = positive(options.maxAttempts, 10_000);
   const rows = (await db.query<Record<string, unknown>>(
@@ -93,16 +93,25 @@ export async function claimOutboxTopics(db: CommerceDb, options: Readonly<{ topi
         ORDER BY next_attempt_at, id LIMIT $1 FOR UPDATE SKIP LOCKED),
      exhausted AS (
        UPDATE vynvori_commerce.integration_outbox o SET state = 'dead', lease_until = NULL, claim_token = NULL, last_error = 'ATTEMPTS_EXHAUSTED'
-         FROM picked p WHERE o.id = p.id AND p.attempts >= $3 RETURNING o.id)
-     UPDATE vynvori_commerce.integration_outbox o SET state = 'in_flight', attempts = o.attempts + 1, lease_until = now() + make_interval(secs => $2),
-            claim_token = gen_random_uuid()
-       FROM picked p WHERE o.id = p.id AND p.attempts < $3
-     RETURNING o.id::text AS id, o.topic, o.aggregate_id, o.idempotency_key, o.payload, o.attempts, o.claim_token::text AS claim_token`,
+         FROM picked p WHERE o.id = p.id AND p.attempts >= $3
+       RETURNING o.id::text AS id, o.topic, o.aggregate_id, o.idempotency_key, o.payload, o.attempts, NULL::text AS claim_token, true AS dead),
+     leased AS (
+       UPDATE vynvori_commerce.integration_outbox o SET state = 'in_flight', attempts = o.attempts + 1, lease_until = now() + make_interval(secs => $2),
+              claim_token = gen_random_uuid()
+         FROM picked p WHERE o.id = p.id AND p.attempts < $3
+       RETURNING o.id::text AS id, o.topic, o.aggregate_id, o.idempotency_key, o.payload, o.attempts, o.claim_token::text AS claim_token, false AS dead)
+     SELECT * FROM leased UNION ALL SELECT * FROM exhausted`,
     [limit, lease, max, [...options.topics]])).rows;
-  return rows.sort((a, b) => (String(a.id) < String(b.id) ? -1 : 1)).map(row => ({
+  const toMessage = (row: Record<string, unknown>): OutboxMessage => ({
     id: String(row.id), topic: String(row.topic), aggregateId: String(row.aggregate_id), idempotencyKey: String(row.idempotency_key),
-    payload: row.payload as Record<string, unknown>, attempts: Number(row.attempts), claimToken: String(row.claim_token),
-  }));
+    payload: row.payload as Record<string, unknown>, attempts: Number(row.attempts), claimToken: row.claim_token === null ? "" : String(row.claim_token),
+  });
+  const byId = (a: OutboxMessage, b: OutboxMessage) => (a.id < b.id ? -1 : 1);
+  return {
+    claimed: rows.filter(row => row.dead === false).map(toMessage).sort(byId),
+    // A message dead-lettered by this claim: its attempts were spent when it came due (for example a lease that lapsed on the last attempt).
+    deadLettered: rows.filter(row => row.dead === true).map(toMessage).sort(byId),
+  };
 }
 
 /**
