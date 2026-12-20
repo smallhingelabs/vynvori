@@ -186,8 +186,8 @@ const definitions: Record<FlagKey, RegisteredFlag> = {
   // production database; a release still passes every check of production.print_release in the database.
   "production.qa_routes": {
     kind: "launch-gate", risk: "rights", owner: "M5",
-    description: "Staff QA API routes (service-to-service from the Medusa Admin extension) under /api/v1/production. Needs the M5_QA_* values and the staff assertion keys; never open in production.",
-    brands: [], deployments: [], requires: NO_REQUIREMENTS,
+    description: "Staff QA API routes (service-to-service from the Medusa Admin extension) under /api/v1/production. Needs the staging identity canary, the M5_QA_* values and the staff assertion keys; never open in production.",
+    brands: [], deployments: [], requires: { flags: ["identity.central_sso"], config: [] },
     evidence: ["ACC-17"], reviewBy: REVIEW_BY,
   },
 };
