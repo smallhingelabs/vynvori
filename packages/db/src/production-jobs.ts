@@ -5,7 +5,7 @@ import {
 } from "@vynvori/contracts/production-internal";
 
 /**
- * Production job store (M5 S6; ADR-0031 D3, D8, D9 and the S6 addendum). It talks to production 0004 through SECURITY DEFINER commands
+ * Production job store (M5 S6; ADR-0031 D3, D8, D9 and the S6 addendum). It talks to production 0004 through definer commands
  * only: this module never inserts, updates or deletes a table, and the database re-checks every edge and its evidence in the job guard.
  *
  * Rules this module cannot loosen:
