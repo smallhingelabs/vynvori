@@ -229,6 +229,34 @@ Code only: revert the PR. Nothing is deployed, no migration runs, no flag change
 
 No route, no database write, no secret, no URL fetch. The new surface is types and strict schemas: unknown keys are rejected, an approval cannot be expressed with uncleared rights, a render request has no field that could carry a URL or bytes, events carry ids and hashes only, and internal shapes are `server-only`. A reviewer should attack first: the public/internal split, whether `shownProofSha256` should be on the public deny-list, and whether `PrintProfileV2` should carry any further required field before a supplier is asked for values.
 
+**S6.** Security-critical (the release gate). An independent `security-reviewer` pass on 2026-12-20 found nothing critical. Tests cover:
+- definer-only writes, including an outsider with table grants and a TEMP-table forgery;
+- evidence checks that bind even the migration owner and survive replica mode;
+- a missing transition core failing closed;
+- every release denial in order;
+- holds of each scope;
+- QA hash binding, role, owner and step-up rules, and exact replays;
+- the two-person snapshot;
+- re-render invalidation and G2;
+- customer approval of the exact proof only;
+- order cancel through the core;
+- a draft profile never releasing;
+- rollback refusing with evidence;
+- races: release against re-render, duplicate release, parallel two-person approval, and a hold against a release in flight.
+
+Fixed in this PR:
+- (High) A hold could commit between the release's hold check and its COMMIT. `place_production_hold` now share-locks every job it covers, so it serialises with a release that holds the job lock. The race test fails without the lock.
+- (Medium) A customer who is also staff could lift a line-item or storefront hold covering their own job. A lift is now refused for anyone who owns any covered job.
+
+Accepted and recorded for the founder or later steps:
+- (i) All definers share one owner, so the writer checks are only as strong as that credential until the founder-run rollout gives each its own NOLOGIN owner. The evidence checks still bind the owner.
+- (ii) Roles, step-up, payment, rights and the flag are caller-asserted (S8 derives them from the verified staff session; the server fetches payment and rights inside the lock).
+- (iii) The same person may approve and release (separation of duties is a founder policy question).
+- (iv) A refund or dispute landing between the fetch and COMMIT is not seen. The age check bounds it, and S12 reconciliation must catch it.
+- (v) An unset two-person policy means one approver (plan default; S8 writes the founder's snapshot).
+- (vi) Rejection needs no step-up and is a permanent exception.
+- (vii) The job lock is held across the payment and rights calls. S8 must pass a bounded `signal`. No timeout value is invented here.
+
 **S5.** Security-critical (grants, private storage, immutable evidence). Covered by tests: immutability under replica mode, definer-only writes, a missing definer failing closed, cross-owner and stolen-token grants returning the same null, a master never grantable, single-use under 5-way concurrency, expiry and cancelled-job refusal, replay hash mismatch, and write-once objects. An independent `security-reviewer` pass on 2026-12-20 found nothing critical and no path that grants or serves a print master. Fixed in this PR: allowed PNG chunks now have fixed sizes, appear once and sit before the pixel data (so an allowed name cannot carry a free-form payload), a proof cannot share an artifact hash with a master (checked per job when recording and globally when issuing a grant), derivative hashes must be sorted and unique in SQL, and the store's `stored` or `exists` answer comes from the database. Still open and recorded for founder values or later steps: a maximum artifact size and a maximum grant lifetime (founder values, so none is invented; unset lifetime keeps minting closed), a job-state allow-list for who may be granted a proof (S6 and S10), a cap on outstanding grants per manifest, a key allow-list and size cap for `asset_facts`, and a replay after cancellation raising instead of returning the stored row. Not proven here: behaviour against the real R2 bucket (founder-owned) and the 2xx/412 semantics of the real service (the tests use a fake sender).
 
 **S4.** Security-critical. An independent `security-reviewer` pass on 2026-12-20 found nothing critical and no path from a request to a URL, file or fetch.

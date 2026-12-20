@@ -201,6 +201,10 @@ test("PostgreSQL: job store, Plane E guards, QA decisions, holds and the release
         assert.equal((await release(job.job)).created, true, scope);
       }
       await refused(placeHold(client, { holdId: randomUUID(), target: { scope: "storefront", storefrontId: "vynvori" }, reasonCode: "X_HOLD", evidenceRef: "ev", actorUserId: world.operator, actorRole: "customer" }), "ACTOR_NOT_ALLOWED");
+      const sf = randomUUID();
+      await placeHold(client, { holdId: sf, target: { scope: "storefront", storefrontId: "vynvori" }, reasonCode: "SF_HOLD", evidenceRef: "ev", actorUserId: world.operator, actorRole: "administrator" });
+      await refused(liftHold(client, { holdId: sf, actorUserId: world.owner, actorRole: "administrator", reasonCode: "SF_LIFT", evidenceRef: "ev" }), "ACTOR_NOT_ALLOWED");
+      await liftHold(client, { holdId: sf, actorUserId: world.operator, actorRole: "administrator", reasonCode: "SF_LIFT", evidenceRef: "ev" });
     });
 
     await t.test("QA decisions: bound to the current hashes, role and step-up checked, the owner never reviews, replays are exact", async () => {

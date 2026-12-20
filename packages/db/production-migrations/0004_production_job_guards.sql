@@ -564,6 +564,14 @@ BEGIN
     IF NOT FOUND THEN RAISE EXCEPTION 'NOT_FOUND' USING ERRCODE = 'no_data_found'; END IF;
     IF job_owner IS NOT DISTINCT FROM p_actor_user_id THEN PERFORM vynvori_production.check_code('ACTOR_NOT_ALLOWED'); END IF;
   END IF;
+  -- Serialise with a release in flight: take a share lock on every job the hold covers (in id order). A release holds its job's row lock
+  -- from the payment fetch to COMMIT, so the hold either waits for it (and lands after the release) or commits first (and the release,
+  -- whose definer runs in a later statement, sees it). Without this a hold could commit between the release's hold check and its COMMIT.
+  PERFORM 1 FROM vynvori_production.production_jobs j
+   WHERE (p_scope = 'job' AND j.id = p_job_id)
+      OR (p_scope = 'line_item' AND j.medusa_order_id = p_medusa_order_id AND j.medusa_line_item_id = p_medusa_line_item_id)
+      OR (p_scope = 'storefront' AND j.storefront_id = p_storefront_id)
+   ORDER BY j.id FOR SHARE;
   INSERT INTO vynvori_production.production_holds (id, scope, production_job_id, medusa_order_id, medusa_line_item_id, storefront_id, reason_code, evidence_ref, placed_by)
   VALUES (p_hold_id, p_scope, p_job_id, p_medusa_order_id, p_medusa_line_item_id, p_storefront_id, p_reason_code, p_evidence_ref, p_actor_user_id);
   RETURN true;
@@ -572,14 +580,18 @@ $fn$;
 
 CREATE FUNCTION vynvori_production.lift_production_hold(p_hold_id uuid, p_actor_user_id uuid, p_actor_role text, p_reason_code text, p_evidence_ref text) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
-DECLARE existing vynvori_production.production_hold_lifts%ROWTYPE; hold vynvori_production.production_holds%ROWTYPE; job_owner uuid;
+DECLARE existing vynvori_production.production_hold_lifts%ROWTYPE; hold vynvori_production.production_holds%ROWTYPE;
 BEGIN
   IF p_actor_role IS NULL OR p_actor_role NOT IN ('qa_reviewer', 'fulfilment_operator', 'administrator') THEN PERFORM vynvori_production.check_code('ACTOR_NOT_ALLOWED'); END IF;
   SELECT * INTO hold FROM vynvori_production.production_holds h WHERE h.id = p_hold_id;
   IF NOT FOUND THEN RAISE EXCEPTION 'NOT_FOUND' USING ERRCODE = 'no_data_found'; END IF;
-  IF hold.scope = 'job' THEN
-    SELECT j.owner_user_id INTO job_owner FROM vynvori_production.production_jobs j WHERE j.id = hold.production_job_id;
-    IF job_owner IS NOT DISTINCT FROM p_actor_user_id THEN PERFORM vynvori_production.check_code('ACTOR_NOT_ALLOWED'); END IF;
+  -- Whatever the scope, nobody lifts a hold that covers a job they own as a customer.
+  IF p_actor_user_id IS NULL OR EXISTS (SELECT 1 FROM vynvori_production.production_jobs j
+      WHERE j.owner_user_id = p_actor_user_id
+        AND ((hold.scope = 'job' AND j.id = hold.production_job_id)
+          OR (hold.scope = 'line_item' AND j.medusa_order_id = hold.medusa_order_id AND j.medusa_line_item_id = hold.medusa_line_item_id)
+          OR (hold.scope = 'storefront' AND j.storefront_id = hold.storefront_id))) THEN
+    PERFORM vynvori_production.check_code('ACTOR_NOT_ALLOWED');
   END IF;
   SELECT * INTO existing FROM vynvori_production.production_hold_lifts l WHERE l.hold_id = p_hold_id;
   IF FOUND THEN
