@@ -1,11 +1,15 @@
 {
   "version": 1,
   "purpose": "vynvori-production",
-  "requires": ["vynvori_identity", "vynvori_composition"],
+  "requires": [
+    "vynvori_identity",
+    "vynvori_composition"
+  ],
   "journalSchema": "vynvori_production_migrations",
   "migrations": [
     { "file": "0001_production_jobs_intake.sql", "sha256": "088b94a6981d5b9ae0ffa9fba44b88417b3a1a7f38b54460b3c6c97177abcc73" },
     { "file": "0002_print_profile_approvals.sql", "sha256": "7b13232bd4c01c71490b220b2ccd1a78100f4e89ae916bb6e37a983ebd406182" },
-    { "file": "0003_render_artifact_manifests.sql", "sha256": "ff38a88cea7967d313a8369a01991d90d4680364a5945f7aa3c57b086496ea5b" }
+    { "file": "0003_render_artifact_manifests.sql", "sha256": "ff38a88cea7967d313a8369a01991d90d4680364a5945f7aa3c57b086496ea5b" },
+    { "file": "0004_production_job_guards.sql", "sha256": "80a4be0e546cb25c7d69f474cf4d346c1774493157cf28445507ec344c666716" }
   ]
 }
