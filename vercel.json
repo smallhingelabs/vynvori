@@ -1,4 +1,4 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "git": { "deploymentEnabled": { "codex/m1b-central-identity": false } }
+  "git": { "deploymentEnabled": { "main": true, "*": false } }
 }
