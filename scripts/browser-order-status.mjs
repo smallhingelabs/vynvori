@@ -160,7 +160,10 @@ export async function runOrderScenarios({ browser, root, check, result, axe }) {
       });
       await scenario({ api: statusApi([lineOf(LINE_A, "Printing")]) }, async ({ page }) => {
         await page.waitForSelector("[data-op-state='ready']");
-        assert.deepEqual((await page.locator(".op-pill").allInnerTexts()).map(text => text.replace(/\s+/g, " ").trim()), ["Status: Printing"]);
+        // The visually hidden "Status:" and the label are separate inline pieces; engines differ on the space between them (WebKit drops it), so the whitespace is optional.
+        const pills = (await page.locator(".op-pill").allInnerTexts()).map(text => text.replace(/\s+/g, " ").trim());
+        assert.equal(pills.length, 1);
+        assert.match(pills[0], /^Status: ?Printing$/);
       });
     });
 
