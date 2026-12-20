@@ -21,7 +21,9 @@
 -- stored jsonb, so it cannot be forged), source, author, an effective window and an EXPIRY (a table with no expiry is never accepted: a
 -- stale rate must stop quoting). Approval is a separate act by an administrator who is not the author (admin-verified): draft -> approved
 -- -> revoked, history append-only. A table is ACTIVE at a time T when it is approved and T is inside its window; the active table of a
--- region is the highest approved version in its window. A draft, a revoked or an expired table is never active, so a region with no
+-- region is the highest NON-DRAFT version whose window holds the time, and only if that version is approved: a newer revoked version
+-- CLOSES the region (it never falls back to an older approved table), and a draft never closes or opens anything. A draft, a revoked
+-- or an expired table is never active, so a region with no
 -- active table is CLOSED (no ETA, no batch, no attach, no dispatch).
 --
 -- WHAT A BATCH IS. An Australian batch is opened only while the feature flag shipping.australia_batch is open (the caller passes the
@@ -261,11 +263,12 @@ $fn$;
 CREATE FUNCTION vynvori_production.active_shipping_rate_table(p_storefront_id text, p_region text, p_at timestamptz)
 RETURNS TABLE (table_id uuid, table_version integer, payload jsonb, payload_sha256 text, source text, effective_from timestamptz, expires_at timestamptz, verified_by uuid, verified_at timestamptz)
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fn$
-  SELECT t.id, t.table_version, t.payload, t.payload_sha256, t.source, t.effective_from, t.expires_at, t.verified_by, t.verified_at
-    FROM vynvori_production.shipping_rate_tables t
-   WHERE t.storefront_id = p_storefront_id AND t.region = p_region AND t.approval_status = 'approved'
-     AND p_at >= t.effective_from AND p_at < t.expires_at
-   ORDER BY t.table_version DESC LIMIT 1
+  SELECT c.id, c.table_version, c.payload, c.payload_sha256, c.source, c.effective_from, c.expires_at, c.verified_by, c.verified_at
+    FROM (SELECT t.* FROM vynvori_production.shipping_rate_tables t
+           WHERE t.storefront_id = p_storefront_id AND t.region = p_region AND t.approval_status IN ('approved', 'revoked')
+             AND p_at >= t.effective_from AND p_at < t.expires_at
+           ORDER BY t.table_version DESC LIMIT 1) c
+   WHERE c.approval_status = 'approved'
 $fn$;
 
 CREATE FUNCTION vynvori_production.create_shipping_rate_table(p_id uuid, p_storefront_id text, p_region text, p_payload jsonb, p_source text,

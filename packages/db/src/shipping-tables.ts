@@ -10,7 +10,8 @@ import { REF, UUID, CODE } from "./production-jobs";
  *  - A table version is immutable once stored. It carries a source reference, its author, an effective window and an EXPIRY (a table
  *    without an expiry is refused). The payload's SHA-256 is computed by the database from the stored jsonb.
  *  - Approval is a second human act: an administrator who is not the author, before expiry. Revocation is append-only history.
- *  - The ACTIVE table of a region is the highest approved version inside its window at the time asked. No active table means the
+ *  - The ACTIVE table of a region is the highest non-draft version inside its window at the time asked, and only if it is approved (a
+ *    newer revoked version closes the region; it never falls back to an older table). No active table means the
  *    region is CLOSED; this module returns the region's best row so the caller can say why, and `shippingRegionReadiness` in
  *    packages/commerce re-checks every condition (it never trusts the database's choice alone).
  *  - The payload is validated in full by `parseShippingRateTable` (packages/commerce) BEFORE it is stored and AFTER it is loaded; the
@@ -103,16 +104,14 @@ export async function getShippingRateTable(db: Query, tableId: string): Promise<
 }
 
 /**
- * The row to hand `shippingRegionReadiness`: the ACTIVE table of the region at `at` (approved, inside its window, highest version),
- * and when there is none, the region's highest-version approved row (so the answer can be "expired" or "not effective yet"), and
- * failing that its highest-version row of any status (so the answer can be "not approved"). `null` means the region has no table at all.
+ * The row to hand `shippingRegionReadiness`: the ACTIVE table of the region at `at`, and when there is none, the region's
+ * highest-version row of ANY status (so the answer can be "revoked", "expired", "not effective yet" or "not approved", and a newer
+ * revoked or draft version never lets an older approved one answer). `null` means the region has no table at all.
  */
 export async function getShippingRegionTable(db: Query, storefrontId: string, region: ShippingRegion, at: string): Promise<RateTableView | null> {
   requireShipping(STOREFRONT.test(storefrontId) && (region === "US" || region === "AU") && validTime(at));
   const active = (await db.query("SELECT table_id FROM vynvori_production.active_shipping_rate_table($1,$2,$3::timestamptz)", [storefrontId, region, at])).rows[0];
   if (active) return getShippingRateTable(db, String(active.table_id));
-  const best = (await db.query(
-    `SELECT ${COLUMNS} FROM vynvori_production.shipping_rate_tables WHERE storefront_id = $1 AND region = $2
-      ORDER BY (approval_status = 'approved') DESC, table_version DESC LIMIT 1`, [storefrontId, region])).rows[0];
+  const best = (await db.query(`SELECT ${COLUMNS} FROM vynvori_production.shipping_rate_tables WHERE storefront_id = $1 AND region = $2 ORDER BY table_version DESC LIMIT 1`, [storefrontId, region])).rows[0];
   return best ? view(best) : null;
 }
