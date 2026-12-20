@@ -171,13 +171,26 @@ const PRE_RELEASE_STATES: readonly PlaneEState[] = [
   "pending_asset_verification", "preflight_pending", "preflight_blocked", "awaiting_human_qa", "needs_customer_reapproval",
 ];
 
+/**
+ * Plane E superset (M5 plan F4, gaps G1 and G2; plans reconciliation C-09; root contract PR before M5 S6).
+ *
+ * G1: doc 22 maps a failure after preflight to `production_exception` ("`preflight_blocked` before QA, otherwise
+ * `production_exception`"), so the pre-release states `awaiting_human_qa`, `needs_customer_reapproval` and
+ * `approved_for_print` each have an edge to it. C-09 adds `pending_asset_verification -> production_exception` (M5 D13: a
+ * missing or unknown storefront at intake is an exception, never a default) and `preflight_pending -> production_exception`
+ * (a render failure, M5 S7). `preflight_blocked` keeps its retry and cancel exits only: it is the before-QA failure state.
+ *
+ * G2: docs 11 and 14 require a re-render to invalidate an existing QA approval. `approved_for_print -> awaiting_human_qa` is
+ * a guarded edge and is deliberately NOT in the graph: without an invalidation context it is denied (default deny), as the
+ * Plane C reopen edge is. See `mayReturnApprovedJobToQa`.
+ */
 export const PLANE_E_GRAPH = buildGraph<PlaneEState>([
-  ["pending_asset_verification", ["preflight_pending", "cancelled_before_release"]],
-  ["preflight_pending", ["awaiting_human_qa", "preflight_blocked", "cancelled_before_release"]],
+  ["pending_asset_verification", ["preflight_pending", "cancelled_before_release", "production_exception"]],
+  ["preflight_pending", ["awaiting_human_qa", "preflight_blocked", "cancelled_before_release", "production_exception"]],
   ["preflight_blocked", ["preflight_pending", "cancelled_before_release"]], // requires a new version/profile, then retry
-  ["awaiting_human_qa", ["approved_for_print", "needs_customer_reapproval", "cancelled_before_release"]],
-  ["needs_customer_reapproval", ["awaiting_human_qa", "cancelled_before_release"]], // explicit customer consent on a new proof
-  ["approved_for_print", ["released_to_partner", "cancelled_before_release"]],
+  ["awaiting_human_qa", ["approved_for_print", "needs_customer_reapproval", "cancelled_before_release", "production_exception"]],
+  ["needs_customer_reapproval", ["awaiting_human_qa", "cancelled_before_release", "production_exception"]], // explicit customer consent on a new proof
+  ["approved_for_print", ["released_to_partner", "cancelled_before_release", "production_exception"]],
   ["released_to_partner", ["printing", "production_exception"]],
   ["printing", ["printed", "production_exception"]],
   ["printed", ["packed", "production_exception"]],
@@ -189,7 +202,35 @@ export const PLANE_E_GRAPH = buildGraph<PlaneEState>([
   ["production_exception", ["production_exception"]], // staff intervention; recovery is a commercial remedy, not a silent remap
 ]);
 
-export function canTransitionPlaneE(from: PlaneEState, to: PlaneEState): boolean {
+const PROOF_SHA256 = /^[0-9a-f]{64}$/;
+
+/**
+ * Evidence for the guarded G2 edge `approved_for_print -> awaiting_human_qa` (M5 plan D8). "Material" is mechanical: the
+ * proof SHA-256 changed. A re-render that reproduces the approved SHA-256 is not a change and keeps the approval. The
+ * earlier approval must already be durably recorded as invalidated, so a stale approval can never release the new proof.
+ */
+export interface QaApprovalInvalidationContextV1 {
+  /** Lowercase hex SHA-256 of the proof the current QA approval is bound to. */
+  readonly approvedProofSha256: string;
+  /** Lowercase hex SHA-256 of the newly rendered proof. */
+  readonly currentProofSha256: string;
+  /** The earlier QA approval is durably recorded as invalidated (append-only evidence written before the transition). */
+  readonly approvalInvalidationRecorded: boolean;
+}
+
+export function mayReturnApprovedJobToQa(context: QaApprovalInvalidationContextV1): boolean {
+  return PROOF_SHA256.test(context.approvedProofSha256)
+    && PROOF_SHA256.test(context.currentProofSha256)
+    && context.approvedProofSha256 !== context.currentProofSha256
+    && context.approvalInvalidationRecorded === true;
+}
+
+/**
+ * Unconditional edges come from PLANE_E_GRAPH. The guarded G2 edge `approved_for_print -> awaiting_human_qa` is allowed only
+ * with an invalidation context that passes `mayReturnApprovedJobToQa`; the context is ignored for every other edge.
+ */
+export function canTransitionPlaneE(from: PlaneEState, to: PlaneEState, invalidation?: QaApprovalInvalidationContextV1): boolean {
+  if (from === "approved_for_print" && to === "awaiting_human_qa") return invalidation !== undefined && mayReturnApprovedJobToQa(invalidation);
   return canTransition(PLANE_E_GRAPH, from, to);
 }
 
