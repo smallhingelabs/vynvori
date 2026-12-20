@@ -1,6 +1,8 @@
 import http from "node:http";
 import { timingSafeEqual, randomUUID, createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { RenderInputError } from "./render/canonical.mjs";
+import { RENDER_BODY_MAX_BYTES, validateRenderRequest } from "./render/request.mjs";
 
 export function workerConfig(env) {
   if (!["local", "staging"].includes(env.M2_ENV) || env.VERCEL_ENV === "production") throw new Error("M2 environment required");
@@ -19,20 +21,48 @@ export function dryRun(body) {
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(body.requestId)) throw new Error("Invalid dry-run schema");
   return { version: 1, requestId: body.requestId, fixture: body.fixture, status: "dry_run", sha256: createHash("sha256").update("vynvori:m2:synthetic:v1").digest("hex"), printed: false };
 }
-export function createWorker(config, log = value => console.log(JSON.stringify(value))) {
+/**
+ * POST /v1/render/print (M5 S4, ADR-0031 D6). `renderer` is `null` unless BOTH every typed cap is set (render/config.mjs) AND the job,
+ * asset and store ports are wired; neither exists in this repository yet, so the route answers 503 RENDERER_CLOSED after authentication
+ * and schema validation. Bodies are capped, strict, and never carry a URL or bytes.
+ */
+async function handleRender(req, send, renderer) {
+  if (req.headers["content-type"] !== "application/json") return send(415, { code: "JSON_REQUIRED" });
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > RENDER_BODY_MAX_BYTES) { send(413, { code: "BODY_TOO_LARGE" }); req.resume(); return; }
+    chunks.push(chunk);
+  }
+  let request;
+  try { request = validateRenderRequest(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch { return send(400, { code: "INVALID_RENDER_REQUEST" }); }
+  if (!renderer) return send(503, { code: "RENDERER_CLOSED" });
+  try {
+    const { replay, result } = await renderer.render(request);
+    return send(200, result, replay ? { "x-vynvori-render-replay": "1" } : {});
+  } catch (error) {
+    if (error instanceof RenderInputError) return send(error.status, error.issues.length ? { code: error.code, issues: error.issues } : { code: error.code });
+    return send(500, { code: "RENDER_FAILED" });
+  }
+}
+
+export function createWorker(config, log = value => console.log(JSON.stringify(value)), renderer = null) {
   const expected = Buffer.from(`Bearer ${config.token}`);
   const server = http.createServer({ maxHeaderSize: 8192, requestTimeout: 5000, headersTimeout: 5000 }, async (req, res) => {
     const candidate = req.headers["x-correlation-id"];
     const correlationId = typeof candidate === "string" && /^[a-zA-Z0-9-]{1,64}$/.test(candidate) ? candidate : randomUUID();
-    const send = (status, body) => {
-      res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-correlation-id": correlationId });
+    const send = (status, body, extra = {}) => {
+      res.writeHead(status, { ...extra, "content-type": "application/json", "cache-control": "no-store", "x-correlation-id": correlationId });
       res.end(JSON.stringify(body));
-      log({ severity: status >= 500 ? "ERROR" : "INFO", event: "m2.request", correlationId, status });
+      // Logs carry the status and, for refusals, the typed code only: never a hash, an id, a URL or a token.
+      log({ severity: status >= 500 ? "ERROR" : "INFO", event: "m2.request", correlationId, status, ...(status >= 400 && typeof body?.code === "string" ? { code: body.code } : {}) });
     };
     if (req.url === "/health" && req.method === "GET") return send(200, { version: 1, status: "ok" });
     const supplied = Buffer.from(req.headers.authorization ?? "");
     if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return send(401, { code: "UNAUTHORIZED" });
     if (req.url === "/ready" && req.method === "GET") return send(200, { version: 1, status: "ready", mode: "synthetic_only" });
+    if (req.url === "/v1/render/print" && req.method === "POST") return handleRender(req, send, renderer);
     if (req.url !== "/v1/dry-run" || req.method !== "POST") return send(404, { code: "NOT_FOUND" });
     if (req.headers["content-type"] !== "application/json") return send(415, { code: "JSON_REQUIRED" });
     try {
