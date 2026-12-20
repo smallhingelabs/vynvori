@@ -119,6 +119,8 @@ test("the profile hash is canonical: the same profile hashes the same whatever o
   assert.equal(printProfileV2Sha256(a), printProfileV2Sha256(shuffled));
   assert.match(printProfileV2Sha256(a), /^[a-f0-9]{64}$/);
   assert.notEqual(printProfileV2Sha256(a), printProfileV2Sha256(PrintProfileV2Schema.parse(syntheticProfile({ minEffectivePpi: 112 }))));
+  // Parity with the S3 preflight engine (packages/commerce/tests/print-preflight.test.ts asserts the same golden): the report binds to this exact hash.
+  assert.equal(printProfileV2Sha256(a), "c915b08850cf063df8bfdff97a2aae637e4ab4ac8a4b8cca2c728eabf65ef4f4");
 });
 
 type PgError = { code?: string; message?: string };
