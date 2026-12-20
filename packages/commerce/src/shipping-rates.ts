@@ -4,7 +4,7 @@
  * Mechanics, not numbers. This file contains no rate, fee, rate of GST, threshold, ceiling or delay price. Every figure is a field of a
  * rate table that a human verified (the database stores it immutable, `shipping_rate_tables`, production 0006), and a region with no
  * active table is CLOSED: no quote, no ETA, no batch. Money is an integer in minor units of the table's own currency and every sum is
- * checked (an unsafe integer throws, it never wraps into a wrong price). Times are ISO-8601 UTC strings; a day is 24 hours (no business
+ * checked (an unsafe integer throws, it never wraps into a wrong price). Times are ISO-8601 UTC strings; a day is one fixed length of the DAY_MS constant (no business
  * calendar is invented). Rounding that has to happen (GST) rounds UP, so an estimate is never below the cost.
  *
  * The database checks only that a payload is an object of the right schema and region; this file is where a payload is validated in full
@@ -206,7 +206,7 @@ export type RegionReadiness =
  * whose region matches. Australia is also closed unless `australiaBatchFlagOpen` is exactly `true` (`shipping.australia_batch`, closed by
  * default; the caller evaluates the typed flag registry). Anything unclear is closed.
  */
-export function shippingRegionReadiness(input: Readonly<{ region: "US" | "AU"; now: string; australiaBatchFlagOpen?: boolean; table: RateTableView | null }>): RegionReadiness {
+export function shippingRegionReadiness(input: Readonly<{ region: "US" | "AU"; now: string; australiaBatchFlagOpen?: boolean | undefined; table: RateTableView | null }>): RegionReadiness {
   const closed = (reason: ReadinessReason): RegionReadiness => ({ open: false, region: input.region, reason });
   if (input.region === "AU" && input.australiaBatchFlagOpen !== true) return closed("FLAG_CLOSED");
   const view = input.table;
