@@ -25,6 +25,8 @@ const WRITES: readonly RegExp[] = Object.freeze([
 export const REQUEST_TIMEOUT_MS = 30_000;
 /** Header that carries the one-time proof grant. Must equal PROOF_GRANT_HEADER of the HTTP boundary (a test compares them). */
 export const PROOF_GRANT_HEADER = "x-vynvori-proof-grant";
+/** An engineering bound on what the page will hold in memory and hash, not a business value (the founder's artifact size cap is unset). Larger answers are refused as unavailable. */
+export const MAX_PROOF_BYTES = 16 * 1024 * 1024;
 
 type Init = Readonly<{ method: "GET" | "POST"; headers?: Record<string, string>; body?: string }>;
 const allowed = (path: string, method: "GET" | "POST") => !path.includes("?") && (method === "GET" ? READS : WRITES).some(pattern => pattern.test(path));
@@ -51,7 +53,7 @@ const refused: Answer = { status: 401, body: { error: { code: "ORDER_AUTH_REQUIR
 
 export const orderStatus = (orderId: string) => request(`${BASE}/${orderId}/status`, { method: "GET" });
 
-/** Asks for a one-time grant for the proof the customer owes an approval of. No CSRF token, nothing is posted. */
+/** Asks for a one-time grant for the proof the customer owes an approval of. With no CSRF token nothing is sent. */
 export async function mintProofGrant(orderId: string, lineId: string): Promise<Answer | null> {
   const token = await csrfToken();
   if (token === null) return null;
@@ -66,7 +68,10 @@ export async function readProof(orderId: string, lineId: string, grant: string):
   try {
     const response = await fetch(path, { method: "GET", headers: { [PROOF_GRANT_HEADER]: grant }, cache: "no-store", credentials: "same-origin", redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     if (response.status !== 200 || response.headers.get("content-type") !== "image/png") return { status: response.status, bytes: null };
-    return { status: 200, bytes: await response.arrayBuffer() };
+    const declared = Number(response.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declared) && declared > MAX_PROOF_BYTES) return { status: 200, bytes: null };
+    const bytes = await response.arrayBuffer();
+    return { status: 200, bytes: bytes.byteLength > MAX_PROOF_BYTES ? null : bytes };
   } catch { return null; }
 }
 

@@ -132,7 +132,8 @@ export async function runOrderScenarios({ browser, root, check, result, axe }) {
       if (entry.path === `/api/v1/orders/${ORDER}/lines/${LINE_A}/proof`) return { status: 200, bytes: PNG };
       return extra(entry);
     };
-    const owing = statusApi([lineOf(LINE_A, "Awaiting customer proof approval", true)]);
+    // The status the server gives: the line owes the approval until one is recorded, then the job is back with a person (the same as the real route after an approval).
+    const owingUntil = approved => entry => (entry.path === `/api/v1/orders/${ORDER}/status` ? ok(statusOf(approved.value ? [lineOf(LINE_A, "Awaiting human quality approval")] : [lineOf(LINE_A, "Awaiting customer proof approval", true)])) : null);
 
     for (const [width, height] of ORDER_VIEWPORTS) {
       await run(`Order screen: a mixed order fits ${width}x${height}, has no WCAG axe violation, and survives 200% text`, async () => {
@@ -212,10 +213,11 @@ export async function runOrderScenarios({ browser, root, check, result, axe }) {
 
     await run("Order screen: a lost answer to an approval says so and the retry uses the same Idempotency-Key; a stale proof is refused in words", async () => {
       let attempts = 0;
+      const done = { value: false };
       allowAborts.value = 1;
       await scenario({ api: proofApi(entry => {
-        if (entry.path === `/api/v1/orders/${ORDER}/status`) return owing(entry);
-        if (entry.path.endsWith("/proof-approval")) return ++attempts === 1 ? { status: 200, abort: true } : ok({ recorded: false });
+        if (entry.path === `/api/v1/orders/${ORDER}/status`) return owingUntil(done)(entry);
+        if (entry.path.endsWith("/proof-approval")) { if (++attempts === 1) return { status: 200, abort: true }; done.value = true; return ok({ recorded: false }); }
         return null;
       }) }, async ({ page, log }) => {
         await page.getByRole("button", { name: "View the new proof" }).click();
@@ -232,7 +234,7 @@ export async function runOrderScenarios({ browser, root, check, result, axe }) {
       });
       allowAborts.value = 0;
       await scenario({ refusals: [409], api: proofApi(entry => {
-        if (entry.path === `/api/v1/orders/${ORDER}/status`) return owing(entry);
+        if (entry.path === `/api/v1/orders/${ORDER}/status`) return owingUntil({ value: false })(entry);
         if (entry.path.endsWith("/proof-approval")) return ok(errorOf("ORDER_PROOF_HASH_MISMATCH"), 409);
         return null;
       }) }, async ({ page }) => {
@@ -263,9 +265,10 @@ export async function runOrderScenarios({ browser, root, check, result, axe }) {
     });
 
     await run("Order screen: the keyboard reaches the proof buttons and approves, and a focused button shows a focus indicator", async () => {
+      const done = { value: false };
       const api = proofApi(entry => {
-        if (entry.path === `/api/v1/orders/${ORDER}/status`) return owing(entry);
-        if (entry.path.endsWith("/proof-approval")) return ok({ recorded: true });
+        if (entry.path === `/api/v1/orders/${ORDER}/status`) return owingUntil(done)(entry);
+        if (entry.path.endsWith("/proof-approval")) { done.value = true; return ok({ recorded: true }); }
         return null;
       });
       await scenario({ api }, async ({ page }) => {

@@ -30,7 +30,7 @@ export const PROBLEM_TEXT: Readonly<Record<ProblemKind, Readonly<{ title: string
   unavailable: { title: "Order status is temporarily unavailable", body: "We could not load this just now. Nothing was changed. Try again in a moment." },
   rate_limited: { title: "Too many requests", body: "Wait a moment, then try again." },
   invalid: { title: "That could not be sent", body: "Reload the page and try again." },
-  stale_proof: { title: "This proof is out of date", body: "A newer proof exists, so your approval was not recorded. Reload the page to see the current one." },
+  stale_proof: { title: "This proof is out of date", body: "A newer proof exists, so your approval was not recorded. Try again to see the current one." },
   proof_unavailable: { title: "We could not show the proof", body: "Nothing was approved. Try again in a moment." },
   approve_unconfirmed: { title: "We could not confirm your approval", body: "It may not have been recorded. Approve again: it will not be counted twice." },
   needs_secure_context: { title: "This page needs a secure connection", body: "Open it over https to see and approve a proof." },
@@ -99,7 +99,7 @@ export function problemFor(status: number, body: unknown): Problem {
   if (status === 404 || code === "ORDER_NOT_FOUND") return { kind: "not_found", retryable: false };
   if (code === "ORDER_DISABLED") return { kind: "closed", retryable: false };
   if (code === "ORDER_NOT_CONFIGURED") return { kind: "not_configured", retryable: false };
-  if (code === "ORDER_PROOF_HASH_MISMATCH" || status === 409) return { kind: "stale_proof", retryable: false };
+  if (code === "ORDER_PROOF_HASH_MISMATCH" || status === 409) return { kind: "stale_proof", retryable: true };
   if (status === 429) return { kind: "rate_limited", retryable: true };
   if (status === 400 || status === 403 || status === 413) return { kind: "invalid", retryable: false };
   return { kind: "unavailable", retryable: true };

@@ -155,6 +155,18 @@ test("screens: approval success says a person still checks it; a problem under a
   assert.equal(withAttr(failed, "data-op-problem", "approve_unconfirmed").length, 1);
 });
 
+test("screens: each line has one persistent live region, the proof group can take focus, and a problem inside the proof panel is an h4", () => {
+  const tree = render(ready([OWING, line({ lineId: LINE2 })]), { [LINE]: { status: "failed", problem: { kind: "stale_proof", retryable: true } } });
+  assert.equal(withAttr(tree, "data-op-live").length, 2, "one live region per line, rendered even when empty");
+  const [group] = withAttr(tree, "data-op-proof");
+  assert.equal(group!.props.tabIndex, -1);
+  assert.match(String(group!.props.id), /^op-group-/);
+  const inside = all(group!.kids).filter(el => el.props["data-op-problem"] !== undefined);
+  assert.equal(inside.length, 1);
+  assert.deepEqual(byTag(inside, "h4").length, 1);
+  assert.equal(byTag(group!.kids, "button").map(text).join(), "Try again", "a stale proof can be looked at again without reloading");
+});
+
 test("screens: every problem has words, role=alert, a retry only when retryable, and a sign-in link only for sign_in", () => {
   for (const kind of PROBLEMS) {
     for (const retryable of [true, false]) {

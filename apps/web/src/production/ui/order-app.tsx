@@ -7,8 +7,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { approveProof, mintProofGrant, newKey, orderStatus, readProof } from "./order-client";
-import { looksLikePng, orderState, pngDataUrl, problemFor, sha256Hex, type OrderView, type ScreenState } from "./order-model";
-import { OrderScreen, type ProofUi } from "./order-screens";
+import { looksLikePng, orderState, owesApproval, pngDataUrl, problemFor, sha256Hex, type OrderView, type ScreenState } from "./order-model";
+import { groupId, OrderScreen, type ProofUi } from "./order-screens";
 
 type Proofs = Readonly<Record<string, ProofUi>>;
 
@@ -20,7 +20,19 @@ export function OrderApp({ orderId }: Readonly<{ orderId: string }>) {
   const inFlight = useRef(new Set<string>());
   const keys = useRef(new Map<string, { sha256: string; key: string }>());
 
-  const setProof = useCallback((lineId: string, proof: ProofUi) => setProofs(current => ({ ...current, [lineId]: proof })), []);
+  const focusLine = useRef<string | null>(null);
+
+  /** Sets one line's proof state and, unless told not to, asks for focus to move to that line's proof group once it has rendered (the control that was pressed may be gone). */
+  const setProof = useCallback((lineId: string, proof: ProofUi, focus = true) => {
+    if (focus) focusLine.current = lineId;
+    setProofs(current => ({ ...current, [lineId]: proof }));
+  }, []);
+  useEffect(() => {
+    const lineId = focusLine.current;
+    if (lineId === null) return;
+    focusLine.current = null;
+    document.getElementById(groupId(lineId))?.focus();
+  }, [proofs]);
 
   /** One read of the order. A newer call (a retry) or an unmount makes an older answer stale, and a stale answer is dropped. */
   const load = useCallback((quiet = false) => {
@@ -31,6 +43,21 @@ export function OrderApp({ orderId }: Readonly<{ orderId: string }>) {
       const next = orderState(answer);
       if (quiet && next.status !== "ready") return; // a failed refresh keeps what is on screen
       setState(next);
+      if (next.status === "ready") {
+        // A proof the customer approved stops hiding a NEWER proof the line now owes, and a proof no longer owed is not kept in memory.
+        const lines = new Map(next.data.lines.map(line => [line.lineId, line]));
+        setProofs(current => {
+          const kept: Record<string, ProofUi> = {};
+          for (const [lineId, proof] of Object.entries(current)) {
+            const line = lines.get(lineId);
+            if (line === undefined) continue;
+            if (proof.status === "approved" && owesApproval(line)) continue;
+            if (proof.status === "shown" && !owesApproval(line)) continue;
+            kept[lineId] = proof;
+          }
+          return kept;
+        });
+      }
     });
   }, [orderId]);
   useEffect(() => { load(); return () => { generation.current += 1; }; }, [load]);
@@ -57,6 +84,8 @@ export function OrderApp({ orderId }: Readonly<{ orderId: string }>) {
           return;
         }
         setProof(lineId, { status: "shown", dataUrl: pngDataUrl(proof.bytes), sha256: await sha256Hex(proof.bytes), busy: false, problem: null });
+      } catch {
+        setProof(lineId, { status: "failed", problem: { kind: "proof_unavailable", retryable: true } }); // a hashing or decoding fault must not leave the line on "loading"
       } finally { inFlight.current.delete(lineId); }
     })();
   }, [orderId, load, setProof]);
@@ -70,12 +99,12 @@ export function OrderApp({ orderId }: Readonly<{ orderId: string }>) {
     keys.current.set(lineId, { sha256: shown.sha256, key });
     inFlight.current.add(lineId);
     setProof(lineId, { ...shown, busy: true, problem: null });
-    void approveProof(orderId, lineId, shown.sha256, key).then(answer => {
+    void approveProof(orderId, lineId, shown.sha256, key).catch(() => null).then(answer => {
       inFlight.current.delete(lineId);
       if (answer !== null && answer.status >= 200 && answer.status < 300) { keys.current.delete(lineId); setProof(lineId, { status: "approved" }); load(true); return; }
       // No answer or a server fault: the approval may have been stored, so say that, never "nothing was changed". The same key makes the retry safe.
       const found = answer === null ? null : problemFor(answer.status, answer.body);
-      if (found !== null && found.kind === "stale_proof") { keys.current.delete(lineId); setProof(lineId, { status: "failed", problem: found }); return; }
+      if (found !== null && found.kind === "stale_proof") { keys.current.delete(lineId); setProof(lineId, { status: "failed", problem: found }); load(true); return; }
       setProof(lineId, { ...shown, busy: false, problem: found === null || found.kind === "unavailable" ? { kind: "approve_unconfirmed", retryable: true } : found });
     });
   }, [orderId, proofs, load, setProof]);
