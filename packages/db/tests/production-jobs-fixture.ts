@@ -104,15 +104,19 @@ export const paidState = (order: string, over: Partial<MedusaPaymentStateV1> = {
 
 export const approvingRights: RightsDecisionPort = {
   async decide(request) {
-    return { kind: "decided", value: { schemaVersion: "rights-decision.v1", subject: request.subject, storefrontId: request.storefrontId, use: "print", decision: "approved", policyVersion: "synthetic-policy-1", decidedAt: new Date().toISOString() } };
+    return { kind: "decided", value: { schemaVersion: "rights-decision.v1", subject: request.subject, storefrontId: request.storefrontId, use: "print", decision: "approved", policyVersion: "synthetic-policy-1", decidedAt: new Date().toISOString() } as never };
   },
 };
 
-export const releaseDeps = (over: Partial<ReleaseDeps> & { state?: (order: string) => MedusaPaymentStateV1 } = {}): ReleaseDeps => {
+type Loose<T> = { [K in keyof T]?: T[K] | undefined };
+/** Test deps; a key passed as `undefined` is left out (an unset founder value or an absent port). */
+export const releaseDeps = (over: Loose<ReleaseDeps> & { state?: (order: string) => MedusaPaymentStateV1 } = {}): ReleaseDeps => {
   const { state, ...rest } = over;
-  return {
-    payments: { async fetchPaymentState(order) { return { kind: "found", value: (state ?? paidState)(order) }; } },
+  const base: Record<string, unknown> = {
+    payments: { async fetchPaymentState(order: string) { return { kind: "found" as const, value: (state ?? paidState)(order) }; } },
     rights: approvingRights, printReleaseEnabled: () => true, paymentMaxAgeSeconds: SYNTHETIC_PAYMENT_MAX_AGE_SECONDS,
     stepUpMaxAgeSeconds: SYNTHETIC_STEP_UP_MAX_AGE_SECONDS, signal: new AbortController().signal, ...rest,
   };
+  for (const key of Object.keys(base)) if (base[key] === undefined) delete base[key];
+  return base as ReleaseDeps;
 };
