@@ -17,6 +17,8 @@ const COMPOSITION_UP = () => read("../composition-migrations/0006_print_profile_
 const COMPOSITION_DOWN = () => read("../composition-migrations/rollback/0006_print_profile_approval_refs.down.sql");
 const PRODUCTION_UP = () => read("../production-migrations/0002_print_profile_approvals.sql");
 const PRODUCTION_DOWN = () => read("../production-migrations/rollback/0002_print_profile_approvals.down.sql");
+// 0003 (M5 S5) and 0004 (M5 S6) sit above 0002 and refuse its rollback until they are down, so they go down first (newest first).
+const PRODUCTION_DOWN_ABOVE = () => [read("../production-migrations/rollback/0004_production_job_guards.down.sql"), read("../production-migrations/rollback/0003_render_artifact_manifests.down.sql")];
 const RECORD_FN = "vynvori_production.record_print_profile_approval";
 const RECORD_SIG = RECORD_FN + "(text,text,text,text,text,text,text,uuid,text)";
 
@@ -288,6 +290,7 @@ test("print profile v2 and approvals in disposable PostgreSQL", { skip: producti
       await q("CREATE SCHEMA vynvori_composition_migrations; CREATE TABLE vynvori_composition_migrations.applied(file text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())");
       for (const m of compositionPlan.migrations) await q("INSERT INTO vynvori_composition_migrations.applied(file, sha256) VALUES($1,$2)", [m.file, m.sha256]);
       const before = await checkListing();
+      for (const script of PRODUCTION_DOWN_ABOVE()) await q(script);
       await assert.rejects(q(PRODUCTION_DOWN()), /print profile approvals exist/);
       await assert.rejects(q(COMPOSITION_DOWN()), /supplier-approved profile version exists/);
       assert.deepEqual(await checkListing(), before, "a refused rollback changes nothing");
@@ -318,6 +321,7 @@ test("on a database with no approved profile, rollbacks restore the 0001 CHECKs 
     const listing = async () => (await q("SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = 'vynvori_composition.print_profiles'::regclass AND contype = 'c' ORDER BY conname")).rows;
     const before = await listing();
     // Order matters: production 0002 reads the columns composition 0006 adds, so it goes down first.
+    for (const script of PRODUCTION_DOWN_ABOVE()) await q(script);
     await q(PRODUCTION_DOWN());
     assert.equal((await q("SELECT to_regclass('vynvori_production.print_profile_approvals') AS t")).rows[0].t, null);
     assert.equal((await q("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'vynvori_production' AND proname LIKE '%print_profile%'")).rows[0].n, 0);
@@ -335,7 +339,7 @@ test("on a database with no approved profile, rollbacks restore the 0001 CHECKs 
     await q(COMPOSITION_UP());
     await q("INSERT INTO vynvori_composition_migrations.applied(file, sha256) VALUES($1,$2)", [last.file, last.sha256]);
     const database = productionDatabaseFor("profiles");
-    assert.equal((await applyProductionMigrations(client, { database, role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 1, "production 0002 re-applies");
+    assert.equal((await applyProductionMigrations(client, { database, role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 3, "production 0002, 0003 and 0004 re-apply");
     assert.deepEqual(await listing(), before, "up, down, up leaves the same checks as the first up");
   } finally {
     await client.end();
