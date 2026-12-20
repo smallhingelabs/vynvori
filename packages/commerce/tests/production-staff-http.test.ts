@@ -99,7 +99,7 @@ function fakeStore(view: StaffJobView | null = job()) {
 
 const approvedRights: RightsDecisionPort = {
   async decide(question) {
-    return { kind: "decided", value: { schemaVersion: "rights-decision.v1", subject: question.subject, storefrontId: question.storefrontId, use: "print", decision: "approved", policyVersion: "r1", decidedAt: "2027-01-15T07:00:00.000Z" } };
+    return { kind: "decided", value: { schemaVersion: "rights-decision.v1", subject: question.subject, storefrontId: question.storefrontId, use: "print", decision: "approved", policyVersion: "r1", decidedAt: "2027-01-15T07:00:00.000Z" } } as never;
   },
 };
 
@@ -131,7 +131,7 @@ function request(method: string, path: string, profileId: string | null, options
   const headers: Record<string, string> = { authorization: `Bearer ${options.token ?? TOKEN}`, ...options.headers };
   if (profileId !== null) headers["x-vynvori-staff-assertion"] = options.assertion ?? assertion(profileId);
   if (options.body !== undefined) headers["content-type"] = "application/json";
-  return new Request(`https://staff.internal${path}`, { method, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
+  return new Request(`https://staff.internal${path}`, options.body === undefined ? { method, headers } : { method, headers, body: JSON.stringify(options.body) });
 }
 const decisionBody = (overrides: Record<string, unknown> = {}) => ({
   decision: "approved", reason: null, proofSha256: hex(PROOF), masterSha256: MASTER, printProfileId: "tee-front", printProfileVersion: "1",
@@ -238,12 +238,20 @@ test("every QA decision kind needs step-up: with no step-up source, approve, rej
   assert.equal(h.calls.qa.length, 0);
 });
 
+test("a QA decision of kind hold also needs production:hold, since it places a job hold", async () => {
+  const h = harness({ deps: { stepUp: { current: async () => STEP_UP }, rights: approvedRights } });
+  const send = (profile: string) => h.handlers.qaDecision(request("POST", `/api/v1/production/${JOB_ID}/qa-decisions`, profile, { body: decisionBody({ decision: "hold", reason: "check ink" }), headers: { "idempotency-key": "key-00000001" } }), params);
+  assert.equal((await send(QA)).status, 404, "qa:approve without production:hold");
+  assert.equal(h.calls.qa.length, 0);
+  assert.equal((await send(ADMIN)).status, 201);
+});
+
 test("an approval without cleared rights is refused (no rights port means not cleared)", async () => {
   const h = harness({ deps: { stepUp: { current: async () => STEP_UP } } });
   const response = await h.handlers.qaDecision(request("POST", `/api/v1/production/${JOB_ID}/qa-decisions`, QA, { body: decisionBody(), headers: { "idempotency-key": "key-00000001" } }), params);
   assert.equal(response.status, 409);
   assert.deepEqual(await errorOf(response), { code: "REFUSED", reason: "RIGHTS_NOT_APPROVED", correlationId: "corr-1" });
-  const denied: RightsDecisionPort = { decide: async q => ({ kind: "decided", value: { schemaVersion: "rights-decision.v1", subject: q.subject, storefrontId: q.storefrontId, use: "print", decision: "denied", policyVersion: "r1", decidedAt: "2027-01-15T07:00:00.000Z" } }) };
+  const denied: RightsDecisionPort = { decide: async q => ({ kind: "decided", value: { schemaVersion: "rights-decision.v1", subject: q.subject, storefrontId: q.storefrontId, use: "print", decision: "denied", policyVersion: "r1", decidedAt: "2027-01-15T07:00:00.000Z" } }) as never };
   const h2 = harness({ deps: { stepUp: { current: async () => STEP_UP }, rights: denied } });
   assert.equal((await h2.handlers.qaDecision(request("POST", `/api/v1/production/${JOB_ID}/qa-decisions`, QA, { body: decisionBody(), headers: { "idempotency-key": "key-00000001" } }), params)).status, 409);
   const reject = await h.handlers.qaDecision(request("POST", `/api/v1/production/${JOB_ID}/qa-decisions`, QA, { body: decisionBody({ decision: "rejected", reason: "ink bleeds" }), headers: { "idempotency-key": "key-00000002" } }), params);
@@ -295,6 +303,7 @@ test("request shapes are exact: unknown keys, reasons on approval, reserved evid
   assert.equal((await post(decisionBody({ reason: "fine" }))).status, 400, "an approval carries no reason");
   assert.equal((await post(decisionBody({ decision: "rejected" }))).status, 400, "a rejection needs one");
   assert.equal((await post(decisionBody({ evidenceRefs: ["staff-grant:forged"] }))).status, 400);
+  assert.equal((await post(decisionBody({ evidenceRefs: ["STAFF-GRANT:forged"] }))).status, 400, "the reserved prefix in any case");
   assert.equal((await post(decisionBody({ evidenceRefs: Array.from({ length: 20 }, (_, i) => `ref-${i}`) }))).status, 400);
   assert.equal((await post(decisionBody({ decision: "ship_it" }))).status, 400);
   assert.equal(h.calls.qa.length, 0);

@@ -350,13 +350,15 @@ export function productionStaffHttpHandlers(config: ProductionStaffHttpConfig, d
       const reason = body.reason === null ? null : typeof body.reason === "string" && body.reason.length >= 1 && body.reason.length <= 500 && !/[\u0000-\u001f\u007f]/.test(body.reason) ? body.reason : undefined;
       if (reason === undefined || (decision.data === "approved") !== (reason === null)) throw new HttpRefusal("INVALID_REQUEST");
       const refs = body.evidenceRefs;
-      if (!Array.isArray(refs) || refs.length > MAX_CALLER_EVIDENCE_REFS || !refs.every(ref => typeof ref === "string" && REF.test(ref) && !ref.startsWith("staff-grant:"))) throw new HttpRefusal("INVALID_REQUEST");
+      if (!Array.isArray(refs) || refs.length > MAX_CALLER_EVIDENCE_REFS || !refs.every(ref => typeof ref === "string" && REF.test(ref) && !/^staff-grant/i.test(ref))) throw new HttpRefusal("INVALID_REQUEST");
       const shown = {
         proofSha256: str(body.proofSha256, SHA256), masterSha256: str(body.masterSha256, SHA256), sceneSha256: str(body.sceneSha256, SHA256),
         compositionVersionId: str(body.compositionVersionId, UUID), printProfileId: str(body.printProfileId, REF), printProfileVersion: str(body.printProfileVersion, REF),
       };
       const stepUpAt = await stepUpOf(ctx.assertion);
       const { job, auth } = await jobFor(ctx, params.jobId ?? "", "qa_decide", stepUpAt);
+      // A decision of kind `hold` places a job hold in the database, so it also needs the hold permission (review finding, 2026-12-20).
+      if (decision.data === "hold") await authorize(ctx, "hold", { storefrontIds: [job.storefrontId], resource: { kind: "production_job", id: job.jobId }, ownerProfileIds: [job.ownerUserId], stepUpAt }, "NOT_FOUND");
       const rights = await rightsOutcome(deps.rights, job, ctx.signal);
       if (decision.data === "approved" && rights !== "cleared") throw new HttpRefusal("REFUSED", "RIGHTS_NOT_APPROVED");
       // The two-reviewer snapshot is written once, before the job's first decision, only when the founder set a threshold. A job decided

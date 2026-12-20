@@ -120,18 +120,18 @@ export function createProductionStaffRuntime(env: Env, flags: FlagDeps = default
     liftHold: command => liftHold(pool, command),
     async release(command, signal) {
       const client = await pool.connect();
-      let broken = false;
+      // Any failure destroys the connection: a failed ROLLBACK must never return a client mid-transaction, holding the job lock, to the pool.
+      let broken = true;
       try {
-        return await releaseToPartner(client, {
+        const result = await releaseToPartner(client, {
           // No payment verification port and no rights port are wired yet: release is refused (PAYMENT_UNVERIFIED) before anything else.
           printReleaseEnabled: () => isOpen("production.print_release", contextFromEnv(env), flags).open === true,
           ...(paymentMaxAgeSeconds === undefined ? {} : { paymentMaxAgeSeconds }),
           ...(stepUpMaxAgeSeconds === undefined ? {} : { stepUpMaxAgeSeconds }),
           signal,
         }, command);
-      } catch (error) {
-        broken = (error as { name?: unknown }).name !== "ProductionJobError";
-        throw error;
+        broken = false;
+        return result;
       } finally { client.release(broken); }
     },
   };
