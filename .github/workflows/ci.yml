@@ -332,7 +332,7 @@ jobs:
       - run: docker build -f apps/medusa/Dockerfile -t vynvori-medusa-local:readiness .
       - name: Medusa image readiness (local Postgres container, scoped roles)
         run: node scripts/test-medusa-container.mjs
-      - run: docker build -t vynvori-worker services/image-processing
+      - run: docker build -f services/image-processing/Dockerfile -t vynvori-worker .
       - name: Image-processing worker container
         run: |
           docker run -d --name vynvori-worker -p 127.0.0.1:18080:8080 -e M2_ENV=local -e M2_PROCESSING_TOKEN=synthetic-ci-worker-token-000000000000 vynvori-worker
