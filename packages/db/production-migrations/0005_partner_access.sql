@@ -309,6 +309,10 @@ RETURNS TABLE (master_sha256 text, master_bytes bigint)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE usable record; spent uuid;
 BEGIN
+  -- Lock the job first, as release, hold placement and every other command do: a hold placed concurrently (FOR SHARE on the job) either
+  -- commits before this lock is granted, and the check below sees it, or waits until this redemption has committed.
+  IF NOT EXISTS (SELECT 1 FROM vynvori_production.production_jobs j WHERE j.id = p_job_id) THEN RETURN; END IF;
+  PERFORM vynvori_production.lock_production_job(p_job_id);
   SELECT * INTO usable FROM vynvori_production.partner_grant_usable(p_token_hash, p_job_id, 'artifact') LIMIT 1;
   IF NOT FOUND THEN RETURN; END IF;
   INSERT INTO vynvori_production.partner_access_redemptions AS x (grant_id) VALUES (usable.grant_id)
