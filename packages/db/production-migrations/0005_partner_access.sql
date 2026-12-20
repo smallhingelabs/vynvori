@@ -142,12 +142,12 @@ ALTER TABLE vynvori_production.partner_access_grants ENABLE ALWAYS TRIGGER partn
 ALTER TABLE vynvori_production.partner_access_redemptions ENABLE ALWAYS TRIGGER partner_access_redemptions_insert, ENABLE ALWAYS TRIGGER partner_access_redemptions_immutable, ENABLE ALWAYS TRIGGER partner_access_redemptions_no_truncate;
 ALTER TABLE vynvori_production.partner_evidence ENABLE ALWAYS TRIGGER partner_evidence_insert, ENABLE ALWAYS TRIGGER partner_evidence_immutable, ENABLE ALWAYS TRIGGER partner_evidence_no_truncate;
 
--- ---- read helper (STABLE, no writes) -------------------------------------------------------------------------------------------
+-- ---- read helpers (no writes; VOLATILE where they read the clock) -------------------------------------------------------------------------------------------
 -- The grant behind a token, if it is usable right now for this job and purpose: not expired (database clock), never redeemed, the job
 -- still in a partner-facing state, and, for an artifact grant, no active hold. Every other case is "no row" (no oracle).
 CREATE FUNCTION vynvori_production.partner_grant_usable(p_token_hash text, p_job_id uuid, p_purpose text)
 RETURNS TABLE (grant_id uuid, release_id uuid, master_sha256 text, master_bytes bigint)
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fn$
+LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $fn$
   SELECT g.grant_id, g.release_id, r.master_sha256, m.artifact_bytes
     FROM vynvori_production.partner_access_grants g
     JOIN vynvori_production.partner_releases r ON r.id = g.release_id AND r.production_job_id = g.production_job_id
@@ -162,6 +162,31 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fn$
      AND (p_purpose IS DISTINCT FROM 'artifact' OR NOT vynvori_production.production_job_on_hold(j.id))
 $fn$;
 
+-- True once the partner is known to have the release: an accepted answer on any attempt, a human's confirmed_received on any attempt,
+-- or an acknowledgement recorded as partner evidence.
+CREATE FUNCTION vynvori_production.partner_release_acknowledged(p_release_id uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fn$
+  SELECT EXISTS (SELECT 1 FROM vynvori_production.partner_dispatches d JOIN vynvori_production.partner_dispatch_outcomes o ON o.dispatch_id = d.id
+                  WHERE d.release_id = p_release_id AND o.outcome = 'accepted')
+      OR EXISTS (SELECT 1 FROM vynvori_production.partner_dispatches d JOIN vynvori_production.partner_dispatch_resolutions s ON s.dispatch_id = d.id
+                  WHERE d.release_id = p_release_id AND s.resolution = 'confirmed_received')
+      OR EXISTS (SELECT 1 FROM vynvori_production.partner_evidence e WHERE e.release_id = p_release_id AND e.kind = 'acknowledgement')
+$fn$;
+
+-- Read-only re-check made immediately before a send: the attempt is still the latest, unanswered and unresolved, the job is still
+-- released_to_partner and no hold of any scope is active. A hold placed after the claim therefore withholds the send.
+CREATE FUNCTION vynvori_production.partner_dispatch_sendable(p_dispatch_id uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+  SELECT EXISTS (
+    SELECT 1 FROM vynvori_production.partner_dispatches d JOIN vynvori_production.production_jobs j ON j.id = d.production_job_id
+     WHERE d.id = p_dispatch_id AND j.state = 'released_to_partner'
+       AND NOT vynvori_production.production_job_on_hold(j.id)
+       AND NOT vynvori_production.partner_release_acknowledged(d.release_id)
+       AND NOT EXISTS (SELECT 1 FROM vynvori_production.partner_dispatch_outcomes o WHERE o.dispatch_id = d.id)
+       AND NOT EXISTS (SELECT 1 FROM vynvori_production.partner_dispatch_resolutions s WHERE s.dispatch_id = d.id)
+       AND NOT EXISTS (SELECT 1 FROM vynvori_production.partner_dispatches x WHERE x.release_id = d.release_id AND x.attempt > d.attempt))
+$fn$;
+
 -- ---- transport attempts ------------------------------------------------------------------------------------------------------------
 -- Claims the next attempt for the job's release. A replay of the same dispatch id returns it (created false). A new attempt is refused
 -- while the latest one has no answer, or an unknown answer, and no human resolution (RECONCILIATION_REQUIRED), and once the partner has
@@ -174,6 +199,7 @@ DECLARE
   existing vynvori_production.partner_dispatches%ROWTYPE; latest vynvori_production.partner_dispatches%ROWTYPE;
   latest_outcome text; latest_resolution text; next_attempt integer := 1;
 BEGIN
+  IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed' THEN PERFORM vynvori_production.check_code('READ_COMMITTED_REQUIRED'); END IF;
   IF p_dispatch_id IS NULL OR p_job_id IS NULL THEN PERFORM vynvori_production.check_code('INPUT_INVALID'); END IF;
   job := vynvori_production.lock_production_job(p_job_id);
   SELECT * INTO rel FROM vynvori_production.partner_releases r WHERE r.production_job_id = p_job_id;
@@ -186,6 +212,9 @@ BEGIN
   END IF;
   IF job.state IS DISTINCT FROM 'released_to_partner' THEN PERFORM vynvori_production.check_code('STATE_CONFLICT'); END IF;
   IF vynvori_production.production_job_on_hold(p_job_id) THEN PERFORM vynvori_production.check_code('ON_HOLD'); END IF;
+  -- Any sign that the partner has the release, on ANY attempt (a late accepted answer, a human's confirmed_received, or an acknowledgement
+  -- recorded as evidence), refuses a new attempt: a resend can never follow a lost or late acceptance.
+  IF vynvori_production.partner_release_acknowledged(rel.id) THEN PERFORM vynvori_production.check_code('ALREADY_ACCEPTED'); END IF;
   SELECT * INTO latest FROM vynvori_production.partner_dispatches d WHERE d.release_id = rel.id ORDER BY d.attempt DESC LIMIT 1;
   IF FOUND THEN
     SELECT o.outcome INTO latest_outcome FROM vynvori_production.partner_dispatch_outcomes o WHERE o.dispatch_id = latest.id;
@@ -204,13 +233,15 @@ BEGIN
 END
 $fn$;
 
--- The transport's answer for one attempt, once. An identical replay returns false; a different answer is REPLAY_CONTENT_MISMATCH; an
--- answer after a human resolution is DISPATCH_RESOLVED (the late answer is not recorded; the human's stands and the caller reports it).
+-- The transport's answer for one attempt, once. An identical replay returns false; a different answer is REPLAY_CONTENT_MISMATCH. An
+-- answer that arrives after a human resolution is still stored (the resolution stands beside it): a late acceptance must never be lost,
+-- because begin_partner_dispatch refuses any new attempt once any attempt of the release was accepted.
 CREATE FUNCTION vynvori_production.record_partner_dispatch_outcome(p_dispatch_id uuid, p_outcome text, p_partner_ack_ref text, p_rejection_code text)
 RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE d vynvori_production.partner_dispatches%ROWTYPE; prior vynvori_production.partner_dispatch_outcomes%ROWTYPE;
 BEGIN
+  IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed' THEN PERFORM vynvori_production.check_code('READ_COMMITTED_REQUIRED'); END IF;
   SELECT * INTO d FROM vynvori_production.partner_dispatches x WHERE x.id = p_dispatch_id;
   IF NOT FOUND THEN RAISE EXCEPTION 'NOT_FOUND' USING ERRCODE = 'no_data_found'; END IF;
   PERFORM vynvori_production.lock_production_job(d.production_job_id);
@@ -220,9 +251,6 @@ BEGIN
       RETURN false;
     END IF;
     PERFORM vynvori_production.check_code('REPLAY_CONTENT_MISMATCH');
-  END IF;
-  IF EXISTS (SELECT 1 FROM vynvori_production.partner_dispatch_resolutions s WHERE s.dispatch_id = p_dispatch_id) THEN
-    PERFORM vynvori_production.check_code('DISPATCH_RESOLVED');
   END IF;
   INSERT INTO vynvori_production.partner_dispatch_outcomes (dispatch_id, outcome, partner_ack_ref, rejection_code)
   VALUES (p_dispatch_id, p_outcome, p_partner_ack_ref, p_rejection_code);
@@ -239,6 +267,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE d vynvori_production.partner_dispatches%ROWTYPE; job vynvori_production.production_jobs%ROWTYPE;
   prior vynvori_production.partner_dispatch_resolutions%ROWTYPE; answered text;
 BEGIN
+  IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed' THEN PERFORM vynvori_production.check_code('READ_COMMITTED_REQUIRED'); END IF;
   SELECT * INTO d FROM vynvori_production.partner_dispatches x WHERE x.id = p_dispatch_id;
   IF NOT FOUND THEN RAISE EXCEPTION 'NOT_FOUND' USING ERRCODE = 'no_data_found'; END IF;
   job := vynvori_production.lock_production_job(d.production_job_id);
@@ -259,6 +288,9 @@ BEGIN
   IF EXISTS (SELECT 1 FROM vynvori_production.partner_dispatches x WHERE x.release_id = d.release_id AND x.attempt > d.attempt) THEN
     PERFORM vynvori_production.check_code('NOTHING_TO_RECONCILE');
   END IF;
+  IF p_resolution IS NOT DISTINCT FROM 'confirmed_not_received' AND vynvori_production.partner_release_acknowledged(d.release_id) THEN
+    PERFORM vynvori_production.check_code('ALREADY_ACCEPTED');
+  END IF;
   INSERT INTO vynvori_production.partner_dispatch_resolutions (dispatch_id, resolution, partner_ack_ref, actor_user_id, actor_role, evidence_ref)
   VALUES (p_dispatch_id, p_resolution, p_partner_ack_ref, p_actor_user_id, p_actor_role, p_evidence_ref);
   RETURN true;
@@ -274,6 +306,7 @@ RETURNS TABLE (grant_id uuid, expires_at timestamptz)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE job vynvori_production.production_jobs%ROWTYPE; rel vynvori_production.partner_releases%ROWTYPE; issued timestamptz := clock_timestamp();
 BEGIN
+  IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed' THEN PERFORM vynvori_production.check_code('READ_COMMITTED_REQUIRED'); END IF;
   IF p_ttl_seconds IS NULL OR p_ttl_seconds < 1 THEN PERFORM vynvori_production.check_code('GRANT_TTL_UNCONFIGURED'); END IF;
   job := vynvori_production.lock_production_job(p_job_id);
   SELECT * INTO rel FROM vynvori_production.partner_releases r WHERE r.production_job_id = p_job_id;
@@ -298,7 +331,7 @@ $fn$;
 -- Read-only: the same conditions consume repeats. Spends nothing. No row for every refusal.
 CREATE FUNCTION vynvori_production.validate_partner_access_grant(p_token_hash text, p_job_id uuid, p_purpose text)
 RETURNS TABLE (grant_id uuid, release_id uuid, master_sha256 text, master_bytes bigint)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
   SELECT u.grant_id, u.release_id, u.master_sha256, u.master_bytes FROM vynvori_production.partner_grant_usable(p_token_hash, p_job_id, p_purpose) u
 $fn$;
 
@@ -311,6 +344,7 @@ DECLARE usable record; spent uuid;
 BEGIN
   -- Lock the job first, as release, hold placement and every other command do: a hold placed concurrently (FOR SHARE on the job) either
   -- commits before this lock is granted, and the check below sees it, or waits until this redemption has committed.
+  IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed' THEN PERFORM vynvori_production.check_code('READ_COMMITTED_REQUIRED'); END IF;
   IF NOT EXISTS (SELECT 1 FROM vynvori_production.production_jobs j WHERE j.id = p_job_id) THEN RETURN; END IF;
   PERFORM vynvori_production.lock_production_job(p_job_id);
   SELECT * INTO usable FROM vynvori_production.partner_grant_usable(p_token_hash, p_job_id, 'artifact') LIMIT 1;
@@ -334,6 +368,7 @@ DECLARE
   job vynvori_production.production_jobs%ROWTYPE; rel vynvori_production.partner_releases%ROWTYPE;
   prior vynvori_production.partner_evidence%ROWTYPE; usable record; spent uuid; token_grant uuid;
 BEGIN
+  IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed' THEN PERFORM vynvori_production.check_code('READ_COMMITTED_REQUIRED'); END IF;
   IF p_evidence_id IS NULL THEN PERFORM vynvori_production.check_code('INPUT_INVALID'); END IF;
   job := vynvori_production.lock_production_job(p_job_id);
   SELECT * INTO rel FROM vynvori_production.partner_releases r WHERE r.production_job_id = p_job_id;
@@ -373,6 +408,8 @@ END
 $fn$;
 
 REVOKE ALL ON FUNCTION vynvori_production.partner_grant_usable(text,uuid,text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION vynvori_production.partner_release_acknowledged(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION vynvori_production.partner_dispatch_sendable(uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION vynvori_production.begin_partner_dispatch(uuid,uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION vynvori_production.record_partner_dispatch_outcome(uuid,text,text,text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION vynvori_production.resolve_partner_dispatch(uuid,text,text,uuid,text,text) FROM PUBLIC;

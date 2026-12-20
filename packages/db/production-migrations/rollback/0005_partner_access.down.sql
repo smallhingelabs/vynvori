@@ -35,6 +35,8 @@ BEGIN
   DROP FUNCTION vynvori_production.resolve_partner_dispatch(uuid, text, text, uuid, text, text);
   DROP FUNCTION vynvori_production.record_partner_dispatch_outcome(uuid, text, text, text);
   DROP FUNCTION vynvori_production.begin_partner_dispatch(uuid, uuid);
+  DROP FUNCTION vynvori_production.partner_dispatch_sendable(uuid);
+  DROP FUNCTION vynvori_production.partner_release_acknowledged(uuid);
   DROP FUNCTION vynvori_production.partner_grant_usable(text, uuid, text);
   DROP TABLE vynvori_production.partner_evidence;
   DROP TABLE vynvori_production.partner_access_redemptions;

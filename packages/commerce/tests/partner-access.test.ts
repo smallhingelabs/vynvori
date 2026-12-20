@@ -45,6 +45,9 @@ test("the label allow-list: exactly the reviewed fields, no phone, email or extr
     assert.equal(parsePartnerShippingLabel({ ...label, ...extra }), null, Object.keys(extra)[0]);
   }
   assert.equal(parsePartnerShippingLabel({ ...label, recipientName: "Line\nBreak" }), null);
+  for (const hidden of ["\u0085", "\u00ad", "\u200b", "\u200e", "\u2028", "\u202e", "\u2066", "\ufeff"]) {
+    assert.equal(parsePartnerShippingLabel({ ...label, locality: `Sy${hidden}dney` }), null, `U+${hidden.codePointAt(0)!.toString(16)}`);
+  }
   assert.equal(parsePartnerShippingLabel({ ...label, addressLines: [] }), null);
   assert.equal(parsePartnerShippingLabel({ ...label, addressLines: ["a", "b", "c", "d"] }), null);
   assert.equal(parsePartnerShippingLabel({ ...label, countryCode: "au" }), null);
@@ -137,6 +140,7 @@ const fakeDispatch = (over: Partial<PartnerDispatchRepository> = {}) => {
     async begin(input) { return { dispatchId: input.dispatchId, releaseId: RELEASE, attempt: 1, created: true }; },
     async recordOutcome(_id, outcome) { outcomes.push(outcome); return true; },
     async getRelease(jobId) { return jobId === JOB ? stored : null; },
+    async sendable() { return true; },
     ...over,
   };
   return { repo, outcomes };
@@ -185,6 +189,19 @@ test("transport: a replayed claim is never sent again; a refused claim sends not
   assert.deepEqual(result, { kind: "sent", attempt: 1, outcome: { kind: "accepted", partnerAckRef: "ack-1" }, recorded: false });
   assert.equal(transport.sent.length, 1);
   await accessRejects(dispatchPartnerRelease({ repository: fakeDispatch().repo, transport, signal }, { dispatchId: DISPATCH, jobId: "0b7f4a52-8d1f-4c8e-9e15-000000000000" }), "NOT_FOUND");
+});
+
+test("transport: the pre-send re-check withholds the send when a hold or acknowledgement arrived after the claim, and fails closed", async () => {
+  for (const [name, sendable] of [
+    ["not sendable", async () => false],
+    ["re-check throws", async (): Promise<boolean> => { throw new Error("db down"); }],
+  ] as const) {
+    const transport = createScriptedPartnerTransport([{ kind: "accepted", partnerAckRef: "ack-1" }]);
+    const { repo, outcomes } = fakeDispatch({ sendable });
+    assert.deepEqual(await dispatchPartnerRelease({ repository: repo, transport, signal }, { dispatchId: DISPATCH, jobId: JOB }), { kind: "withheld", attempt: 1 }, name);
+    assert.equal(transport.sent.length, 0, `${name}: nothing sent`);
+    assert.deepEqual(outcomes, [], `${name}: no invented outcome`);
+  }
 });
 
 test("normalisePartnerOutcome: only well-formed accepted or rejected answers survive", () => {

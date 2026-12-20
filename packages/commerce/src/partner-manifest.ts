@@ -41,7 +41,9 @@ export function toPartnerReleaseV1(stored: StoredReleaseForPartner): PartnerRele
 }
 
 // Labels must not carry CR, LF or any other control byte (a label line is printed and parsed by partner tooling).
-const CONTROL = new RegExp("[\\u0000-\\u001f\\u007f]");
+// C0 and C1 controls, soft hyphen, line and paragraph separators, zero-width and bidi format characters, word joiners and the BOM:
+// the partner prints and parses these lines, so none of them may hide or reorder text.
+const CONTROL = new RegExp("[\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u061c\\u180e\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2069\\ufeff]");
 const text = (value: unknown, max: number): value is string =>
   typeof value === "string" && value.length >= 1 && value.length <= max && value.trim() === value && !CONTROL.test(value);
 const exactKeys = (value: unknown, keys: readonly string[]): value is Record<string, unknown> =>

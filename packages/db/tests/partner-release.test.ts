@@ -8,7 +8,7 @@ import { recordQaDecision } from "../src/production-qa";
 import { liftHold, placeHold } from "../src/production-holds";
 import {
   PartnerReleaseError, beginPartnerDispatch, consumePartnerArtifactGrant, getPartnerRelease, issuePartnerAccessGrant, listPartnerDispatches,
-  listPartnerEvidence, recordPartnerDispatchOutcome, recordPartnerEvidence, resolvePartnerDispatch, validatePartnerAccessGrant,
+  listPartnerEvidence, partnerDispatchSendable, recordPartnerDispatchOutcome, recordPartnerEvidence, resolvePartnerDispatch, validatePartnerAccessGrant,
 } from "../src/partner-release";
 import { dropProduction, freshProduction, productionDatabaseFor, productionPool, productionTarget } from "./production-fixture";
 import { SYNTHETIC_STEP_UP_MAX_AGE_SECONDS, jobAwaitingQa, releaseDeps, seedWorld, sha, type World } from "./production-jobs-fixture";
@@ -24,7 +24,7 @@ const UP = () => read(`../production-migrations/${FILE}`);
 const DOWN = () => read("../production-migrations/rollback/0005_partner_access.down.sql");
 const NEW_TABLES = ["partner_dispatches", "partner_dispatch_outcomes", "partner_dispatch_resolutions", "partner_access_grants", "partner_access_redemptions", "partner_evidence"];
 const COMMANDS = ["partner_grant_usable", "begin_partner_dispatch", "record_partner_dispatch_outcome", "resolve_partner_dispatch", "issue_partner_access_grant",
-  "validate_partner_access_grant", "consume_partner_artifact_grant", "record_partner_evidence"];
+  "validate_partner_access_grant", "consume_partner_artifact_grant", "record_partner_evidence", "partner_release_acknowledged", "partner_dispatch_sendable"];
 const SYNTHETIC_GRANT_TTL_SECONDS = 120;
 
 test("pure: production 0005 grants nothing, pins search_path, revokes every function from PUBLIC and keeps every guard ENABLE ALWAYS", () => {
@@ -34,7 +34,8 @@ test("pure: production 0005 grants nothing, pins search_path, revokes every func
   assert.doesNotMatch(sql, /apply_production_transition|UPDATE\s+vynvori_production\.production_jobs/i, "evidence and dispatch never move a job");
   assert.doesNotMatch(noLiterals(sql), /INSERT\s+INTO\s+vynvori_(composition|identity|ledger|commerce|support)/i);
   assert.deepEqual([...sql.matchAll(/CREATE TABLE vynvori_production\.(\w+)/g)].map(m => m[1]), NEW_TABLES);
-  assert.equal([...sql.matchAll(/SECURITY DEFINER/g)].length, 7);
+  assert.equal([...sql.matchAll(/SECURITY DEFINER/g)].length, 8);
+  assert.equal([...sql.matchAll(/READ_COMMITTED_REQUIRED/g)].length, 6, "every writer refuses a snapshot older than its job lock");
   for (const body of sql.split(/CREATE FUNCTION/).slice(1)) assert.match(body, /SET search_path = pg_catalog, pg_temp/);
   for (const fn of COMMANDS) assert.match(sql, new RegExp(`REVOKE ALL ON FUNCTION vynvori_production\\.${fn}\\([^)]*\\) FROM PUBLIC`), fn);
   assert.equal([...sql.matchAll(/CREATE TRIGGER/g)].length, 18, "three guards on each of the six new tables");
@@ -166,12 +167,44 @@ test("PostgreSQL: partner dispatch, reconciliation, scoped grants and evidence (
       assert.deepEqual(await snapshot(job.job), before, "dispatch, outcomes and reconciliation never change the job");
     });
 
-    await t.test("dispatch: a crash with no answer can be confirmed received; a late transport answer after resolution is refused", async () => {
+    await t.test("dispatch: a crash with no answer can be confirmed received; a late transport answer after resolution is stored and still blocks a resend", async () => {
       const job = await released();
       const first = await beginPartnerDispatch(client, { dispatchId: randomUUID(), jobId: job.job });
       assert.equal(await resolvePartnerDispatch(client, { dispatchId: first.dispatchId, resolution: "confirmed_received", partnerAckRef: "ack-phone", ...operator, evidenceRef: "partner-email-7" }), true);
-      await refused(recordPartnerDispatchOutcome(client, first.dispatchId, { outcome: "accepted", partnerAckRef: "ack-late" }), "DISPATCH_RESOLVED");
+      assert.equal(await recordPartnerDispatchOutcome(client, first.dispatchId, { outcome: "accepted", partnerAckRef: "ack-late" }), true, "a late answer is kept, never lost");
       await refused(beginPartnerDispatch(client, { dispatchId: randomUUID(), jobId: job.job }), "ALREADY_ACCEPTED");
+    });
+
+    await t.test("dispatch: a late acceptance or an acknowledgement on any attempt blocks a resend; the pre-send re-check sees holds", async () => {
+      const job = await released();
+      const first = await beginPartnerDispatch(client, { dispatchId: randomUUID(), jobId: job.job });
+      assert.equal(await partnerDispatchSendable(client, first.dispatchId), true);
+      const holdId = randomUUID();
+      await placeHold(client, { holdId, target: { scope: "job", jobId: job.job }, reasonCode: "IP_COMPLAINT", evidenceRef: "case-9", ...operator });
+      assert.equal(await partnerDispatchSendable(client, first.dispatchId), false, "a hold placed after the claim withholds the send");
+      await liftHold(client, { holdId, ...operator, reasonCode: "RESOLVED", evidenceRef: "case-9-closed" });
+      assert.equal(await partnerDispatchSendable(client, first.dispatchId), true);
+      assert.equal(await recordPartnerDispatchOutcome(client, first.dispatchId, { outcome: "unknown" }), true);
+      assert.equal(await partnerDispatchSendable(client, first.dispatchId), false, "an answered attempt is never sent again");
+      assert.equal(await resolvePartnerDispatch(client, { dispatchId: first.dispatchId, resolution: "confirmed_not_received", partnerAckRef: null, ...operator, evidenceRef: "call-9" }), true);
+      const second = await beginPartnerDispatch(client, { dispatchId: randomUUID(), jobId: job.job });
+      assert.equal(await partnerDispatchSendable(client, first.dispatchId), false, "only the latest attempt is sendable");
+      // The partner turns out to have had the release after all: an acknowledgement recorded as evidence.
+      await recordPartnerEvidence(client, { evidenceId: randomUUID(), jobId: job.job, kind: "acknowledgement", evidenceRef: "partner-email-9", evidenceSha256: null, source: "staff", ...operator });
+      assert.equal(await partnerDispatchSendable(client, second.dispatchId), false, "an acknowledgement withholds the pending send");
+      await refused(resolvePartnerDispatch(client, { dispatchId: second.dispatchId, resolution: "confirmed_not_received", partnerAckRef: null, ...operator, evidenceRef: "call-10" }), "ALREADY_ACCEPTED");
+      assert.equal(await resolvePartnerDispatch(client, { dispatchId: second.dispatchId, resolution: "confirmed_received", partnerAckRef: "ack-9", ...operator, evidenceRef: "partner-email-9" }), true);
+      await refused(beginPartnerDispatch(client, { dispatchId: randomUUID(), jobId: job.job }), "ALREADY_ACCEPTED");
+      assert.equal(await partnerDispatchSendable(client, randomUUID()), false);
+    });
+
+    await t.test("writers refuse a snapshot older than the job lock (REPEATABLE READ)", async () => {
+      const job = await released();
+      await q("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      try { await refused(beginPartnerDispatch(client, { dispatchId: randomUUID(), jobId: job.job }), "READ_COMMITTED_REQUIRED"); } finally { await q("ROLLBACK"); }
+      await q("BEGIN ISOLATION LEVEL SERIALIZABLE");
+      try { await refused(issuePartnerAccessGrant(client, { grantId: randomUUID(), tokenHash: tokenHash(), jobId: job.job, purpose: "artifact", ...operator, ttlSeconds: SYNTHETIC_GRANT_TTL_SECONDS }), "READ_COMMITTED_REQUIRED"); } finally { await q("ROLLBACK"); }
+      assert.equal((await beginPartnerDispatch(client, { dispatchId: randomUUID(), jobId: job.job })).attempt, 1, "nothing was written");
     });
 
     await t.test("dispatch: unreleased, unknown and held jobs are refused", async () => {

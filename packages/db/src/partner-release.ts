@@ -17,8 +17,8 @@ import { UUID, SHA256, REF, type Query } from "./production-jobs";
  * connection and reads no environment.
  */
 export const PARTNER_REFUSAL_CODES = Object.freeze([
-  "ACTOR_NOT_ALLOWED", "ALREADY_ACCEPTED", "DISPATCH_RESOLVED", "EVIDENCE_REQUIRED", "GRANT_TTL_UNCONFIGURED", "INPUT_INVALID", "NOT_FOUND",
-  "NOTHING_TO_RECONCILE", "ON_HOLD", "RECONCILIATION_REQUIRED", "REPLAY_CONTENT_MISMATCH", "STATE_CONFLICT",
+  "ACTOR_NOT_ALLOWED", "ALREADY_ACCEPTED", "EVIDENCE_REQUIRED", "GRANT_TTL_UNCONFIGURED", "INPUT_INVALID", "NOT_FOUND",
+  "NOTHING_TO_RECONCILE", "ON_HOLD", "READ_COMMITTED_REQUIRED", "RECONCILIATION_REQUIRED", "REPLAY_CONTENT_MISMATCH", "STATE_CONFLICT",
 ] as const);
 export type PartnerRefusalCode = (typeof PARTNER_REFUSAL_CODES)[number];
 const KNOWN = new Set<string>(PARTNER_REFUSAL_CODES);
@@ -138,6 +138,16 @@ export async function beginPartnerDispatch(db: Query, input: Readonly<{ dispatch
   requireThat(UUID.test(String(input.dispatchId)));
   const row = await one(db, "SELECT dispatch_id::text AS d, release_id::text AS r, attempt, created FROM vynvori_production.begin_partner_dispatch($1,$2)", [input.dispatchId, input.jobId]);
   return { dispatchId: String(row.d), releaseId: String(row.r), attempt: Number(row.attempt), created: row.created === true };
+}
+
+/**
+ * Read-only re-check made immediately before a send: true only while the attempt is still the latest, unanswered and unresolved, the job
+ * is still released_to_partner, nothing shows the partner already has the release, and no hold is active.
+ */
+export async function partnerDispatchSendable(db: Query, dispatchId: string): Promise<boolean> {
+  if (!UUID.test(String(dispatchId))) return false;
+  const row = await one(db, "SELECT vynvori_production.partner_dispatch_sendable($1) AS ok", [dispatchId]);
+  return row.ok === true;
 }
 
 export type DispatchOutcome =

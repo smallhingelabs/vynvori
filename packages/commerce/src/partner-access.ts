@@ -122,11 +122,15 @@ export interface PartnerDispatchRepository {
   begin(input: { dispatchId: string; jobId: string }): Promise<{ dispatchId: string; releaseId: string; attempt: number; created: boolean }>;
   recordOutcome(dispatchId: string, outcome: { outcome: "accepted"; partnerAckRef: string } | { outcome: "rejected"; rejectionCode: "PARTNER_REJECTED" | "PARTNER_UNSUPPORTED" } | { outcome: "unknown" }): Promise<boolean>;
   getRelease(jobId: string): Promise<StoredReleaseForPartner | null>;
+  /** Read-only: may this claimed attempt still be sent (state, holds, acknowledgement, still the latest and unanswered)? */
+  sendable(dispatchId: string): Promise<boolean>;
 }
 
 export type DispatchResult =
   | Readonly<{ kind: "sent"; attempt: number; outcome: PartnerTransportOutcome; recorded: boolean }>
-  | Readonly<{ kind: "replayed"; attempt: number }>;
+  | Readonly<{ kind: "replayed"; attempt: number }>
+  /** Claimed but not sent: a hold, a state change or an acknowledgement arrived after the claim, or the re-check failed. A human resolves the attempt `confirmed_not_received`. */
+  | Readonly<{ kind: "withheld"; attempt: number }>;
 
 /** Any answer that is not a well-formed accepted or rejected outcome is `unknown` (reconciliation, never a resend). */
 export function normalisePartnerOutcome(answer: unknown): PartnerTransportOutcome {
@@ -153,6 +157,10 @@ export async function dispatchPartnerRelease(
   const claim = await deps.repository.begin({ dispatchId: input.dispatchId, jobId: input.jobId });
   if (!claim.created) return { kind: "replayed", attempt: claim.attempt };
   if (claim.releaseId !== release.releaseId) throw new PartnerAccessError("RECORD_INVALID"); // claimed but unsent: reconciliation will show it
+  // Re-check just before sending, so a hold placed after the claim committed still stops the send. A failed check withholds (fail closed).
+  let sendable = false;
+  try { sendable = await deps.repository.sendable(claim.dispatchId); } catch { sendable = false; }
+  if (!sendable) return { kind: "withheld", attempt: claim.attempt };
   let outcome: PartnerTransportOutcome;
   try { outcome = normalisePartnerOutcome(await deps.transport.send(release, deps.signal)); } catch { outcome = { kind: "unknown" }; }
   const answer = outcome.kind === "accepted" ? { outcome: "accepted" as const, partnerAckRef: outcome.partnerAckRef }
