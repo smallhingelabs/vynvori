@@ -12,6 +12,8 @@ import { png, sha256 } from "./composition-fixtures";
 // storage, fake repositories, hand-built PNG bytes. The PostgreSQL half (immutability, ownership, single use) is in packages/db/tests.
 const be32 = (n: number) => Buffer.from([(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]);
 const chunk = (type: string, data: Buffer) => { const body = Buffer.concat([Buffer.from(type, "latin1"), data]); return Buffer.concat([be32(data.length), body, be32(crc32(body))]); };
+/** Recomputes the IHDR CRC after a test edits an IHDR field, so the check under test is the field and not the checksum. */
+const refreshIhdrCrc = (buffer: Buffer) => { const out = Buffer.from(buffer); out.writeUInt32BE(crc32(out.subarray(12, 29)), 29); return out; };
 /** Inserts a chunk right before IEND (the last 12 bytes). */
 const withChunk = (base: Buffer, type: string, data = Buffer.from("x")) => Buffer.concat([base.subarray(0, base.length - 12), chunk(type, data), base.subarray(base.length - 12)]);
 const rejects = (fn: () => unknown, code: string) => assert.throws(fn, (error: unknown) => error instanceof ProductionStorageError && error.code === code, code);
@@ -34,7 +36,19 @@ test("keys are opaque: a variant and a content hash, never an id, and a bad hash
 test("PNG inspection accepts pixel chunks and refuses EXIF, text, time and unknown chunks, damage, trailing bytes and truncation", () => {
   const base = png(6, 5);
   assert.deepEqual(inspectPngArtifact(base), { width: 6, height: 5, chunks: ["IHDR", "IDAT", "IEND"] });
-  for (const type of ["pHYs", "sRGB", "gAMA", "cHRM", "tRNS"]) assert.deepEqual(inspectPngArtifact(withChunk(base, type)).chunks.includes(type), true, type);
+  // Allowed ancillary chunks: exact sizes, once each, before the pixel data. A name on the allow-list is not a free payload.
+  const early = (type: string, data: Buffer) => Buffer.concat([base.subarray(0, 33), chunk(type, data), base.subarray(33)]);
+  for (const [type, size] of [["pHYs", 9], ["sRGB", 1], ["gAMA", 4], ["cHRM", 32], ["tRNS", 6]] as const) {
+    assert.ok(inspectPngArtifact(early(type, Buffer.alloc(size))).chunks.includes(type), type);
+    rejects(() => inspectPngArtifact(early(type, Buffer.alloc(size === 6 ? 257 : size + 1))), "ARTIFACT_INVALID");
+    rejects(() => inspectPngArtifact(withChunk(base, type, Buffer.alloc(size))), "ARTIFACT_INVALID");
+  }
+  rejects(() => inspectPngArtifact(Buffer.concat([base.subarray(0, 33), chunk("pHYs", Buffer.alloc(9)), chunk("pHYs", Buffer.alloc(9)), base.subarray(33)])), "ARTIFACT_INVALID");
+  assert.ok(inspectPngArtifact(early("iCCP", Buffer.from("srgb\0\0data"))).chunks.includes("iCCP"));
+  rejects(() => inspectPngArtifact(early("iCCP", Buffer.alloc(65_537))), "ARTIFACT_INVALID");
+  rejects(() => inspectPngArtifact(early("PLTE", Buffer.alloc(4))), "ARTIFACT_INVALID");
+  rejects(() => inspectPngArtifact(early("PLTE", Buffer.alloc(771))), "ARTIFACT_INVALID");
+  const badIhdr = Buffer.from(base); badIhdr[24] = 7; rejects(() => inspectPngArtifact(refreshIhdrCrc(badIhdr)), "ARTIFACT_INVALID");
   assert.ok(!PNG_ALLOWED_CHUNKS.some(type => ["eXIf", "tEXt", "zTXt", "iTXt", "tIME", "sPLT", "acTL", "fcTL", "fdAT"].includes(type)), "no metadata or animation chunk is ever allowed");
   for (const type of ["eXIf", "tEXt", "zTXt", "iTXt", "tIME", "acTL", "abCd", "prVt"]) rejects(() => inspectPngArtifact(withChunk(base, type)), "ARTIFACT_INVALID");
   const damaged = Buffer.from(base); damaged[20] = damaged[20]! ^ 0xff; rejects(() => inspectPngArtifact(damaged), "ARTIFACT_INVALID");

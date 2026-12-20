@@ -55,6 +55,7 @@ CREATE TABLE vynvori_production.render_artifact_manifests (
   CONSTRAINT render_manifests_state CHECK ((render_state = 'blocked') = COALESCE(jsonb_array_length(hard_errors) > 0, false))
 );
 CREATE INDEX render_manifests_job ON vynvori_production.render_artifact_manifests (production_job_id, output_variant);
+CREATE INDEX render_manifests_artifact ON vynvori_production.render_artifact_manifests (artifact_sha256);
 
 CREATE TABLE vynvori_production.render_artifact_lineage (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -162,7 +163,7 @@ DECLARE
   existing vynvori_production.render_artifact_manifests%ROWTYPE;
   sources text[]; new_id uuid; state text;
 BEGIN
-  SELECT * INTO job FROM vynvori_production.production_jobs j WHERE j.id = p_job_id FOR SHARE;
+  SELECT * INTO job FROM vynvori_production.production_jobs j WHERE j.id = p_job_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'record_render_manifest: unknown production job' USING ERRCODE = 'foreign_key_violation'; END IF;
   IF job.state = 'cancelled_before_release' THEN
     RAISE EXCEPTION 'record_render_manifest: the job was cancelled before release' USING ERRCODE = 'check_violation';
@@ -182,6 +183,15 @@ BEGIN
   END IF;
   IF p_derivatives IS NULL OR EXISTS (SELECT 1 FROM unnest(p_derivatives) AS d WHERE d IS NULL OR d !~ '^[a-f0-9]{64}$') THEN
     RAISE EXCEPTION 'record_render_manifest: derivative hashes must be SHA-256 hex' USING ERRCODE = 'check_violation';
+  END IF;
+  IF p_derivatives IS DISTINCT FROM ARRAY(SELECT d.h FROM (SELECT DISTINCT u AS h FROM unnest(p_derivatives) AS u) d ORDER BY d.h COLLATE "C") THEN
+    RAISE EXCEPTION 'record_render_manifest: derivative hashes must be sorted and unique' USING ERRCODE = 'check_violation';
+  END IF;
+  -- A proof always carries the trim and safe-margin overlay, so its bytes can never equal the master's. The row lock above serialises
+  -- concurrent records of one job, so this check cannot be raced by recording the other variant at the same moment.
+  IF EXISTS (SELECT 1 FROM vynvori_production.render_artifact_manifests o
+              WHERE o.production_job_id = p_job_id AND o.artifact_sha256 = p_artifact_sha256 AND o.output_variant IS DISTINCT FROM p_output_variant) THEN
+    RAISE EXCEPTION 'record_render_manifest: a proof and a master of one job cannot share an artifact hash' USING ERRCODE = 'check_violation';
   END IF;
   IF p_hard_errors IS NULL OR jsonb_typeof(p_hard_errors) IS DISTINCT FROM 'array' THEN
     RAISE EXCEPTION 'record_render_manifest: hard errors must be an array' USING ERRCODE = 'check_violation';
@@ -270,7 +280,8 @@ BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM vynvori_production.render_artifact_manifests m JOIN vynvori_production.production_jobs j ON j.id = m.production_job_id
      WHERE m.id = p_manifest_id AND m.output_variant = 'qa_proof' AND m.render_state = 'rendered'
-       AND j.owner_user_id = p_owner_user_id AND j.state <> 'cancelled_before_release') THEN
+       AND j.owner_user_id = p_owner_user_id AND j.state <> 'cancelled_before_release'
+       AND NOT EXISTS (SELECT 1 FROM vynvori_production.render_artifact_manifests x WHERE x.artifact_sha256 = m.artifact_sha256 AND x.output_variant = 'print_master')) THEN
     RETURN;
   END IF;
   INSERT INTO vynvori_production.render_proof_grants AS g (grant_id, token_hash, manifest_id, owner_user_id, issued_at, expires_at)

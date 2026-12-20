@@ -61,6 +61,10 @@ export function productionObjectKey(variant: RenderOutputVariant, sha256: string
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 /** Pixel-describing chunks only. Anything else (eXIf, tEXt, zTXt, iTXt, tIME, sPLT, acTL, an unknown private chunk) is refused. */
+const FIXED_CHUNK_LENGTH: Readonly<Record<string, number>> = Object.freeze({ sRGB: 1, gAMA: 4, cHRM: 32, pHYs: 9 });
+/** Structural bound on an embedded colour profile name plus data; the PNG spec has no limit, this is a safety ceiling, not a product value. */
+const MAX_ICCP_BYTES = 65_536;
+const PNG_COLOUR_DEPTHS: Readonly<Record<number, readonly number[]>> = Object.freeze({ 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] });
 export const PNG_ALLOWED_CHUNKS: readonly string[] = Object.freeze(["IHDR", "PLTE", "IDAT", "IEND", "tRNS", "sRGB", "gAMA", "cHRM", "pHYs", "iCCP"]);
 
 /**
@@ -72,6 +76,7 @@ export function inspectPngArtifact(bytes: Uint8Array): { width: number; height: 
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (data.length < PNG_SIGNATURE.length + 12 || !data.subarray(0, 8).equals(PNG_SIGNATURE)) return bad();
   let offset = 8, width = 0, height = 0, idatState: "none" | "open" | "closed" = "none", ended = false, sawPalette = false;
+  const seenAncillary = new Set<string>();
   const chunks: string[] = [];
   while (offset < data.length) {
     if (ended || offset + 12 > data.length) return bad();
@@ -85,7 +90,22 @@ export function inspectPngArtifact(bytes: Uint8Array): { width: number; height: 
       if (type !== "IHDR" || length !== 13) return bad();
       width = data.readUInt32BE(offset + 8); height = data.readUInt32BE(offset + 12);
       if (width < 1 || height < 1 || width > 0x7fffffff || height > 0x7fffffff) return bad();
+      const depth = data[offset + 16], colour = data[offset + 17];
+      if (!(PNG_COLOUR_DEPTHS[colour ?? -1] ?? []).includes(depth ?? -1) || data[offset + 18] !== 0 || data[offset + 19] !== 0 || (data[offset + 20] ?? 2) > 1) return bad();
     } else if (type === "IHDR") return bad();
+    // Allowed ancillary chunks carry only what their name says: fixed sizes, once each, before the pixel data (and before PLTE where PNG
+    // requires it). So an allowed chunk name cannot smuggle a free-form payload (metadata, location text) past the allow-list.
+    if (type !== "IDAT" && type !== "IEND" && type !== "IHDR" && idatState !== "none") return bad();
+    if (type !== "IDAT" && type !== "PLTE" && type !== "IHDR" && type !== "IEND") {
+      if (seenAncillary.has(type)) return bad();
+      seenAncillary.add(type);
+      if (type !== "tRNS" && sawPalette) return bad();
+    }
+    const fixed = FIXED_CHUNK_LENGTH[type];
+    if (fixed !== undefined && length !== fixed) return bad();
+    if (type === "PLTE" && (length === 0 || length % 3 !== 0 || length > 768)) return bad();
+    if (type === "tRNS" && length > 256) return bad();
+    if (type === "iCCP" && length > MAX_ICCP_BYTES) return bad();
     if (type === "IDAT") { if (idatState === "closed") return bad(); idatState = "open"; }
     else if (idatState === "open") idatState = "closed";
     if (type === "PLTE") { if (sawPalette || idatState !== "none") return bad(); sawPalette = true; }
@@ -232,15 +252,16 @@ export function createRenderManifestStore(deps: { repository: RenderManifestRepo
       if (existing && existing.manifest.artifact.sha256 !== sha) throw new ProductionStorageError("REPLAY_HASH_MISMATCH");
 
       await storage.put(measured.outputVariant, sha, write.artifact); // object first: an orphan object is the same bytes at the same key
+      let recorded: { manifestId: string; created: boolean };
       try {
-        await repository.record({
+        recorded = await repository.record({
           manifest: { ...measured, productionJobId: job.productionJobId, storefrontId: job.storefrontId, profileDefinitionSha256: job.profileDefinitionSha256, preflightReportSha256: job.preflightReportSha256 },
           artifactBytes: write.artifact.byteLength, assetFacts: write.assetFacts, warnings: result.warnings, hardErrors: result.hardErrors,
         });
       } catch (error) { return rethrowTyped(error); }
       const stored = await repository.find(job.productionJobId, key);
       if (!stored) throw new ProductionStorageError("RECORD_INVALID");
-      return { kind: existing ? "exists" : "stored", record: recordOf(stored) };
+      return { kind: recorded.created ? "stored" : "exists", record: recordOf(stored) };
     },
   };
 }

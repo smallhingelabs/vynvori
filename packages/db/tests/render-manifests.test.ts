@@ -193,6 +193,23 @@ test("PostgreSQL: manifests, lineage, pairing and proof grants (production 0003)
       await refused(recordRenderManifest(client, build(job3)), "BINDING_MISMATCH");
     });
 
+    await t.test("a proof cannot reuse a master's artifact hash, derivative hashes must be sorted and unique", async () => {
+      const dupJob = await intake("order_dup", "line_1");
+      const masterBytes = pngBytes(8, 8, 200);
+      await recordRenderManifest(client, build(dupJob, { variant: "print_master", key: sha("dup-master"), artifact: masterBytes }));
+      await assert.rejects(recordRenderManifest(client, build(dupJob, { variant: "qa_proof", key: sha("dup-proof"), artifact: masterBytes })), (e: unknown) => e instanceof RenderManifestError && e.code === "BINDING_MISMATCH");
+      // The same variant replaying the same bytes under the same key is still an idempotent replay.
+      assert.equal((await recordRenderManifest(client, build(dupJob, { variant: "print_master", key: sha("dup-master"), artifact: masterBytes }))).created, false);
+      const [low, high] = [H("1"), H("2")];
+      await assert.rejects(recordRenderManifest(client, build(dupJob, { key: sha("unsorted"), derivatives: [high, low] })), (e: unknown) => e instanceof RenderManifestError);
+      await assert.rejects(recordRenderManifest(client, build(dupJob, { key: sha("dupes"), derivatives: [low, low] })), (e: unknown) => e instanceof RenderManifestError);
+      // Even if a proof row somehow carried a master's hash (a second job here), no grant is issued for it.
+      const shared = pngBytes(8, 8, 201);
+      await recordRenderManifest(client, build(dupJob, { variant: "print_master", key: sha("grant-master"), artifact: shared }));
+      const other = await recordRenderManifest(client, build(job1, { variant: "qa_proof", key: sha("grant-proof"), artifact: shared }));
+      assert.equal(await issueProofGrant(client, { grantId: randomUUID(), tokenHash: H("9"), manifestId: other.manifestId, ownerUserId: owner, ttlSeconds: 60 }), null);
+    });
+
     await t.test("blocked renders are recorded as blocked and are never grantable", async () => {
       const blocked = await recordRenderManifest(client, build(job1, { hardErrors: [hardIssue] }));
       assert.equal((await getRenderManifest(client, blocked.manifestId))!.renderState, "blocked");
