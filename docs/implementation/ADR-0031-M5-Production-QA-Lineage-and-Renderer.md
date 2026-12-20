@@ -161,6 +161,54 @@ Root allocated production journal `0003` to S5 (registry row owed). No new lock 
 - **(i) Rollback.** One guarded `DO` block (READ COMMITTED, the production lock, refuses if 0003 is not applied, a later migration is applied, or any manifest exists), explicit drops with no `CASCADE`, then removes its journal row.
 - **(j) Test names.** `PRODUCTION_TEST_NAMES` gains `manifests` (database `vynvori_m4_m5_manifests_test`, append-only list).
 
+## S6 addendum (job store, Plane E guards, QA decisions, holds and the release guard; 2026-12-20)
+
+Root allocated production journal `0004` to S6 (registry row added in this PR) and allowed reuse of the production lock `(742110, 6)`. No new lock key, no dependency, no `.env.example` key, no flag change.
+
+- **(a) States and history.** Production `0004_production_job_guards` widens the 0001 state `CHECK` on jobs and on history to all fifteen Plane E states. A reason is required exactly in `preflight_blocked`, `cancelled_before_release` and `production_exception`. History gains nullable `command`, `actor_user_id` and `evidence_ref` columns, so every transition records which command made it, who and on what evidence.
+- **(b) One transition core.** `apply_production_transition` is the only writer of a state change (plus the order cancel, which now loops through the core). The 0001 job guard is replaced under the same name. It keeps its owner check, now naming both writers by exact signature, and adds evidence checks that hold even for the migration owner and under `session_replication_role = replica`:
+  - the edge must be in `plane_e_edge`, a SQL copy of `PLANE_E_GRAPH` (a test compares them);
+  - `awaiting_human_qa` needs a binding;
+  - leaving `needs_customer_reapproval` needs the owner's approval of the current proof;
+  - `approved_for_print` needs enough valid QA approvals;
+  - `released_to_partner` needs the release row;
+  - G2 (`approved_for_print -> awaiting_human_qa`, not in the graph) needs a newer binding whose proof hash differs and a recorded invalidation of every earlier approval, as `mayReturnApprovedJobToQa` requires.
+  G1 is the graph's set: no exception edge from `preflight_blocked`.
+- **(c) Append-only evidence.** Eight new tables, each written only by its definers (insert guard by exact signature, fails closed when the definer is missing), with update, delete and truncate refused. All guards are `ENABLE ALWAYS`, and the 0001 guards are set to `ENABLE ALWAYS` too. The tables are:
+  - `production_job_bindings`: proof and master per seq, checked against S5 manifests of the same job, scene and stored profile definition, paired, same preflight report;
+  - `production_qa_policies`;
+  - `qa_decisions`;
+  - `qa_approval_invalidations`;
+  - `customer_proof_approvals`;
+  - `production_holds` and `production_hold_lifts`;
+  - `partner_releases`.
+- **(d) QA decisions (D4).** A decision is bound to the current binding seq and must repeat its proof and master hashes, the job's profile id and version, composition version, scene hash and storefront ("hash shown"). A mismatch is `HASH_MISMATCH`.
+  - The role snapshot must be `qa_reviewer` or `administrator`, and the job's owner can never decide.
+  - An approval needs a step-up within the caller-supplied founder maximum age (unset is `STEP_UP_UNCONFIGURED`), cleared rights and no reason. A refusal needs a reason.
+  - One approval per reviewer per binding counts.
+  - The two-person threshold is a per-job snapshot (1 or 2), set once before any decision. Unset means 1: the founder's threshold is stored by M8a, and S8 sets the snapshot.
+  - Outcomes: `rejected` goes to `production_exception` (`QA_REJECTED`), `request_customer_reapproval` goes to `needs_customer_reapproval`, and `hold` places a job hold with the decision id.
+  - A replay must be identical, otherwise `REPLAY_CONTENT_MISMATCH`.
+- **(e) Re-render (D8).** If both hashes are the same, the re-render is `unchanged`. Otherwise it writes a new binding and records every earlier approval as invalidated. Then `awaiting_human_qa` goes to `needs_customer_reapproval`, `approved_for_print` goes to `awaiting_human_qa` (G2), and `needs_customer_reapproval` stays put, but its earlier customer approval no longer counts. Only the owner's approval of the exact current proof hash moves the job on. A foreign owner, an unknown job and a wrong state all return the same `NOT_FOUND`.
+- **(f) Holds (D13).** Scopes are job, line item and storefront. Holds are placed and lifted by `qa_reviewer`, `fulfilment_operator` or `administrator` with a coarse reason and an evidence reference. A lift happens once, and an active hold of any scope blocks release.
+- **(g) Release (D9).** `releaseToPartner` takes one connection and one transaction. It locks the job, fetches payment truth inside the lock and asks the rights port about every asset and font of the frozen version. Then the definer checks, in this order:
+  1. state;
+  2. actor (`fulfilment_operator` or `administrator`, never the owner) and step-up age;
+  3. payment parsed as `MedusaPaymentStateV1`, for this order, fetched within the founder's maximum age (unset is `PAYMENT_MAX_AGE_UNCONFIGURED`);
+  4. not cancelled, fully captured, nothing refunded (any refund blocks; a partial refund is a support case), dispute exactly `none` (`open` and `unknown` both deny, no sandbox exception);
+  5. hashes current against the S5 manifests and the stored profile definition;
+  6. `print_profile_release_eligible`;
+  7. every rights decision approved for this storefront;
+  8. no active hold;
+  9. enough non-invalidated approvals on the current binding;
+  10. the `production.print_release` flag, evaluated by the caller (a throw is closed).
+  The payment and rights evidence is stored on the release row. A replay with the same release id, key, partner and actor returns `created: false`. Anything else is `ALREADY_RELEASED`.
+- **(h) Cancel.** The 0001 `cancel_production_jobs_before_release(text,text)` is replaced under its signature. It now cancels every cancellable state (every pre-release state and `approved_for_print`) through the core, one job at a time under its lock. Released jobs are left for S12. A single-job cancel is added.
+- **(i) Trust boundary, deliberately.** The database trusts the caller for the actor's role snapshot, the step-up time, and the payment and rights evidence it passes in. S8 must derive them from the verified staff session, and the server must fetch payment and rights inside the lock, as `releaseToPartner` does. The migration owner passes the writer checks (as in 0001 to 0003), but the evidence checks above still bind it. Staff tables are not read in SQL, because the production runner requires only identity and composition. Events and the outbox are S7 and S11.
+- **(j) Rollback.** One guarded `DO` block (READ COMMITTED, the production lock). It refuses if 0004 is not applied, if a later migration is applied, if any row exists in the new tables, or if any job or history row uses a 0004 state or column. It then drops the definers, restores the three 0001 functions byte for byte (a test compares them), drops the new tables and columns, restores the 0001 `CHECK`s and plain `ENABLE` triggers, and removes its journal row. No `CASCADE`.
+- **(k) Pinned-test drift (known, not edited here).** With 0004 in the plan, `production-migrations.test.ts` (file count, the three-state assertion, two `CHECK`s naming `production_exception`, the 0001 rollback order) and `render-manifests.test.ts` (0003 rollback with 0004 applied) fail in CI until the mechanical pinned-test grant lands, as `print-profiles.test.ts` already does on `main`.
+- **(l) Test names.** `PRODUCTION_TEST_NAMES` gains `jobs` and `jobs_race` (Root grant: append only).
+
 ## Founder values and actions (unchanged from the plan, section 5.1)
 
 Supplier and print profile (dimensions, bleed, margins, effective-PPI floor and basis, colour, formats, underbase and check severities, supplier sign-off); physical DTF samples; QA reviewer and fulfilment operator list and the two-person threshold (asked once, stored by M8a); rights process; operational limits (render caps, attempt cap, stuck-job and retention thresholds, partner access TTL, queue cap); shipping tables and AU terms; the partner interface; the renderer library choice; Cloud Run, owner roles and runtime grants (founder-executed); the Medusa Cloud and fulfilment provider decision. None is supplied, so none exists in this repository.
@@ -168,7 +216,7 @@ Supplier and print profile (dimensions, bleed, margins, effective-PPI floor and 
 ## Resources
 
 - **ADR:** 0031 (this file). Registry row owed in the next Root PR.
-- **Migrations and lock keys:** none in S1. **S2 used composition `0006` and production `0002` (registry rows owed by Root; no new lock key).** Production journal `0001` and lock key `(742110, 6)` are M4 S8's; Root reserved for S2 on 2026-12-10: production journal `0002` and composition journal `0006` (registry rows owed by Root; S2 does not start without the founder's go). **S5 uses production `0003` (allocated by Root 2026-12-20; registry row owed; no new lock key).** Later steps take production numbers from `0004` in start order, allocated by Root.
+- **Migrations and lock keys:** none in S1. **S2 used composition `0006` and production `0002` (registry rows owed by Root; no new lock key).** Production journal `0001` and lock key `(742110, 6)` are M4 S8's; Root reserved for S2 on 2026-12-10: production journal `0002` and composition journal `0006` (registry rows owed by Root; S2 does not start without the founder's go). **S5 uses production `0003` (allocated by Root 2026-12-20; registry row owed; no new lock key).** **S6 uses production `0004` (allocated by Root 2026-12-20 11:04Z; registry row in the S6 PR; lock key `(742110, 6)` reused).** Later steps take production numbers from `0005` in start order, allocated by Root.
 - **Contracts lane:** three new files and their export lines (granted). **Plane E superset** (root contract PR) still owed before S6.
 - **`.env.example`:** nothing in S1. S4 adds seven commented `M5_RENDER_*` names (Root grant 2026-12-20).
 - **Connection budget declared for M5 DB tests:** one concurrency file up to 30 connections, every other M5 DB file 5 (enforced by `productionPoolBudget`).
