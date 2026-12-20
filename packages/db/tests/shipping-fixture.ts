@@ -31,7 +31,7 @@ export async function approvedTable(db: Query, people: People, storefront: strin
     effectiveFrom: over.from ?? IN(-1), expiresAt: over.to ?? IN(24), actorUserId: people.author, actorRole: "fulfilment_operator",
   });
   await approveShippingRateTable(db, { tableId, actorUserId: over.verifier ?? people.adminA, actorRole: "administrator", evidenceRef: "synthetic-evidence-" + tableId.slice(0, 8) });
-  return { tableId, ...created };
+  return { ...created, tableId };
 }
 
 /** The test seam (see `shippableJob`): one guarded-off UPDATE of a job's state on the disposable synthetic database. */
