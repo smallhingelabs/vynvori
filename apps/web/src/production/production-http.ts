@@ -22,7 +22,7 @@ import { CustomerProofApprovalRequestV1Schema } from "@vynvori/contracts/product
  * reason, evidence reference, partner reference or ETA exists in any answer.
  *
  * Deliberately NOT here (recorded in the ADR): a request limiter (no production rate store exists and none may be added without a migration), a Medusa payment or
- * fulfilment fetch (absent evidence fails closed in the projection: every label after release reads `Support review`), and a stored customer DECLINE (the contract
+ * fulfilment read (absent evidence fails closed in the projection: every label after release reads `Support review`), and a stored customer DECLINE (the contract
  * allows `decline`, but no database command records it, so the route answers 501 ORDER_DECLINE_UNAVAILABLE and the page points to support).
  */
 
