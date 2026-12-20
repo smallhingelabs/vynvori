@@ -214,12 +214,13 @@ test("source has no default value, no numeric business value and a payment port 
   assert.match(internal, /export type \{ StaffDirectoryPort \} from "\.\/support-internal"/, "M5 builds no second staff directory");
 });
 
-test("nothing under apps/ imports the production journal yet (S1 builds no route)", () => {
+test("nothing under apps/ imports the production journal except the gated staff QA composition root (S1 built no route; S8 adds one root)", () => {
   const walk = (dir: URL): string[] => readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
     if (entry.name === "node_modules" || entry.name === ".next") return [];
     const child = new URL(entry.name + (entry.isDirectory() ? "/" : ""), dir);
     return entry.isDirectory() ? walk(child) : /\.(ts|tsx|mjs)$/.test(entry.name) ? [child.pathname] : [];
   });
-  const offenders = walk(new URL("../../../apps/", import.meta.url)).filter(file => /@vynvori\/db\/production|packages\/db\/src\/production-(?!migrations)/.test(readFileSync(file, "utf8")));
+  const offenders = walk(new URL("../../../apps/", import.meta.url)).filter(file => /@vynvori\/db\/production|packages\/db\/src\/production-(?!migrations)/.test(readFileSync(file, "utf8")))
+    .filter(file => !/\/apps\/web\/src\/server\/production-staff-runtime\.ts$/.test(file)); // M5 S8: the one gated staff QA composition root
   assert.deepEqual(offenders, []);
 });

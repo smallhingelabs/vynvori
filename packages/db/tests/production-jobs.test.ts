@@ -22,6 +22,8 @@ const noLiterals = (sql: string) => sql.replace(/'(?:[^']|'')*'/g, "''");
 const FILE = "0004_production_job_guards.sql";
 const UP = () => read(`../production-migrations/${FILE}`);
 const DOWN = () => read(`../production-migrations/rollback/0004_production_job_guards.down.sql`);
+// 0008 (M5 S8) sits above 0004 and goes down before it; it re-applies with it.
+const DOWN_0008 = () => read(`../production-migrations/rollback/0008_staff_assertion_nonces.down.sql`);
 const ONE = () => read("../production-migrations/0001_production_jobs_intake.sql");
 const NEW_TABLES = ["production_job_bindings", "production_qa_policies", "qa_decisions", "qa_approval_invalidations", "customer_proof_approvals", "production_holds", "production_hold_lifts", "partner_releases"];
 const COMMANDS = ["apply_production_transition", "start_production_preflight", "record_production_preflight", "record_production_rerender", "record_customer_proof_approval",
@@ -100,13 +102,14 @@ test("PostgreSQL: job store, Plane E guards, QA decisions, holds and the release
     await t.test("rollback: up, down, up on an empty store; 0001 cancel restored; journal row removed", async () => {
       const tables = async () => Number((await q(`SELECT count(*) AS n FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='vynvori_production' AND c.relname = ANY($1)`, [NEW_TABLES])).rows[0].n);
       assert.equal(await tables(), NEW_TABLES.length);
+      await q(DOWN_0008());
       await q(DOWN());
       assert.equal(await tables(), 0);
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production_migrations.applied WHERE file=$1", [FILE])).rows[0].n, 0);
       const def = String((await q("SELECT pg_get_functiondef('vynvori_production.cancel_production_jobs_before_release(text,text)'::regprocedure) AS d")).rows[0].d);
       assert.doesNotMatch(def, /apply_production_transition/);
       assert.deepEqual((await q("SELECT DISTINCT tgenabled FROM pg_trigger WHERE tgrelid='vynvori_production.production_jobs'::regclass AND NOT tgisinternal")).rows.map(r => r.tgenabled), ["O"]);
-      assert.equal((await applyProductionMigrations(client, { database: productionDatabaseFor("jobs"), role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 1);
+      assert.equal((await applyProductionMigrations(client, { database: productionDatabaseFor("jobs"), role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 2);
       assert.equal(await tables(), NEW_TABLES.length);
     });
 
@@ -368,6 +371,7 @@ test("PostgreSQL: job store, Plane E guards, QA decisions, holds and the release
     });
 
     await t.test("rollback refuses once QA, hold or release evidence exists", async () => {
+      await q(DOWN_0008()); // M5 S8: no nonce in this store, so 0008 goes down and 0004's own refusal is reachable
       await assert.rejects(q(DOWN()), /refusing rollback: production QA, hold or release evidence exists/);
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production_migrations.applied WHERE file=$1", [FILE])).rows[0].n, 1);
     });

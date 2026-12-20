@@ -204,11 +204,11 @@ test("pure: nothing under apps/ or packages/commerce imports the staff module, a
       const path = join(directory, name), info = statSync(path);
       if (info.isDirectory()) { walk(path); continue; }
       if (!/\.(ts|tsx|mjs|js)$/.test(name) || /\.test\.|[\\/]tests[\\/]/.test(path)) continue;
-      if (/@vynvori\/db\/support/.test(readFileSync(path, "utf8")) && !/[\\/]apps[\\/]web[\\/]src[\\/]server[\\/]support-runtime\.ts$/.test(path)) offenders.push(path); // SA10: the one gated composition root
+      if (/@vynvori\/db\/support/.test(readFileSync(path, "utf8")) && !/[\\/]apps[\\/]web[\\/]src[\\/]server[\\/](?:support-runtime|production-staff-runtime)\.ts$/.test(path)) offenders.push(path); // SA10 and M5 S8: the gated composition roots
     }
   };
   for (const root of roots) walk(root);
-  assert.deepEqual(offenders, [], "no runtime module imports @vynvori/db/support* except the SA10 gated composition root (apps/web/src/server/support-runtime.ts)");
+  assert.deepEqual(offenders, [], "no runtime module imports @vynvori/db/support* except the gated composition roots (apps/web/src/server/support-runtime.ts, M5 S8 apps/web/src/server/production-staff-runtime.ts)");
   const source = readFileSync(here("../src/support-staff.ts"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").split("\n").filter(line => !line.trim().startsWith("//")).join("\n");
   assert.ok(!/staff_grant_issue|staff_grant_revoke|INSERT\s+INTO|UPDATE\s+vynvori|DELETE\s+FROM/i.test(source), "the library cannot create, change or delete a grant");
   assert.ok(!/setInterval|setTimeout|from "(openai|@anthropic-ai|stripe|@medusajs)/.test(source), "no timers, no provider clients");
