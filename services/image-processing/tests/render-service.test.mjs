@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import sharp from "sharp";
 import { sha256Hex } from "../src/render/canonical.mjs";
-import { createRenderService, loadFontRegistry, memoryRenderStore, PINNED_FONTCONFIG_FILE, runIsolated } from "../src/render/service.mjs";
+import { createRenderService, engineVersion, loadFontRegistry, memoryRenderStore, PINNED_FONTCONFIG_FILE, runIsolated } from "../src/render/service.mjs";
 import { selftest } from "../src/render/selftest.mjs";
 import {
   checkerboardPng, imageLayer, memoryPorts, requestFor, SYNTHETIC_CAPS, SYNTHETIC_ENGINE, syntheticPng, syntheticProfile, syntheticScene, testFontRegistry, testFontSha256, textLayer,
@@ -216,4 +216,51 @@ test("isolation limits: wall-clock kill, one render at a time, unsupported shape
   await assert.rejects(icc.service.render(requestFor(icc.scene)), rejectsWith("UNSUPPORTED_COLOUR_PROFILE"));
   const tiffOnly = await setup({ layers: [imageLayer(sha)], assets: new Map([[sha, { bytes: art }]]), profile: syntheticProfile({ acceptedFormats: ["tiff"] }) });
   await assert.rejects(tiffOnly.service.render(requestFor(tiffOnly.scene)), rejectsWith("UNSUPPORTED_OUTPUT_FORMAT"));
+});
+
+test("review fixes: text is bounded before rasterising, control characters are refused, identical-only joins, hung ports time out, PPI is in the engine", async () => {
+  const fonts = loadFontRegistry(testFontRegistry().registryFile);
+  const fontSha = testFontSha256();
+  // 2000 newlines at a huge size in a short box: refused before pango allocates (the review's 90 GB probe).
+  for (const over of [{ text: "\n".repeat(1999), fontSizePt: 2000 }, { text: "x".repeat(2000), fontSizePt: 18, heightMm: 20 }, { fontSizePt: 1e-7 }, { fontSizePt: 1e21 }]) {
+    const { scene, service } = await setup({ layers: [textLayer(fontSha, over)], fonts, caps: { ...SYNTHETIC_CAPS, maxOutputPixels: 1_000_000 } });
+    await assert.rejects(service.render(requestFor(scene)), rejectsWith("TEXT_LIMIT_EXCEEDED"), JSON.stringify(over).slice(0, 40));
+  }
+  for (const text of ["a\u0000b", "tab\there", "bell\u0007", "del\u007f"]) {
+    const { scene, service } = await setup({ layers: [textLayer(fontSha, { text })], fonts });
+    await assert.rejects(service.render(requestFor(scene)), rejectsWith("SCENE_INVALID"));
+  }
+  const multiline = await setup({ layers: [textLayer(fontSha, { text: "two\nlines", heightMm: 30 })], fonts });
+  assert.equal((await multiline.service.render(requestFor(multiline.scene))).result.state, "rendered", "a newline is allowed");
+
+  const art = await syntheticPng(120, 80);
+  const sha = sha256Hex(art);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const busy = await setup({ layers: [imageLayer(sha)], assets: new Map([[sha, { bytes: art }]]), isolate: async (message, caps) => { await gate; return runIsolated(message, caps); } });
+  const running = busy.service.render(requestFor(busy.scene));
+  await assert.rejects(busy.service.render(requestFor(busy.scene, { jobId: "job-other" })), rejectsWith("RENDER_BUSY"), "same key, other job: not joined");
+  release();
+  await running;
+
+  const hung = await setup({ layers: [imageLayer(sha)], assets: new Map([[sha, { bytes: art }]]), caps: { ...SYNTHETIC_CAPS, timeoutMs: 50 } });
+  hung.ports.jobs.resolve = () => new Promise(() => {});
+  await assert.rejects(hung.service.render(requestFor(hung.scene)), rejectsWith("DEPENDENCY_TIMEOUT", 504));
+  hung.ports.jobs.resolve = memoryPorts({ scene: hung.scene, assets: new Map([[sha, { bytes: art }]]) }).jobs.resolve;
+  const after = createRenderService({ caps: SYNTHETIC_CAPS, engineVersion: SYNTHETIC_ENGINE, fonts: new Map(), store: memoryRenderStore(), ports: memoryPorts({ scene: hung.scene, assets: new Map([[sha, { bytes: art }]]) }) });
+  assert.equal((await after.render(requestFor(hung.scene))).result.state, "rendered");
+  await assert.rejects(hung.service.render(requestFor(hung.scene, { jobId: "job-again" })), error => error.code !== "RENDER_BUSY", "the hung call released the worker");
+
+  assert.match(await engineVersion(300), /^vynvori-render\.1\+sharp\.[0-9.]+\+vips\.[0-9.]+\+ppi\.300$/);
+  await assert.rejects(engineVersion(undefined));
+});
+
+test("the artifact is rendered from the quantised scene the hash covers: sub-micrometre differences cannot give two artifacts for one key", async () => {
+  const art = await syntheticPng(120, 80);
+  const sha = sha256Hex(art);
+  const a = await setup({ layers: [imageLayer(sha, { xMm: 10.0001, rotationDeg: 7.00004 })], assets: new Map([[sha, { bytes: art }]]) });
+  const b = await setup({ layers: [imageLayer(sha, { xMm: 10.0004, rotationDeg: 7.0 })], assets: new Map([[sha, { bytes: art }]]) });
+  const [ra, rb] = [requestFor(a.scene), requestFor(b.scene)];
+  assert.equal(ra.idempotencyKey, rb.idempotencyKey);
+  assert.equal((await a.service.render(ra)).result.sha256, (await b.service.render(rb)).result.sha256);
 });

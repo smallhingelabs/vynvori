@@ -43,7 +43,11 @@ export async function renderJob(message) {
 }
 
 if (process.send) {
+  // If the parent dies, the IPC channel closes: stop at once rather than finish an orphaned render.
+  process.once("disconnect", () => process.exit(1));
   process.once("message", async message => {
+    // Own deadline, independent of the parent's kill timer, so an orphan never outlives the cap.
+    if (Number.isSafeInteger(message?.caps?.timeoutMs)) setTimeout(() => process.exit(1), message.caps.timeoutMs).unref();
     let reply;
     try { reply = await renderJob(message); } catch (error) {
       reply = { kind: "error", code: error instanceof RenderInputError ? error.code : "RENDER_FAILED" };

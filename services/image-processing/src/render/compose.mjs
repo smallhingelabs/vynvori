@@ -8,7 +8,7 @@
 //   - no cache, one libvips thread, so a render is a pure function of its inputs.
 // Text is rasterised by pango and fontconfig inside sharp from a bundled, hash-checked font file under the repository-pinned
 // fontconfig file (fontconfig/fonts.conf, set by the parent as FONTCONFIG_FILE), never the host's configuration.
-import { RenderInputError, quantizeMm } from "./canonical.mjs";
+import { normalizeScene, RenderInputError, quantizeMm } from "./canonical.mjs";
 import { precheckSource, SourceRefusal } from "./precheck.mjs";
 
 export const LOADER_ALLOW_LIST = Object.freeze(["VipsForeignLoadPngBuffer", "VipsForeignLoadJpegBuffer", "VipsForeignLoadWebpBuffer"]);
@@ -99,20 +99,35 @@ const hexColour = value => ({ r: Number.parseInt(value.slice(1, 3), 16), g: Numb
 
 /** Sizes `raw` (RGBA) to exactly boxW x boxH: crop from the top-left and pad right and bottom with transparency. */
 async function fitBox(sharp, raw, width, height, boxW, boxH) {
-  let image = sharp(raw, { raw: { width, height, channels: 4 } });
+  let image = sharp(raw, { raw: { width, height, channels: 4 }, limitInputPixels: false });
   const w = Math.min(width, boxW), h = Math.min(height, boxH);
   if (w !== width || h !== height) image = image.extract({ left: 0, top: 0, width: w, height: h });
   if (w !== boxW || h !== boxH) image = image.extend({ right: boxW - w, bottom: boxH - h, background: TRANSPARENT });
   return image.raw().toBuffer();
 }
 
-async function textLayer(sharp, layer, font, ppi, boxW, boxH) {
+/**
+ * Text is bounded BEFORE pango allocates anything. sharp's text input takes a width but no height, so a short box with many lines or a huge
+ * size could rasterise far beyond the box (the review's 90 GB probe). Refused unless: one line fits the box height, and the worst-case mask
+ * (every character on its own line, at a generous two-em line height) fits the typed output-pixel cap. Conservative by design: it may
+ * refuse a long text in a small box; it never allocates past the cap.
+ */
+export function textBudget(layer, ppi, boxW, boxH, maxOutputPixels) {
+  const fontPx = (layer.fontSizePt * ppi) / 72;
+  if (!(fontPx >= 1) || fontPx > boxH) return false;
+  const worstLines = layer.text.length + 1;
+  return worstLines * Math.ceil(2 * fontPx) * boxW <= maxOutputPixels;
+}
+
+async function textLayer(sharp, layer, font, caps, boxW, boxH) {
   if (layer.text.length === 0) return null;
+  const ppi = caps.outputPpi;
+  if (!textBudget(layer, ppi, boxW, boxH, caps.maxOutputPixels)) throw new RenderInputError("TEXT_LIMIT_EXCEEDED", 422);
   // The text is escaped, so customer text can never become pango markup (no font, size or colour injection).
-  const mask = await sharp({ text: { text: escapeMarkup(layer.text), font: `${font.family} ${layer.fontSizePt}`, fontfile: font.path, dpi: ppi, width: boxW, wrap: "word-char" } })
+  const mask = await sharp({ text: { text: escapeMarkup(layer.text), font: `${font.family} ${Number(layer.fontSizePt.toFixed(3))}`, fontfile: font.path, dpi: ppi, width: boxW, wrap: "word-char" } })
     .extractChannel(0).raw().toBuffer({ resolveWithObject: true });
   const { width, height } = mask.info;
-  const rgba = await sharp({ create: { width, height, channels: 3, background: hexColour(layer.color) } })
+  const rgba = await sharp({ create: { width, height, channels: 3, background: hexColour(layer.color) }, limitInputPixels: false })
     .joinChannel(mask.data, { raw: { width, height, channels: 1 } }).raw().toBuffer();
   return fitBox(sharp, rgba, width, height, boxW, boxH);
 }
@@ -125,7 +140,9 @@ const issueKey = issue => [issue.code, issue.zoneId ?? "", issue.layerId ?? ""].
  * overlay drawn on top (trim line, safe-margin line, bleed band tint) for `qa_proof`. The master never contains the overlay.
  */
 export async function composeZone(sharp, job) {
-  const { page, zone, profile, caps, outputVariant } = job;
+  const { zone, profile, caps, outputVariant } = job;
+  // Render exactly what the scene hash covers: geometry quantised to 1 micrometre (contracts normalizeScene), never the raw floats.
+  const page = normalizeScene({ pages: [job.page] }).pages[0];
   const pxPerMm = caps.outputPpi / MM_PER_INCH, bleed = zone.bleedMm;
   const canvasW = Math.round((zone.widthMm + 2 * bleed) * pxPerMm), canvasH = Math.round((zone.heightMm + 2 * bleed) * pxPerMm);
   if (canvasW < 1 || canvasH < 1) throw new RenderInputError("OUTPUT_EMPTY", 422);
@@ -141,7 +158,7 @@ export async function composeZone(sharp, job) {
     if (layer.kind === "image") {
       const source = job.sources.get(layer.sourceAssetSha256);
       if (!source) throw new RenderInputError("SOURCE_NOT_RESOLVED", 422);
-      overlay = await sharp(source.raw, { raw: { width: source.width, height: source.height, channels: 4 } })
+      overlay = await sharp(source.raw, { raw: { width: source.width, height: source.height, channels: 4 }, limitInputPixels: false })
         .resize(boxW, boxH, { fit: "fill", kernel: "lanczos3" }).raw().toBuffer();
       // Effective PPI is source pixels over printed inches (contracts `effectivePpi`); DPI metadata is never consulted.
       const effectivePpi = quantizeMm(Math.min(source.width / (layer.widthMm / MM_PER_INCH), source.height / (layer.heightMm / MM_PER_INCH)));
@@ -151,12 +168,12 @@ export async function composeZone(sharp, job) {
     } else {
       const font = job.fonts.get(layer.fontAssetId);
       if (!font) throw new RenderInputError("FONT_NOT_BUNDLED", 422);
-      overlay = await textLayer(sharp, layer, font, caps.outputPpi, boxW, boxH);
+      overlay = await textLayer(sharp, layer, font, caps, boxW, boxH);
       if (overlay === null) continue;
     }
     let width = boxW, height = boxH;
     if (layer.rotationDeg % 360 !== 0) {
-      const rotated = await sharp(overlay, { raw: { width, height, channels: 4 } }).rotate(layer.rotationDeg, { background: TRANSPARENT }).raw().toBuffer({ resolveWithObject: true });
+      const rotated = await sharp(overlay, { raw: { width, height, channels: 4 }, limitInputPixels: false }).rotate(layer.rotationDeg, { background: TRANSPARENT }).raw().toBuffer({ resolveWithObject: true });
       overlay = rotated.data; width = rotated.info.width; height = rotated.info.height;
     }
     // Rotation is about the box centre, in zone mm offset by the bleed band (contracts coordinate convention: origin at the zone's top-left).
@@ -166,15 +183,15 @@ export async function composeZone(sharp, job) {
     const x0 = Math.max(0, left), y0 = Math.max(0, top), x1 = Math.min(canvasW, left + width), y1 = Math.min(canvasH, top + height);
     if (x1 <= x0 || y1 <= y0) continue;
     const clipped = x0 === left && y0 === top && x1 - x0 === width && y1 - y0 === height ? overlay
-      : await sharp(overlay, { raw: { width, height, channels: 4 } }).extract({ left: x0 - left, top: y0 - top, width: x1 - x0, height: y1 - y0 }).raw().toBuffer();
+      : await sharp(overlay, { raw: { width, height, channels: 4 }, limitInputPixels: false }).extract({ left: x0 - left, top: y0 - top, width: x1 - x0, height: y1 - y0 }).raw().toBuffer();
     operations.push({ input: clipped, raw: { width: x1 - x0, height: y1 - y0, channels: 4 }, left: x0, top: y0 });
   }
 
-  const master = await sharp({ create: { width: canvasW, height: canvasH, channels: 4, background: TRANSPARENT } }).composite(operations).raw().toBuffer();
+  const master = await sharp({ create: { width: canvasW, height: canvasH, channels: 4, background: TRANSPARENT }, limitInputPixels: false }).composite(operations).raw().toBuffer();
   const output = outputVariant === "qa_proof" ? drawProofOverlay(Buffer.from(master), canvasW, canvasH, zone, pxPerMm) : master;
   let covered = 0;
   for (let i = 3; i < output.length; i += 4) if (output[i] !== 0) covered += 1;
-  const png = await sharp(output, { raw: { width: canvasW, height: canvasH, channels: 4 } })
+  const png = await sharp(output, { raw: { width: canvasW, height: canvasH, channels: 4 }, limitInputPixels: false })
     .png({ compressionLevel: 9, adaptiveFiltering: false, palette: false }).toBuffer();
   issues.sort((a, b) => (issueKey(a) < issueKey(b) ? -1 : issueKey(a) > issueKey(b) ? 1 : 0));
   return {
@@ -186,22 +203,28 @@ export async function composeZone(sharp, job) {
 /** Proof overlay colours. Visual only: they never reach a print master. */
 const PROOF = Object.freeze({ bleedTint: [255, 0, 255, 64], trimLine: [255, 0, 0, 255], safeLine: [0, 160, 255, 255] });
 function drawProofOverlay(rgba, width, height, zone, pxPerMm) {
-  const blend = (x, y, [r, g, b, a]) => {
-    const i = (y * width + x) * 4, alpha = a / 255, base = rgba[i + 3] / 255, out = alpha + base * (1 - alpha);
-    for (const [k, v] of [[0, r], [1, g], [2, b]]) rgba[i + k] = Math.round((v * alpha + rgba[i + k] * base * (1 - alpha)) / out);
+  const blend = (x, y, colour) => {
+    const i = (y * width + x) * 4, alpha = colour[3] / 255, base = rgba[i + 3] / 255, out = alpha + base * (1 - alpha);
+    rgba[i] = Math.round((colour[0] * alpha + rgba[i] * base * (1 - alpha)) / out);
+    rgba[i + 1] = Math.round((colour[1] * alpha + rgba[i + 1] * base * (1 - alpha)) / out);
+    rgba[i + 2] = Math.round((colour[2] * alpha + rgba[i + 2] * base * (1 - alpha)) / out);
     rgba[i + 3] = Math.round(out * 255);
   };
   const line = Math.max(1, Math.round(pxPerMm / 2)); // half a millimetre
   const rect = (mm, colour) => {
     const x0 = Math.round(mm.left * pxPerMm), y0 = Math.round(mm.top * pxPerMm), x1 = Math.round(mm.right * pxPerMm) - 1, y1 = Math.round(mm.bottom * pxPerMm) - 1;
-    for (let y = Math.max(0, y0); y <= Math.min(height - 1, y1); y += 1) for (let x = Math.max(0, x0); x <= Math.min(width - 1, x1); x += 1) {
-      if (x - x0 < line || x1 - x < line || y - y0 < line || y1 - y < line) blend(x, y, colour);
+    for (let y = Math.max(0, y0); y <= Math.min(height - 1, y1); y += 1) {
+      const band = y - y0 < line || y1 - y < line;
+      for (let x = Math.max(0, x0); x <= Math.min(width - 1, x1); x += 1) if (band || x - x0 < line || x1 - x < line) blend(x, y, colour);
     }
   };
   const bleed = zone.bleedMm;
   const trim = { left: bleed, top: bleed, right: bleed + zone.widthMm, bottom: bleed + zone.heightMm };
   const tx0 = Math.round(trim.left * pxPerMm), ty0 = Math.round(trim.top * pxPerMm), tx1 = Math.round(trim.right * pxPerMm), ty1 = Math.round(trim.bottom * pxPerMm);
-  for (let y = 0; y < height; y += 1) for (let x = 0; x < width; x += 1) if (x < tx0 || x >= tx1 || y < ty0 || y >= ty1) blend(x, y, PROOF.bleedTint);
+  for (let y = 0; y < height; y += 1) {
+    const outside = y < ty0 || y >= ty1;
+    for (let x = 0; x < width; x += 1) if (outside || x < tx0 || x >= tx1) blend(x, y, PROOF.bleedTint);
+  }
   rect(trim, PROOF.trimLine);
   const m = zone.safeMarginMm;
   if (m > 0 && 2 * m < Math.min(zone.widthMm, zone.heightMm)) rect({ left: trim.left + m, top: trim.top + m, right: trim.right - m, bottom: trim.bottom - m }, PROOF.safeLine);

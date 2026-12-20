@@ -55,7 +55,7 @@ function validLayer(layer) {
   }
   if (layer.kind === "text") {
     return exactKeys(layer, [...geometry, "text", "fontAssetId", "fontFileSha256", "fontLicenseVersion", "fontSizePt", "color"]) &&
-      typeof layer.text === "string" && layer.text.length <= SCENE_LIMITS.maxTextChars && typeof layer.fontAssetId === "string" && ID.test(layer.fontAssetId) &&
+      typeof layer.text === "string" && layer.text.length <= SCENE_LIMITS.maxTextChars && !/[\u0000-\u0009\u000b-\u001f\u007f]/.test(layer.text) && typeof layer.fontAssetId === "string" && ID.test(layer.fontAssetId) &&
       typeof layer.fontFileSha256 === "string" && HASH.test(layer.fontFileSha256) && typeof layer.fontLicenseVersion === "string" && layer.fontLicenseVersion.length > 0 &&
       finite(layer.fontSizePt) && layer.fontSizePt > 0 && typeof layer.color === "string" && /^#[0-9a-fA-F]{6}$/.test(layer.color);
   }

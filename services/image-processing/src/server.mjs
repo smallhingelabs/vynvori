@@ -30,11 +30,9 @@ async function handleRender(req, send, renderer) {
   if (req.headers["content-type"] !== "application/json") return send(415, { code: "JSON_REQUIRED" });
   let size = 0;
   const chunks = [];
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > RENDER_BODY_MAX_BYTES) { send(413, { code: "BODY_TOO_LARGE" }); req.resume(); return; }
-    chunks.push(chunk);
-  }
+  // Over the cap, keep reading but discard (requestTimeout bounds it), so the client receives the 413 instead of a reset.
+  for await (const chunk of req) { size += chunk.length; if (size <= RENDER_BODY_MAX_BYTES) chunks.push(chunk); }
+  if (size > RENDER_BODY_MAX_BYTES) return send(413, { code: "BODY_TOO_LARGE" });
   let request;
   try { request = validateRenderRequest(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch { return send(400, { code: "INVALID_RENDER_REQUEST" }); }
   if (!renderer) return send(503, { code: "RENDERER_CLOSED" });

@@ -13,7 +13,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { RenderInputError, renderIdempotencyKey, sceneSha256, sha256Hex } from "./canonical.mjs";
+import { canonicalJson, RenderInputError, renderIdempotencyKey, sceneSha256, sha256Hex } from "./canonical.mjs";
 import { isMedusaVariantId, validateProfileForRender, validateScene } from "./request.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -22,10 +22,15 @@ export const BUNDLED_FONT_DIR = path.join(here, "fonts");
 const CHILD = path.join(here, "child.mjs");
 export const RENDERER_REVISION = "vynvori-render.1";
 
-/** `vynvori-render.1+sharp.<x>+vips.<y>`: a new library build is a new engine version, so it never replays an old key. */
-export async function engineVersion() {
+/**
+ * `vynvori-render.1+sharp.<x>+vips.<y>+ppi.<n>`. Everything that changes artifact bytes and is not in the scene or the (immutable) profile
+ * version is in here: the renderer revision (which also covers fontconfig/fonts.conf), the library build and the output resolution. So a
+ * new build or a new PPI is a new key and never replays, or collides with, an old artifact.
+ */
+export async function engineVersion(outputPpi) {
+  if (!Number.isSafeInteger(outputPpi) || outputPpi < 1) throw new Error("engineVersion needs the typed output PPI");
   const { default: sharp } = await import("sharp");
-  return `${RENDERER_REVISION}+sharp.${sharp.versions.sharp}+vips.${sharp.versions.vips}`;
+  return `${RENDERER_REVISION}+sharp.${sharp.versions.sharp}+vips.${sharp.versions.vips}+ppi.${outputPpi}`;
 }
 
 /**
@@ -85,9 +90,36 @@ export function runIsolated(message, caps) {
     const timer = setTimeout(() => finish(new RenderInputError("RENDER_TIMEOUT", 504)), caps.timeoutMs);
     child.once("message", reply => finish(null, reply));
     child.once("error", () => finish(new RenderInputError("RENDER_CRASHED", 502)));
-    child.once("exit", () => finish(new RenderInputError("RENDER_CRASHED", 502)));
+    // 'exit' is not ordered against IPC delivery: let a reply already in flight arrive (the channel drains before 'disconnect').
+    child.once("exit", () => { if (child.connected) child.once("disconnect", () => setImmediate(() => finish(new RenderInputError("RENDER_CRASHED", 502)))); else setImmediate(() => finish(new RenderInputError("RENDER_CRASHED", 502))); });
     child.send(message);
   });
+}
+
+/** A port that ignores its AbortSignal cannot hold the worker: every port call races the same deadline. */
+function withDeadline(promise, signal) {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new RenderInputError("DEPENDENCY_TIMEOUT", 504));
+    if (signal.aborted) return abort();
+    signal.addEventListener("abort", abort, { once: true });
+    Promise.resolve(promise).then(value => { signal.removeEventListener("abort", abort); resolve(value); }, () => { signal.removeEventListener("abort", abort); reject(new RenderInputError("DEPENDENCY_UNAVAILABLE", 503)); });
+  });
+}
+
+const HASH = /^[0-9a-f]{64}$/;
+const ISSUE_CODE = /^[A-Z_]{1,64}$/;
+/** The child is isolated, not trusted: its reply is checked before anything is stored or returned. */
+function validRendered(reply, caps) {
+  const positiveInt = value => Number.isSafeInteger(value) && value > 0;
+  const issueOk = item => item && ISSUE_CODE.test(item.code) && (item.severity === "hard" || item.severity === "advisory") &&
+    (item.zoneId === null || typeof item.zoneId === "string") && (item.layerId === null || typeof item.layerId === "string") &&
+    (item.detail === null || (typeof item.detail === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(item.detail)));
+  return reply && reply.png instanceof Uint8Array && reply.png.length > 0 && positiveInt(reply.pxWidth) && positiveInt(reply.pxHeight) &&
+    reply.pxWidth * reply.pxHeight <= caps.maxOutputPixels && Number.isFinite(reply.widthMm) && reply.widthMm > 0 && Number.isFinite(reply.heightMm) && reply.heightMm > 0 &&
+    reply.hasAlpha === true && reply.colourProfile === "srgb" && Number.isSafeInteger(reply.coveragePpm) && reply.coveragePpm >= 0 && reply.coveragePpm <= 1_000_000 &&
+    Array.isArray(reply.issues) && reply.issues.every(issueOk) && Array.isArray(reply.rasterLayers) &&
+    reply.rasterLayers.every(layer => typeof layer?.layerId === "string" && HASH.test(layer.sourceAssetSha256) && [layer.printedWidthMm, layer.printedHeightMm, layer.effectivePpi].every(v => Number.isFinite(v) && v > 0)) &&
+    Array.isArray(reply.assetFacts) && reply.assetFacts.every(fact => HASH.test(fact?.sha256));
 }
 
 /**
@@ -100,8 +132,14 @@ export function createRenderService({ caps, engineVersion: engine, ports, fonts,
   const inflight = new Map();
 
   async function renderOnce(request) {
-    const signal = AbortSignal.timeout(caps.timeoutMs);
-    const job = await ports.jobs.resolve({ jobId: request.jobId, compositionVersionId: request.compositionVersionId, printProfileId: request.printProfileId, printProfileVersion: request.printProfileVersion }, signal);
+    // An explicit, cleared timer (AbortSignal.timeout is unref'd and cannot be cancelled): the port phase has one deadline.
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), caps.timeoutMs);
+    try { return await renderWithin(request, controller.signal); } finally { clearTimeout(deadline); }
+  }
+
+  async function renderWithin(request, signal) {
+    const job = await withDeadline(ports.jobs.resolve({ jobId: request.jobId, compositionVersionId: request.compositionVersionId, printProfileId: request.printProfileId, printProfileVersion: request.printProfileVersion }, signal), signal);
     if (job?.kind === "not_found") throw new RenderInputError("NOT_FOUND", 404);
     if (job?.kind !== "found") throw new RenderInputError("DEPENDENCY_UNAVAILABLE", 503);
     const scene = validateScene(job.scene);
@@ -112,11 +150,11 @@ export function createRenderService({ caps, engineVersion: engine, ports, fonts,
     const key = renderIdempotencyKey({ sceneSha256: hash, printProfileId: request.printProfileId, printProfileVersion: request.printProfileVersion, medusaVariantId: job.medusaVariantId, outputVariant: request.outputVariant, engineVersion: engine });
     if (key !== request.idempotencyKey) throw new RenderInputError("IDEMPOTENCY_KEY_MISMATCH", 409);
 
-    const stored = await store.get(key);
-    if (stored) return { replay: true, result: stored.result };
-
     const sceneHashes = [...new Set(scene.pages.flatMap(page => page.layers.filter(layer => layer.kind === "image").map(layer => layer.sourceAssetSha256)))].sort();
     if (sceneHashes.join(",") !== request.expectedSourceHashes.join(",")) throw new RenderInputError("SOURCE_SET_MISMATCH", 409);
+
+    const stored = await withDeadline(store.get(key), signal);
+    if (stored) return { replay: true, result: stored.result };
     const profile = validateProfileForRender(job.profile, scene);
     const printed = scene.pages.filter(page => page.layers.some(layer => layer.visible));
     if (printed.length === 0) throw new RenderInputError("NOTHING_TO_RENDER", 422);
@@ -140,13 +178,13 @@ export function createRenderService({ caps, engineVersion: engine, ports, fonts,
       const fail = detail => { for (const layer of users) issues.push({ code: detail === "bytes" ? "INPUT_LIMIT_EXCEEDED" : "ASSET_HASH_MISSING", severity: "hard", zoneId: zone.zoneId, layerId: layer.layerId, detail }); };
       const assetId = users[0].sourceAssetId;
       if (users.some(layer => layer.sourceAssetId !== assetId)) { fail("asset_id_conflict"); continue; }
-      const resolved = await ports.assets.resolve(assetId, sha256, signal);
+      const resolved = await withDeadline(ports.assets.resolve(assetId, sha256, signal), signal);
       if (resolved?.kind === "unavailable") throw new RenderInputError("DEPENDENCY_UNAVAILABLE", 503);
       if (resolved?.kind !== "found") { fail(resolved?.kind === "hash_mismatch" ? "hash_mismatch" : "not_found"); continue; }
       if (resolved.facts.sha256 !== sha256 || resolved.facts.assetId !== assetId) { fail("hash_mismatch"); continue; }
       if (resolved.facts.scanStatus !== "clean") { fail(`scan_${resolved.facts.scanStatus}`); continue; }
       if (!(resolved.facts.byteLength <= caps.maxInputBytes)) { fail("bytes"); continue; }
-      const read = await ports.assets.readBytes(assetId, sha256, signal);
+      const read = await withDeadline(ports.assets.readBytes(assetId, sha256, signal), signal);
       if (read?.kind === "unavailable") throw new RenderInputError("DEPENDENCY_UNAVAILABLE", 503);
       if (read?.kind !== "found") { fail(read?.kind === "hash_mismatch" ? "hash_mismatch" : "not_found"); continue; }
       const bytes = Buffer.from(read.bytes);
@@ -157,8 +195,9 @@ export function createRenderService({ caps, engineVersion: engine, ports, fonts,
     if (issues.length) throw refused(issues);
 
     const reply = await isolate({ page, zone, profile, caps, outputVariant: request.outputVariant, sources, fonts: [...fontMessages.values()] }, caps);
-    if (reply?.kind === "refused") throw refused(reply.issues);
-    if (reply?.kind !== "rendered") throw new RenderInputError(typeof reply?.code === "string" && /^[A-Z_]{1,64}$/.test(reply.code) ? reply.code : "RENDER_FAILED", 422);
+    if (reply?.kind === "refused") throw refused(Array.isArray(reply.issues) ? reply.issues.filter(item => item && ISSUE_CODE.test(item.code)).map(item => ({ code: item.code, severity: "hard", zoneId: typeof item.zoneId === "string" ? item.zoneId : null, layerId: typeof item.layerId === "string" ? item.layerId : null, detail: typeof item.detail === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(item.detail) ? item.detail : null })) : []);
+    if (reply?.kind !== "rendered") throw new RenderInputError(typeof reply?.code === "string" && ISSUE_CODE.test(reply.code) ? reply.code : "RENDER_FAILED", 422);
+    if (!validRendered(reply, caps)) throw new RenderInputError("RENDER_FAILED", 502);
 
     const png = Buffer.from(reply.png);
     const artifactSha256 = sha256Hex(png);
@@ -182,12 +221,14 @@ export function createRenderService({ caps, engineVersion: engine, ports, fonts,
   return {
     /** @returns {Promise<{ replay: boolean, result: object }>} or throws RenderInputError with a typed code and HTTP status */
     async render(request) {
-      const running = inflight.get(request.idempotencyKey);
+      // Only an IDENTICAL request joins a running render; the same key with another job or source set is validated on its own later.
+      const identity = canonicalJson({ ...request, expectedSourceHashes: [...request.expectedSourceHashes] });
+      const running = inflight.get(identity);
       if (running) return running;
       // One isolated render at a time per worker process; a second, different render is refused, never queued without bound.
       if (inflight.size > 0) throw new RenderInputError("RENDER_BUSY", 503);
-      const promise = renderOnce(request).finally(() => inflight.delete(request.idempotencyKey));
-      inflight.set(request.idempotencyKey, promise);
+      const promise = renderOnce(request).finally(() => inflight.delete(identity));
+      inflight.set(identity, promise);
       return promise;
     },
   };
