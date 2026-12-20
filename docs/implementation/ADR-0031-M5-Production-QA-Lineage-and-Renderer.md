@@ -90,6 +90,57 @@ Founder go: omor, 2026-12-20 ("go", on the plan to run S3 and the sharp dependen
 - **(f) Eligibility is not decided here.** A draft profile still yields a report. Whether a version may be released stays the live authority `print_profile_release_eligible` (S2), asked by S6 and the quote gate. A report never states eligibility.
 - **(g) Hostile-input findings for S4.** The renderer spike found sharp's defaults accept truncated PNG, bad-CRC PNG, SVG, GIF and animated WebP; S4 must set a pixel cap, `failOn: "error"` and a loader allow-list and pre-check JPEG trailing bytes and frame count. S3 receives only the resulting facts (`pixelsComplete`, `animated`).
 
+## S4 addendum (print renderer service; 2026-12-20)
+
+Founder go for the M5 next steps on 2026-12-20 07:03Z ("go"). Dependencies merged on `main`: S1 #205, S2 #207, S3 #208, sharp 0.35.5 with the root-context worker image #210, and the semver override #211. Root granted two things for this step on 2026-12-20 at 07:43Z: an append-only step in `scripts/test-worker-container.mjs`, and seven commented `M5_RENDER_*` key names in `.env.example`. No journal number, lock key, dependency or contract change.
+
+- **(a) Shape.** `POST /v1/render/print` lives in `services/image-processing`, beside the dry run, behind the existing service bearer (constant-time compare, unchanged). The body is exactly `RenderRequestV1`: exact keys, the contract's regexes, sorted unique hashes and an 8 KiB cap, so no field can carry a URL or bytes. The worker is plain JavaScript with one dependency, so `src/render/canonical.mjs` repeats `canonicalJson`, `canonicalSceneJson` and the idempotency encoding. Vectors computed with the TypeScript originals pin them.
+- **(b) Closed by default.** The seven caps are founder values: `M5_RENDER_MAX_INPUT_BYTES`, `_MAX_INPUT_PIXELS`, `_MAX_INPUT_DIMENSION_PX`, `_MAX_OUTPUT_PIXELS`, `_OUTPUT_PPI`, `_TIMEOUT_MS` and `_CHILD_HEAP_MB`. If any one is unset or malformed, the renderer stays closed. The job and asset ports and the durable store do not exist yet (S5, S7), so the entrypoint never constructs a renderer. In every build this repository can make, the route answers `503 RENDERER_CLOSED` after authentication and schema validation. **Output PPI** was not in the plan's list. Print resolution is not a field of `PrintProfileV2` (its `minEffectivePpi` is the floor for source art), so it is a typed cap here. Open question: should it be a profile field instead?
+- **(c) Who decides what.** The caller sends ids and the key; the worker re-derives everything.
+  - It resolves the job (frozen scene, stored profile, Medusa variant) through a job port.
+  - It recomputes the scene hash and the idempotency key and refuses a mismatch (`SCENE_HASH_MISMATCH`, `IDEMPOTENCY_KEY_MISMATCH`, `SOURCE_SET_MISMATCH`, all 409).
+  - `engineVersion` is `vynvori-render.1+sharp.<x>+vips.<y>+ppi.<n>`. A new library build, a new renderer revision (which covers the pinned fontconfig file) or a new output PPI is therefore a new key.
+  - A replay returns the stored result with the header `x-vynvori-render-replay: 1` and never renders twice. A write-once store refuses different bytes under one key (`REPLAY_HASH_MISMATCH`).
+  - Only an identical request joins a running render. One render runs per worker process; another is refused (`RENDER_BUSY`, 503), never queued.
+- **(d) Sources.** Sources arrive only through `AssetResolverPort`, by id and expected hash. Scan status must be `clean`, and both processes re-hash the bytes. Every port call races one deadline, so a port that ignores its signal cannot hold the worker.
+- **(e) Decode policy (spike findings applied).**
+  - Our own byte-level pre-check runs first, and all of it happens before a pixel is allocated. It accepts PNG, JPEG and WebP by magic bytes only. It refuses truncation, a bad PNG chunk CRC, bytes after IEND, the final JPEG EOI or the RIFF size, animation (APNG `acTL`/`fcTL`/`fdAT`, WebP `ANIM`/`ANMF` or the VP8X flag), more than one JPEG frame, and header-declared dimensions or pixel counts above the caps.
+  - Then sharp runs with every `VipsForeignLoad` blocked except the PNG, JPEG and WebP buffer loaders, plus `limitInputPixels` and `failOn: "error"`. SVG, GIF and every file loader cannot run.
+  - A decoded source yields the S3 facts: `format`, `pixelsComplete`, `animated`, and `alpha` (including `checkerboard_baked`).
+  - `analysis` stays `null` in v1. Gradient risk and thinnest stroke are not measured, so S3 fails those two checks closed (`not_measured`). Measuring them is follow-up work.
+- **(f) Isolation.** Each render runs in a forked process with:
+  - a scrubbed environment (no token, no credentials);
+  - `FONTCONFIG_FILE` set to the repository-pinned `src/render/fontconfig/fonts.conf`;
+  - a private cache directory;
+  - `--max-old-space-size` from the caps;
+  - a SIGKILL at the deadline, plus its own watchdog;
+  - an exit when the parent disappears.
+
+  Its reply is validated before it is stored. **Limits that remain (security review, 2026-12-20):**
+  - The heap flag does not bound native (libvips) memory, so the container memory limit is the real ceiling. There is no aggregate cap across up to 64 layers.
+  - The child runs as the same uid, so it could read the parent's `/proc/<pid>/environ`, which holds the service token.
+
+  Closing these needs a separate uid or sandbox for the child, and aggregate cap keys. Both are founder decisions, recorded here and not taken.
+- **(g) Fonts.**
+  - Only fonts listed in `src/render/fonts/registry.json` are rasterised. Each entry has an id, family, SHA-256 and a file name with no path. The child re-hashes the file before use.
+  - **The committed registry is empty.** Which fonts may be printed is a licensing decision (D10), so every text layer is refused (`FONT_UNLICENSED`, `font_not_bundled`) until the founder adds one.
+  - The pinned fontconfig file lists only that directory and assigns every render property: grayscale AA, no hinting, no autohint, no subpixel, no LCD filter.
+  - A test shows that a hostile host configuration does not reach the child, and that the same job under that configuration gives different bytes. The pin therefore carries real weight.
+  - Customer text is markup-escaped. Control characters other than newline are refused (a NUL used to truncate silently).
+  - Text is bounded before rasterising (`TEXT_LIMIT_EXCEEDED`), because sharp's text input has no height limit.
+- **(h) Composition.**
+  - The renderer draws from the quantised scene that the hash covers.
+  - The canvas is the trim zone plus `bleedMm` on each side, at the output PPI.
+  - Layers are drawn in (zIndex, layerId) order, resized with lanczos3, rotated about the box centre and clipped to the canvas. The output is PNG with fixed options, no metadata and sRGB.
+  - An ICC profile is refused (`UNSUPPORTED_COLOUR_PROFILE`), because its bytes are named by hash and are not here. A profile without `png` gets `UNSUPPORTED_OUTPUT_FORMAT`.
+  - A job prints one zone in v1 (`MULTI_ZONE_NOT_SUPPORTED`). Open question: the request contract has no zone field yet.
+  - `qa_proof` is the master plus a separate overlay (bleed tint, trim line, safe-margin line). The master never contains the overlay.
+- **(i) Result.** A renderable job returns `RenderResultV1`. The measured half of `PrintManifestV1` is kept in the store for S5: px and mm size, coverage in parts per million, and effective PPI per raster layer (source pixels over printed inches, never DPI metadata).
+  - `LOW_EFFECTIVE_PPI` and `ALPHA_MISSING` take the profile's severity.
+  - A hard issue gives `state: "blocked"`, with the artifact still measured.
+  - An input that cannot be decoded safely produces no artifact. It is a typed refusal instead: `422 RENDER_REFUSED` with sorted issues, whose codes are the check classes plus `INPUT_LIMIT_EXCEEDED`.
+- **(j) Determinism evidence.** There are golden SHA-256 values for a synthetic self-test scene and for an image-plus-text scene. A repeat inside one process, fresh processes, and separate services and stores all give the same bytes. The container job runs `src/render/selftest.mjs` twice inside the built image and compares the result with the in-process golden. A second CPU family is still not run.
+
 ## Founder values and actions (unchanged from the plan, section 5.1)
 
 Supplier and print profile (dimensions, bleed, margins, effective-PPI floor and basis, colour, formats, underbase and check severities, supplier sign-off); physical DTF samples; QA reviewer and fulfilment operator list and the two-person threshold (asked once, stored by M8a); rights process; operational limits (render caps, attempt cap, stuck-job and retention thresholds, partner access TTL, queue cap); shipping tables and AU terms; the partner interface; the renderer library choice; Cloud Run, owner roles and runtime grants (founder-executed); the Medusa Cloud and fulfilment provider decision. None is supplied, so none exists in this repository.
@@ -99,7 +150,7 @@ Supplier and print profile (dimensions, bleed, margins, effective-PPI floor and 
 - **ADR:** 0031 (this file). Registry row owed in the next Root PR.
 - **Migrations and lock keys:** none in S1. **S2 used composition `0006` and production `0002` (registry rows owed by Root; no new lock key).** Production journal `0001` and lock key `(742110, 6)` are M4 S8's; Root reserved for S2 on 2026-12-10: production journal `0002` and composition journal `0006` (registry rows owed by Root; S2 does not start without the founder's go). Later steps take production numbers from `0003` in start order, allocated by Root.
 - **Contracts lane:** three new files and their export lines (granted). **Plane E superset** (root contract PR) still owed before S6.
-- **`.env.example`:** nothing. Later steps request `M5_*` key names.
+- **`.env.example`:** nothing in S1. S4 adds seven commented `M5_RENDER_*` names (Root grant 2026-12-20).
 - **Connection budget declared for M5 DB tests:** one concurrency file up to 30 connections, every other M5 DB file 5 (enforced by `productionPoolBudget`).
 
 ## Rollout and rollback
@@ -109,6 +160,10 @@ Code only: revert the PR. Nothing is deployed, no migration runs, no flag change
 ## Security review notes
 
 No route, no database write, no secret, no URL fetch. The new surface is types and strict schemas: unknown keys are rejected, an approval cannot be expressed with uncleared rights, a render request has no field that could carry a URL or bytes, events carry ids and hashes only, and internal shapes are `server-only`. A reviewer should attack first: the public/internal split, whether `shownProofSha256` should be on the public deny-list, and whether `PrintProfileV2` should carry any further required field before a supplier is asked for values.
+
+**S4.** Security-critical. An independent `security-reviewer` pass on 2026-12-20 found nothing critical and no path from a request to a URL, file or fetch.
+- Fixed in this PR: unbounded text rasters, joins on the key alone, a hung port wedging the worker, the output PPI missing from the key, rendering the unquantised scene, the child exit race, the unchecked child reply, orphaned children, NUL truncation, and 413 handling.
+- Still open and recorded in (f): native-memory and aggregate caps, and a separate uid for the child.
 
 **S3.** A pure function with no I/O: the risks are a wrong verdict and a non-reproducible hash. Both are covered by tests (one per check class, order-independence, golden hash parity with the database, a static no-threshold and no-I/O check). Unmeasured pixel facts and unverified assets fail closed. The report holds ids and hashes only.
 
