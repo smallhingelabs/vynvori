@@ -352,8 +352,8 @@ jobs:
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     # One engine per job. Measured with all three in one job (run 41584515832): about 75-105 s of harness per engine
-    # plus install and build; 15 min keeps wide headroom.
-    timeout-minutes: 15
+    # plus install and build. Firefox and WebKit later grew to about 14 min 10 s and were cancelled at 15, so the limit is 25.
+    timeout-minutes: 25
     strategy:
       fail-fast: false # Every engine reports, even when one fails.
       matrix:
