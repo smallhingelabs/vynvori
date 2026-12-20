@@ -38,6 +38,8 @@ export const FLAG_KEYS = [
   "payments.ctokens_purchase",
   // M8a SA10 (ADR-0027 D11): the closed support routes (customer cases now, staff routes next). Appended; closed, with no approved scope.
   "support.routes",
+  // M5 S10 (ADR-0031 S10 addendum; Root grant 2026-12-20): the customer order status and proof reapproval routes. Appended; closed, with no approved scope.
+  "production.customer_routes",
 ] as const;
 export type FlagKey = (typeof FLAG_KEYS)[number];
 export type RegisteredFlag = FlagDefinition<FlagKey>;
@@ -178,6 +180,14 @@ const definitions: Record<FlagKey, RegisteredFlag> = {
     description: "Support case routes (customer, later staff) under /api/v1/support. Needs the staging identity canary and the M8A_LIMIT_* values; never open in production.",
     brands: [], deployments: [], requires: { flags: ["identity.central_sso"], config: [] },
     evidence: ["ACC-22"], reviewBy: REVIEW_BY,
+  },
+  // M5 S10. The customer's order status page and proof reapproval under /api/v1/orders. It needs the staging identity canary, the proof grant lifetime and the
+  // M5_LIMIT_* values; it never opens print release (that stays production.print_release) and is never open in production. No brand or deployment is approved.
+  "production.customer_routes": {
+    kind: "launch-gate", risk: "rights", owner: "M5",
+    description: "Customer order status, proof viewing and proof reapproval under /api/v1/orders. Needs the staging identity canary, the proof grant lifetime and the M5_LIMIT_* values; never open in production.",
+    brands: [], deployments: [], requires: { flags: ["identity.central_sso"], config: [] },
+    evidence: ["ACC-17"], reviewBy: REVIEW_BY,
   },
 };
 
