@@ -21,8 +21,9 @@
 -- stored jsonb, so it cannot be forged), source, author, an effective window and an EXPIRY (a table with no expiry is never accepted: a
 -- stale rate must stop quoting). Approval is a separate act by an administrator who is not the author (admin-verified): draft -> approved
 -- -> revoked, history append-only. A table is ACTIVE at a time T when it is approved and T is inside its window; the active table of a
--- region is the highest NON-DRAFT version whose window holds the time, and only if that version is approved: a newer revoked version
--- CLOSES the region (it never falls back to an older approved table), and a draft never closes or opens anything. A draft, a revoked
+-- region is the highest NON-DRAFT version that has started (effective_from reached), and only if that version is approved and not yet
+-- expired: a newer revoked or expired version CLOSES the region (it never falls back to an older approved table), a version that has not
+-- started yet closes nothing, and a draft never closes or opens anything. A draft, a revoked
 -- or an expired table is never active, so a region with no
 -- active table is CLOSED (no ETA, no batch, no attach, no dispatch).
 --
@@ -265,10 +266,9 @@ RETURNS TABLE (table_id uuid, table_version integer, payload jsonb, payload_sha2
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fn$
   SELECT c.id, c.table_version, c.payload, c.payload_sha256, c.source, c.effective_from, c.expires_at, c.verified_by, c.verified_at
     FROM (SELECT t.* FROM vynvori_production.shipping_rate_tables t
-           WHERE t.storefront_id = p_storefront_id AND t.region = p_region AND t.approval_status IN ('approved', 'revoked')
-             AND p_at >= t.effective_from AND p_at < t.expires_at
+           WHERE t.storefront_id = p_storefront_id AND t.region = p_region AND t.approval_status IN ('approved', 'revoked') AND p_at >= t.effective_from
            ORDER BY t.table_version DESC LIMIT 1) c
-   WHERE c.approval_status = 'approved'
+   WHERE c.approval_status = 'approved' AND p_at < c.expires_at
 $fn$;
 
 CREATE FUNCTION vynvori_production.create_shipping_rate_table(p_id uuid, p_storefront_id text, p_region text, p_payload jsonb, p_source text,
@@ -345,7 +345,7 @@ $fn$;
 -- ---- Australian batches -------------------------------------------------------------------------------------------------------------
 CREATE FUNCTION vynvori_production.open_shipping_batch(p_batch_id uuid, p_storefront_id text, p_actor_user_id uuid, p_actor_role text, p_flag_open boolean)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
-DECLARE existing vynvori_production.shipping_batches%ROWTYPE;
+DECLARE existing vynvori_production.shipping_batches%ROWTYPE; active_id uuid;
 BEGIN
   IF p_actor_role IS NULL OR p_actor_role NOT IN ('fulfilment_operator', 'administrator') OR p_actor_user_id IS NULL THEN PERFORM vynvori_production.check_code('ACTOR_NOT_ALLOWED'); END IF;
   SELECT * INTO existing FROM vynvori_production.shipping_batches b WHERE b.id = p_batch_id;
@@ -354,9 +354,17 @@ BEGIN
     RETURN false;
   END IF;
   IF p_flag_open IS NOT TRUE THEN PERFORM vynvori_production.check_code('FLAG_CLOSED'); END IF;
-  IF p_storefront_id IS NULL OR NOT EXISTS (SELECT 1 FROM vynvori_production.active_shipping_rate_table(p_storefront_id, 'AU', clock_timestamp())) THEN PERFORM vynvori_production.check_code('REGION_CLOSED'); END IF;
+  IF p_storefront_id IS NULL THEN PERFORM vynvori_production.check_code('REGION_CLOSED'); END IF;
+  SELECT a.table_id INTO active_id FROM vynvori_production.active_shipping_rate_table(p_storefront_id, 'AU', clock_timestamp()) a;
+  IF active_id IS NULL THEN PERFORM vynvori_production.check_code('REGION_CLOSED'); END IF;
+  PERFORM 1 FROM vynvori_production.shipping_rate_tables x WHERE x.id = active_id AND x.approval_status = 'approved' FOR SHARE;
+  IF NOT FOUND THEN PERFORM vynvori_production.check_code('REGION_CLOSED'); END IF;
   IF EXISTS (SELECT 1 FROM vynvori_production.shipping_batches b WHERE b.storefront_id = p_storefront_id AND b.state = 'open') THEN PERFORM vynvori_production.check_code('STATE_CONFLICT'); END IF;
-  INSERT INTO vynvori_production.shipping_batches (id, storefront_id, region, state, opened_by) VALUES (p_batch_id, p_storefront_id, 'AU', 'open', p_actor_user_id);
+  BEGIN
+    INSERT INTO vynvori_production.shipping_batches (id, storefront_id, region, state, opened_by) VALUES (p_batch_id, p_storefront_id, 'AU', 'open', p_actor_user_id);
+  EXCEPTION WHEN unique_violation THEN
+    PERFORM vynvori_production.check_code('STATE_CONFLICT'); -- a concurrent open of the same brand (or the same id) lost the unique index
+  END;
   RETURN true;
 END
 $fn$;
@@ -383,7 +391,7 @@ BEGIN
   SELECT * INTO batch FROM vynvori_production.shipping_batches b WHERE b.id = p_batch_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'NOT_FOUND' USING ERRCODE = 'no_data_found'; END IF;
   IF batch.state <> 'open' THEN PERFORM vynvori_production.check_code('STATE_CONFLICT'); END IF;
-  SELECT * INTO job FROM vynvori_production.production_jobs j WHERE j.id = p_job_id FOR SHARE;
+  SELECT * INTO job FROM vynvori_production.production_jobs j WHERE j.id = p_job_id FOR NO KEY UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'NOT_FOUND' USING ERRCODE = 'no_data_found'; END IF;
   -- The customer never moves their own parcel; a job of another brand never joins this brand's batch.
   IF job.owner_user_id = p_actor_user_id THEN PERFORM vynvori_production.check_code('ACTOR_NOT_ALLOWED'); END IF;
@@ -391,6 +399,8 @@ BEGIN
   IF job.state NOT IN ('printed', 'packed') THEN PERFORM vynvori_production.check_code('JOB_STATE_INVALID'); END IF;
   IF vynvori_production.production_job_on_hold(p_job_id) THEN PERFORM vynvori_production.check_code('ON_HOLD'); END IF;
   SELECT * INTO active_table FROM vynvori_production.active_shipping_rate_table(batch.storefront_id, 'AU', clock_timestamp());
+  IF NOT FOUND THEN PERFORM vynvori_production.check_code('REGION_CLOSED'); END IF;
+  PERFORM 1 FROM vynvori_production.shipping_rate_tables x WHERE x.id = active_table.table_id AND x.approval_status = 'approved' FOR SHARE;
   IF NOT FOUND THEN PERFORM vynvori_production.check_code('REGION_CLOSED'); END IF;
   IF p_currency IS DISTINCT FROM active_table.payload->>'currency' THEN PERFORM vynvori_production.check_code('BINDING_INVALID'); END IF;
   SELECT * INTO quoted FROM vynvori_production.shipping_rate_tables q WHERE q.id = p_quoted_rate_table_id;
@@ -440,7 +450,7 @@ CREATE FUNCTION vynvori_production.settle_shipping_batch(p_batch_id uuid, p_deci
 RETURNS TABLE (out_state text, out_manifest_sha256 text, out_replayed boolean)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
-  batch vynvori_production.shipping_batches%ROWTYPE; active_table record; now_ts timestamptz := clock_timestamp(); decision_sha text;
+  batch vynvori_production.shipping_batches%ROWTYPE; active_table record; now_ts timestamptz; decision_sha text;
   dispatch_ids uuid[]; direct_ids uuid[]; consent_ids uuid[]; all_ids uuid[]; attached_ids uuid[]; trig text; earliest timestamptz;
   new_state text; man jsonb; man_sha text; job_row record; elem jsonb; one_id uuid;
 BEGIN
@@ -448,6 +458,7 @@ BEGIN
   IF p_decision IS NULL OR jsonb_typeof(p_decision) <> 'object' THEN PERFORM vynvori_production.check_code('INPUT_INVALID'); END IF;
   SELECT * INTO batch FROM vynvori_production.shipping_batches b WHERE b.id = p_batch_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'NOT_FOUND' USING ERRCODE = 'no_data_found'; END IF;
+  now_ts := clock_timestamp(); -- taken after the batch lock, so a wait on it never leaves a stale clock
   decision_sha := vynvori_production.shipping_jsonb_sha256(p_decision);
   IF batch.state <> 'open' THEN
     IF batch.decision_sha256 IS NOT DISTINCT FROM decision_sha THEN RETURN QUERY SELECT batch.state, batch.manifest_sha256, true; RETURN; END IF;
@@ -461,6 +472,9 @@ BEGIN
     PERFORM vynvori_production.check_code('INPUT_INVALID');
   END IF;
   SELECT * INTO active_table FROM vynvori_production.active_shipping_rate_table(batch.storefront_id, 'AU', now_ts);
+  IF NOT FOUND THEN PERFORM vynvori_production.check_code('REGION_CLOSED'); END IF;
+  -- A revoke that commits after the read above must not let this settle through: share-lock the row and re-check it (READ COMMITTED re-evaluates after a wait).
+  PERFORM 1 FROM vynvori_production.shipping_rate_tables x WHERE x.id = active_table.table_id AND x.approval_status = 'approved' FOR SHARE;
   IF NOT FOUND THEN PERFORM vynvori_production.check_code('REGION_CLOSED'); END IF;
   IF active_table.table_id IS DISTINCT FROM (p_decision->>'tableId')::uuid OR active_table.payload_sha256 IS DISTINCT FROM p_decision->>'tableSha256' THEN
     PERFORM vynvori_production.check_code('TABLE_MISMATCH');
@@ -479,13 +493,13 @@ BEGIN
   END IF;
   -- The threshold needs the table's own minimum line count; the deadline needs the earliest contractual wait ceiling to have passed.
   IF trig = 'threshold' THEN
-    IF cardinality(attached_ids) < COALESCE((active_table.payload->>'minimumBatchLines')::integer, 2147483647) THEN PERFORM vynvori_production.check_code('TRIGGER_NOT_MET'); END IF;
+    IF COALESCE((active_table.payload->>'minimumBatchLines')::integer, 0) < 1 OR cardinality(attached_ids) < (active_table.payload->>'minimumBatchLines')::integer THEN PERFORM vynvori_production.check_code('TRIGGER_NOT_MET'); END IF;
   ELSIF earliest IS NULL OR earliest > now_ts THEN
     PERFORM vynvori_production.check_code('TRIGGER_NOT_MET');
   END IF;
   -- Every attached line's job must still be in a shippable state and not on hold. A hold or a cancel means detach first.
   FOR job_row IN SELECT j.state AS state, j.id AS job_id FROM vynvori_production.shipping_batch_lines l JOIN vynvori_production.production_jobs j ON j.id = l.production_job_id
-                  WHERE l.batch_id = p_batch_id AND l.line_state = 'attached' ORDER BY j.id FOR SHARE OF j LOOP
+                  WHERE l.batch_id = p_batch_id AND l.line_state = 'attached' ORDER BY j.id FOR NO KEY UPDATE OF j LOOP
     IF job_row.state NOT IN ('printed', 'packed') THEN PERFORM vynvori_production.check_code('JOB_STATE_INVALID'); END IF;
     IF vynvori_production.production_job_on_hold(job_row.job_id) THEN PERFORM vynvori_production.check_code('ON_HOLD'); END IF;
   END LOOP;

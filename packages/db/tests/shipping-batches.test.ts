@@ -236,6 +236,18 @@ test("PostgreSQL: Australian batches, attach, settle, tracking and customer deci
       await refused(recordShippingTracking(client, { batchId: batch, trackingRef: "bundle-x", ...ops }), "STATE_CONFLICT");
     });
 
+    await t.test("a stored minimumBatchLines below one never satisfies the threshold (the database does not trust the payload's floor)", async () => {
+      const zero = await approvedTable(client, people, BRAND, "AU", { payload: auPayload({ minimumBatchLines: 0 }) });
+      const row = (await getShippingRateTable(client, zero.tableId))!;
+      const batch = randomUUID();
+      await open(batch);
+      const input = lineInput(people, batch, (await shippableJob(client, world)).job, zero.tableId, { waitCeilingAt: IN(-2) });
+      await attach(input);
+      const decision = { schemaVersion: "shipping-batch-decision.v1", trigger: "threshold", tableId: row.tableId, tableSha256: row.payloadSha256, evaluatedAt: new Date().toISOString(), dispatchLineIds: [input.lineId], directLines: [], consentLines: [] };
+      await refused(settle(batch, decision), "TRIGGER_NOT_MET");
+      assert.equal((await settle(batch, { ...decision, trigger: "deadline" })).state, "dispatched", "the deadline path still works");
+    });
+
     await t.test("the evaluator's own decision (packages/commerce) is accepted by the database and the chain of custody comes out per customer", async () => {
       const real = parseShippingRateTable(auTable()) as AuRateTableV1;
       const v = await approvedTable(client, people, BRAND, "AU", { payload: auTable() });

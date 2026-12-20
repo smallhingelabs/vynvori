@@ -22,12 +22,12 @@ const downAbove0001 = async (q: (sql: string) => Promise<unknown>) => { await q(
 const strip = (sql: string) => sql.replace(/--.*$/gm, "");
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here.
-const GOLDEN_PLAN_JSON_SHA256 = "3b19c405cfb523d10be39c84985c6c19c6fe7d13a6137d3eb489a2359f5a3138";
+const GOLDEN_PLAN_JSON_SHA256 = "68558767ae8eca4181345148558e701fbb3ef7a5db41e6062934c570572a57b9";
 const GOLDEN_0001_SQL_SHA256 = "088b94a6981d5b9ae0ffa9fba44b88417b3a1a7f38b54460b3c6c97177abcc73";
 const GOLDEN_0002_SQL_SHA256 = "7b13232bd4c01c71490b220b2ccd1a78100f4e89ae916bb6e37a983ebd406182"; // M5 S2
 const GOLDEN_0003_SQL_SHA256 = "ff38a88cea7967d313a8369a01991d90d4680364a5945f7aa3c57b086496ea5b"; // M5 S5
 const GOLDEN_0004_SQL_SHA256 = "08c0ba3476edc05a4d1dcb7870681f484129fedb0b9a2f3b2462ae91888bd419"; // M5 S6
-const GOLDEN_0006_SQL_SHA256 = "798a424b54d3c21b3d8c22fb903d0698ab521116385a99121295a231e4460e6d"; // M5 S13
+const GOLDEN_0006_SQL_SHA256 = "4cab8abf6c4baa513c3c5ebc66bda83743c87e8bc8732d082b9f685ba6eb6a54"; // M5 S13
 const INTAKE_FN = "vynvori_production.intake_production_job";
 const STATES = ["pending_asset_verification", "cancelled_before_release", "production_exception"]; // 0001 as written
 // M5 S6 (0004) widened the state CHECK to the fifteen Plane E states, additively.

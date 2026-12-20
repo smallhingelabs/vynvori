@@ -10,8 +10,8 @@ import { REF, UUID, CODE } from "./production-jobs";
  *  - A table version is immutable once stored. It carries a source reference, its author, an effective window and an EXPIRY (a table
  *    without an expiry is refused). The payload's SHA-256 is computed by the database from the stored jsonb.
  *  - Approval is a second human act: an administrator who is not the author, before expiry. Revocation is append-only history.
- *  - The ACTIVE table of a region is the highest non-draft version inside its window at the time asked, and only if it is approved (a
- *    newer revoked version closes the region; it never falls back to an older table). No active table means the
+ *  - The ACTIVE table of a region is the highest non-draft version that has started at the time asked, and only if it is approved and
+ *    not yet expired (a newer revoked or expired version closes the region; it never falls back to an older table). No active table means the
  *    region is CLOSED; this module returns the region's best row so the caller can say why, and `shippingRegionReadiness` in
  *    packages/commerce re-checks every condition (it never trusts the database's choice alone).
  *  - The payload is validated in full by `parseShippingRateTable` (packages/commerce) BEFORE it is stored and AFTER it is loaded; the

@@ -161,6 +161,19 @@ test("PostgreSQL: shipping rate tables (production 0006)", { skip }, async t => 
       assert.equal((await getShippingRegionTable(client, "no-such-brand", "AU", at())), null);
     });
 
+    await t.test("a newer approved version that has expired closes the region too; it never falls back to an older approved table", async () => {
+      const brand = "expiredset";
+      await approvedTable(client, people, brand, "AU");
+      const soon = await create({ storefrontId: brand, effectiveFrom: IN(-1), expiresAt: new Date(Date.now() + 1500).toISOString() });
+      await approveShippingRateTable(client, { tableId: soon.tableId, actorUserId: people.adminA, actorRole: "administrator", evidenceRef: "synthetic-evidence-8" });
+      const active = () => q("SELECT count(*)::int AS n FROM vynvori_production.active_shipping_rate_table($1,'AU',clock_timestamp())", [brand]).then(r => r.rows[0].n as number);
+      assert.equal(await active(), 1);
+      await new Promise(resolve => setTimeout(resolve, 1800));
+      assert.equal(await active(), 0, "version 1 is still approved and in its window, but version 2 (expired) is the newest started version");
+      const best = (await getShippingRegionTable(client, brand, "AU", new Date().toISOString()))!;
+      assert.equal(best.tableId, soon.tableId);
+    });
+
     await t.test("revoke: administrator only, reason and evidence required, once, history append-only", async () => {
       const tbl = await approvedTable(client, people, "revokes", "AU");
       const revoke = (over: Record<string, unknown> = {}) => revokeShippingRateTable(client, { tableId: tbl.tableId, actorUserId: people.adminB, actorRole: "administrator", reasonCode: "WRONG_RATES", evidenceRef: "synthetic-evidence-5", ...over } as never);
