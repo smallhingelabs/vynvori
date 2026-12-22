@@ -19,6 +19,7 @@ const strip = (sql: string) => sql.replace(/--.*$/gm, "");
 const noLiterals = (sql: string) => sql.replace(/'(?:[^']|'')*'/g, "''");
 // 0004 (M5 S6) sits above 0003 and refuses its rollback while applied, so every rollback test takes 0004 down first (newest first).
 const DOWN_0004 = () => read("../production-migrations/rollback/0004_production_job_guards.down.sql");
+const DOWN_0005 = () => read("../production-migrations/rollback/0005_partner_access.down.sql"); // M5 S11: above 0004, goes down before it
 // 0008 (M5 S8) sits above 0004 and goes down before it.
 const DOWN_0008 = () => read("../production-migrations/rollback/0008_staff_assertion_nonces.down.sql");
 const UP = () => read("../production-migrations/0003_render_artifact_manifests.sql");
@@ -99,6 +100,7 @@ test("PostgreSQL: manifests, lineage, pairing and proof grants (production 0003)
       const objectsOf = async () => (await q("SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='vynvori_production' AND c.relname LIKE 'render_%'")).rows[0].n as number;
       assert.ok(await objectsOf() >= 4);
       await q(DOWN_0008());
+      await q(DOWN_0005());
       await q(DOWN_0004());
       await q(DOWN());
       assert.equal(await objectsOf(), 0);
@@ -106,7 +108,7 @@ test("PostgreSQL: manifests, lineage, pairing and proof grants (production 0003)
       assert.deepEqual((await q("SELECT file FROM vynvori_production_migrations.applied ORDER BY file")).rows.map(r => r.file), ["0001_production_jobs_intake.sql", "0002_print_profile_approvals.sql"]);
       assert.ok((await q("SELECT to_regclass('vynvori_production.production_jobs') AS t")).rows[0].t);
       assert.ok((await q("SELECT to_regclass('vynvori_production.print_profile_approvals') AS t")).rows[0].t);
-      assert.equal((await applyProductionMigrations(client, { database: productionDatabaseFor("manifests"), role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 3, "0003, 0004 and 0008 re-apply");
+      assert.equal((await applyProductionMigrations(client, { database: productionDatabaseFor("manifests"), role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 4, "0003, 0004, 0005 and 0008 re-apply");
       assert.ok(await objectsOf() >= 4);
     });
 
@@ -389,16 +391,17 @@ test("PostgreSQL: manifests, lineage, pairing and proof grants (production 0003)
 
     await t.test("rollback refuses while a later migration or any manifest exists and drops nothing", async () => {
       await assert.rejects(q(DOWN()), /later production migration/, "0004 is applied above 0003");
-      await q("INSERT INTO vynvori_production_migrations.applied(file,sha256) VALUES('0005_later.sql',$1)", ["1".repeat(64)]);
+      await q("INSERT INTO vynvori_production_migrations.applied(file,sha256) VALUES('0006_later.sql',$1)", ["1".repeat(64)]);
       await assert.rejects(q(DOWN()), /later production migration/);
-      await q("DELETE FROM vynvori_production_migrations.applied WHERE file='0005_later.sql'");
+      await q("DELETE FROM vynvori_production_migrations.applied WHERE file='0006_later.sql'");
       // By now the jobs above carry 0004 history, so 0004 itself refuses to go down and 0003's manifests check cannot be reached honestly through
       // the journal. This database is disposable and this is its last test: hide 0004's journal row to reach the manifests refusal, then restore it.
-      // 0008 (M5 S8) is hidden the same way.
-      const rows = (await q("SELECT file, sha256 FROM vynvori_production_migrations.applied WHERE file IN ('0004_production_job_guards.sql','0008_staff_assertion_nonces.sql')")).rows;
-      await q("DELETE FROM vynvori_production_migrations.applied WHERE file IN ('0004_production_job_guards.sql','0008_staff_assertion_nonces.sql')");
+      // M5 S11 and S8: 0005 and 0008 sit above 0004 the same way, so their journal rows are hidden too.
+      const hidden = (await q("SELECT file, sha256 FROM vynvori_production_migrations.applied WHERE file IN ('0004_production_job_guards.sql','0005_partner_access.sql','0008_staff_assertion_nonces.sql')")).rows;
+      assert.equal(hidden.length, 3);
+      await q("DELETE FROM vynvori_production_migrations.applied WHERE file IN ('0004_production_job_guards.sql','0005_partner_access.sql','0008_staff_assertion_nonces.sql')");
       try { await assert.rejects(q(DOWN()), /render artifact manifests exist/); } finally {
-        for (const row of rows) await q("INSERT INTO vynvori_production_migrations.applied(file,sha256) VALUES($1,$2)", [row.file, row.sha256]);
+        for (const row of hidden) await q("INSERT INTO vynvori_production_migrations.applied(file,sha256) VALUES($1,$2)", [row.file, row.sha256]);
       }
       assert.ok((await q("SELECT to_regclass('vynvori_production.render_artifact_manifests') AS t")).rows[0].t, "a refused rollback drops nothing");
     });
