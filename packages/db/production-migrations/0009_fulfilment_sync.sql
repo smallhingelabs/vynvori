@@ -102,6 +102,7 @@ $fn$;
 
 -- Extra guard on production_jobs, beside the 0004 guard (which checks the writer and the edge). It checks the evidence of every state after
 -- the release, for every writer, so a function owner that bypasses the commands still cannot invent a shipment.
+-- Triggers fire in name order: this one sorts after production_jobs_update, so 0004's writer and edge checks still answer first.
 CREATE FUNCTION vynvori_production.check_fulfilment_state() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE rel uuid; ok boolean;
 BEGIN
@@ -123,8 +124,8 @@ BEGIN
   RETURN NEW;
 END
 $fn$;
-CREATE TRIGGER production_jobs_fulfilment BEFORE UPDATE ON vynvori_production.production_jobs FOR EACH ROW EXECUTE FUNCTION vynvori_production.check_fulfilment_state();
-ALTER TABLE vynvori_production.production_jobs ENABLE ALWAYS TRIGGER production_jobs_fulfilment;
+CREATE TRIGGER production_jobs_update_fulfilment BEFORE UPDATE ON vynvori_production.production_jobs FOR EACH ROW EXECUTE FUNCTION vynvori_production.check_fulfilment_state();
+ALTER TABLE vynvori_production.production_jobs ENABLE ALWAYS TRIGGER production_jobs_update_fulfilment;
 
 -- ---- commands ------------------------------------------------------------------------------------------------------------------------
 -- INTERNAL: moves a job as far forward as its evidence allows, under its lock. Never backwards.

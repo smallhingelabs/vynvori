@@ -74,7 +74,7 @@ export function planRead(order: Row | undefined, target: Target, channels: Reado
   return found ? stateOf(found) : null;
 }
 
-export type ReleasePlan = Readonly<{ kind: "exists" }> | Readonly<{ kind: "create"; quantity: number; previousMetadata: Row | null; metadata: Row }>;
+export type ReleasePlan = Readonly<{ kind: "exists" }> | Readonly<{ kind: "create"; quantity: number; marker: ReleaseMarker; previousMarker: ReleaseMarker | null }>;
 /**
  * An existing fulfilment of this release is the answer (a repeated command creates nothing), also when it was cancelled later: a
  * cancelled release is a human's case and is never created again. Another live fulfilment of the same line refuses.
@@ -86,14 +86,14 @@ export function planRelease(order: Row | undefined, command: Extract<FulfilmentC
   assertPayable(row, now);
   const quantity = Number(line.quantity);
   if (!Number.isSafeInteger(quantity) || quantity < 1) throw new Error("Invalid quantity");
-  const previousMetadata = (row.metadata as Row | null | undefined) ?? null, previous = parseReleaseMarker(previousMetadata);
+  const stored = (row.metadata as Row | null | undefined)?.[RELEASE_MARKER_KEY], previous = parseReleaseMarker(row.metadata);
   // A marker that is present but malformed is not repaired here: someone else wrote it, and this module is meant to be its only writer.
-  if (previousMetadata && previousMetadata[RELEASE_MARKER_KEY] !== undefined && previousMetadata[RELEASE_MARKER_KEY] !== null && !previous) throw refused("ORDER_MISMATCH");
+  if (stored !== undefined && stored !== null && !previous) throw refused("ORDER_MISMATCH");
   const marker: ReleaseMarker = {
     schemaVersion: "vynvori-release.v1", releasedLineIds: [...new Set([...(previous?.releasedLineIds ?? []), command.medusaLineItemId])],
     qaDecisionId: command.qaDecisionId, releasedAt: command.releasedAt,
   };
-  return { kind: "create", quantity, previousMetadata, metadata: { ...(previousMetadata ?? {}), [RELEASE_MARKER_KEY]: marker } };
+  return { kind: "create", quantity, marker, previousMarker: previous };
 }
 
 export type StepPlan = Readonly<{ kind: "done" }> | Readonly<{ kind: "run"; fulfillmentId: string }>;

@@ -97,7 +97,7 @@ test("PostgreSQL: partner dispatch, reconciliation, scoped grants and evidence (
       await q(DOWN());
       assert.equal(await tables(), 0);
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production_migrations.applied WHERE file=$1", [FILE])).rows[0].n, 0);
-      assert.equal((await applyProductionMigrations(client, { database: productionDatabaseFor("partner"), role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 1);
+      assert.equal((await applyProductionMigrations(client, { database: productionDatabaseFor("partner"), role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 2, "0005 and 0009 re-apply");
       assert.equal(await tables(), NEW_TABLES.length);
     });
 
@@ -348,6 +348,7 @@ test("PostgreSQL: partner dispatch, reconciliation, scoped grants and evidence (
     });
 
     await t.test("rollback refuses once dispatch, grant or evidence rows exist", async () => {
+      await q(DOWN_0009()); // M5 S12: 0009 holds no evidence rows here; it goes down first so 0005's own refusal is what is tested
       await assert.rejects(q(DOWN()), /refusing rollback: partner dispatch, grant or evidence rows exist/);
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production_migrations.applied WHERE file=$1", [FILE])).rows[0].n, 1);
     });

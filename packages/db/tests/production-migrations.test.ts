@@ -23,13 +23,13 @@ const downAbove0001 = async (q: (sql: string) => Promise<unknown>) => { await q(
 const strip = (sql: string) => sql.replace(/--.*$/gm, "");
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here.
-const GOLDEN_PLAN_JSON_SHA256 = "badb69a9de584526a93e29c25a11b3f33e965cbe75dc865a0a4c752ddb6f2766";
+const GOLDEN_PLAN_JSON_SHA256 = "93065726b59d9b86974df39a67bde9778cf6b7ba7a66fcb7079a3c504a58c6d7";
 const GOLDEN_0001_SQL_SHA256 = "088b94a6981d5b9ae0ffa9fba44b88417b3a1a7f38b54460b3c6c97177abcc73";
 const GOLDEN_0002_SQL_SHA256 = "7b13232bd4c01c71490b220b2ccd1a78100f4e89ae916bb6e37a983ebd406182"; // M5 S2
 const GOLDEN_0003_SQL_SHA256 = "ff38a88cea7967d313a8369a01991d90d4680364a5945f7aa3c57b086496ea5b"; // M5 S5
 const GOLDEN_0004_SQL_SHA256 = "08c0ba3476edc05a4d1dcb7870681f484129fedb0b9a2f3b2462ae91888bd419"; // M5 S6
 const GOLDEN_0005_SQL_SHA256 = "eeeab432f9e4576661a36dc9bb2abaed1159aebd774aa3a2bf97cc759922cc0a"; // M5 S11
-const GOLDEN_0009_SQL_SHA256 = "667f7f3e784ee9456bf8a4222d7c9907cd93b33254092ad7a7c8f8ae9dbe185a"; // M5 S12
+const GOLDEN_0009_SQL_SHA256 = "f8ca9a4f5003724e935217d74fd9e866e563cdef8f3bc4a0ce3768a15f5936fe"; // M5 S12
 const INTAKE_FN = "vynvori_production.intake_production_job";
 const STATES = ["pending_asset_verification", "cancelled_before_release", "production_exception"]; // 0001 as written
 // M5 S6 (0004) widened the state CHECK to the fifteen Plane E states, additively.
@@ -118,7 +118,7 @@ test("production journal and the job guards in disposable PostgreSQL", { skip: c
       assert.equal(await exists("vynvori_production"), false); assert.equal(await exists("vynvori_production_migrations"), false);
     });
     await t.test("apply once, replay nothing, tampering is drift; up-down-up", async () => {
-      assert.deepEqual(await apply(), { applied: 5, total: 5, planSha256: productionMigrationPlan().digest });
+      assert.deepEqual(await apply(), { applied: 6, total: 6, planSha256: productionMigrationPlan().digest });
       assert.equal((await apply()).applied, 0);
       await q("UPDATE vynvori_production_migrations.applied SET sha256=$1", ["0".repeat(64)]);
       await assert.rejects(apply(), code("HISTORY_OR_SCHEMA_DRIFT"));

@@ -5,13 +5,15 @@
  * Mechanism, verified on 2.23.1: `createOrderFulfillmentWorkflow` and `createOrderShipmentWorkflow` take no lock, and a lock step inside
  * a nested workflow is skipped (`markOrderFulfillmentAsDeliveredWorkflow` has one), so each workflow here takes the order lock itself
  * and every decision is made from an order read under that lock. The marker is written before the fulfilment because the S6 guard on
- * `fulfillmentCreated` refuses a guarded order without it; if the fulfilment then fails, compensation restores the old metadata.
+ * `fulfillmentCreated` refuses a guarded order without it; if the fulfilment then fails, compensation puts the old marker back. Medusa
+ * MERGES metadata by top-level key and removes a key set to "": so only the marker key is ever written, and no other key can be lost.
  *
  * Settings (channel map, lock times) are resolved inside the steps from the container and never enter workflow input or output.
  */
 import { createStep, createWorkflow, StepResponse, transform, when, WorkflowResponse } from "@medusajs/framework/workflows-sdk";
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils";
 import { acquireLockStep, createOrderFulfillmentWorkflow, createOrderShipmentWorkflow, markOrderFulfillmentAsDeliveredWorkflow, releaseLockStep } from "@medusajs/medusa/core-flows";
+import { RELEASE_MARKER_KEY, type ReleaseMarker } from "./commerce-guards";
 import { FULFILMENT_ORDER_FIELDS, FULFILMENT_RELEASE_KEY, planDeliver, planRead, planRelease, planShip, type ReleasePlan, type StepPlan } from "./fulfilment-rules";
 import type { FulfilmentCommandV1 } from "./fulfilment-signature";
 import { resolvePersonalizationSettings } from "./personalization-settings";
@@ -42,14 +44,14 @@ const planReleaseStep = createStep("vynvori-plan-fulfilment-release", async (com
   return new StepResponse<ReleasePlan>(planRelease(await loadFulfilmentOrder(container, command.medusaOrderId), command, settings.channelForStorefront, new Date()));
 });
 
-type OrderModule = { updateOrders(id: string, data: { metadata: Record<string, unknown> | null }): Promise<unknown> };
+type OrderModule = { updateOrders(id: string, data: { metadata: Record<string, unknown> }): Promise<unknown> };
 const writeReleaseMarkerStep = createStep("vynvori-write-release-marker",
-  async (input: { orderId: string; metadata: Record<string, unknown>; previousMetadata: Record<string, unknown> | null }, { container }) => {
-    await container.resolve<OrderModule>(Modules.ORDER).updateOrders(input.orderId, { metadata: input.metadata });
-    return new StepResponse(undefined, { orderId: input.orderId, previousMetadata: input.previousMetadata });
+  async (input: { orderId: string; marker: ReleaseMarker; previousMarker: ReleaseMarker | null }, { container }) => {
+    await container.resolve<OrderModule>(Modules.ORDER).updateOrders(input.orderId, { metadata: { [RELEASE_MARKER_KEY]: input.marker } });
+    return new StepResponse(undefined, { orderId: input.orderId, previousMarker: input.previousMarker });
   },
   async (undo, { container }) => {
-    if (undo) await container.resolve<OrderModule>(Modules.ORDER).updateOrders(undo.orderId, { metadata: undo.previousMetadata });
+    if (undo) await container.resolve<OrderModule>(Modules.ORDER).updateOrders(undo.orderId, { metadata: { [RELEASE_MARKER_KEY]: undo.previousMarker ?? "" } });
   });
 
 export const releaseFulfilmentWorkflow = createWorkflow("vynvori-release-fulfilment", function (input: ReleaseCommand) {
@@ -58,7 +60,7 @@ export const releaseFulfilmentWorkflow = createWorkflow("vynvori-release-fulfilm
   when("vynvori-fulfilment-is-new", { plan }, ({ plan }) => plan.kind === "create").then(() => {
     writeReleaseMarkerStep(transform({ input, plan }, ({ input, plan }) => {
       if (plan.kind !== "create") throw new Error("Unexpected plan");
-      return { orderId: input.medusaOrderId, metadata: plan.metadata, previousMetadata: plan.previousMetadata };
+      return { orderId: input.medusaOrderId, marker: plan.marker, previousMarker: plan.previousMarker };
     }));
     createOrderFulfillmentWorkflow.runAsStep({ input: transform({ input, plan }, ({ input, plan }) => {
       if (plan.kind !== "create") throw new Error("Unexpected plan");
@@ -80,6 +82,7 @@ export const shipFulfilmentWorkflow = createWorkflow("vynvori-ship-fulfilment", 
     createOrderShipmentWorkflow.runAsStep({ input: transform({ input, plan }, ({ input, plan }) => {
       if (plan.kind !== "run") throw new Error("Unexpected plan");
       // Medusa requires both URLs as text. No carrier is chosen, so none is invented: they stay empty.
+      // `items` is a required field that 2.23.1 only checks for membership: it takes the shipped quantity from the fulfilment itself.
       return { order_id: input.medusaOrderId, fulfillment_id: plan.fulfillmentId, items: [{ id: input.medusaLineItemId, quantity: 1 }],
         labels: [{ tracking_number: input.trackingRef, tracking_url: "", label_url: "" }] };
     }) });

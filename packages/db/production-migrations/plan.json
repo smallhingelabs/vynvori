@@ -9,6 +9,6 @@
     { "file": "0003_render_artifact_manifests.sql", "sha256": "ff38a88cea7967d313a8369a01991d90d4680364a5945f7aa3c57b086496ea5b" },
     { "file": "0004_production_job_guards.sql", "sha256": "08c0ba3476edc05a4d1dcb7870681f484129fedb0b9a2f3b2462ae91888bd419" },
     { "file": "0005_partner_access.sql", "sha256": "eeeab432f9e4576661a36dc9bb2abaed1159aebd774aa3a2bf97cc759922cc0a" },
-    { "file": "0009_fulfilment_sync.sql", "sha256": "667f7f3e784ee9456bf8a4222d7c9907cd93b33254092ad7a7c8f8ae9dbe185a" }
+    { "file": "0009_fulfilment_sync.sql", "sha256": "f8ca9a4f5003724e935217d74fd9e866e563cdef8f3bc4a0ce3768a15f5936fe" }
   ]
 }

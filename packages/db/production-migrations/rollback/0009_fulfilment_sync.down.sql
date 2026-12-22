@@ -28,7 +28,7 @@ BEGIN
               WHERE t.command IN ('record_shipment_evidence', 'advance_production_fulfilment', 'reverse_released_jobs')) THEN
     RAISE EXCEPTION 'refusing rollback: jobs were moved by 0009 commands; restore from backup instead of dropping them';
   END IF;
-  DROP TRIGGER production_jobs_fulfilment ON vynvori_production.production_jobs;
+  DROP TRIGGER production_jobs_update_fulfilment ON vynvori_production.production_jobs;
   DROP FUNCTION vynvori_production.reverse_released_jobs(text, text, text);
   DROP FUNCTION vynvori_production.advance_production_fulfilment(uuid, text, uuid, text, text);
   DROP FUNCTION vynvori_production.settle_shipment_state(uuid, text);
