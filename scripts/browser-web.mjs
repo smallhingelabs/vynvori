@@ -11,6 +11,7 @@ import { runEditorScenarios } from "./browser-editor-scenarios.mjs";
 import { runVisualScenarios } from "./browser-editor-visual.mjs";
 import { runStudioScenarios } from "./browser-studio-scenarios.mjs";
 import { runSupportScenarios } from "./browser-support.mjs";
+import { runOrderScenarios } from "./browser-order-status.mjs";
 import { loadLazyImages } from "./browser-settle.mjs";
 // Fail before anything is started: an unknown M0_BROWSER must never fall through to another engine.
 const engine = resolveEngine(process.env.M0_BROWSER);
@@ -209,6 +210,8 @@ try {
   await runStudioScenarios({ browser, engine, root, check, result, axe });
   // M8a SA11: the customer support screens against fixtures only (no server, no identity, no database); see scripts/browser-support.mjs.
   await runSupportScenarios({ browser, root, check, result, axe });
+  // M5 S10: the customer order screen against fixtures only; see scripts/browser-order-status.mjs.
+  await runOrderScenarios({ browser, root, check, result, axe });
   await check("Missing route, unknown product and unknown skin return real 404 states", async () => {
     // A raw fetch, with no JavaScript: the branded page must be in the server HTML, not swapped in after hydration. The heading
     // text alone proves nothing, because Next's bare error shell also carries it inside the RSC payload.

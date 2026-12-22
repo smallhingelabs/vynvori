@@ -1,0 +1,30 @@
+/* M5 S10: the customer order screen. Every selector starts with .op, so nothing here reaches another screen or the rest of the site. Role variables only
+   (--surface, --panel, --foreground, --muted, --rule, --control, --focus): each brand look points them at its own palette, so there is no brand-specific rule in
+   this file, and the quality-check copy (order-model.ts) is the same words in every brand. Imported by the order route, never by a screen component (a component
+   must render in Node for tests). No animation. The global :focus-visible ring and prefers-reduced-motion rule of globals.css apply. */
+.op { display:grid; gap:clamp(20px,3vw,36px); max-width:880px; width:100%; min-width:0; margin:0 auto; padding:clamp(20px,4vw,48px) var(--gutter,20px); color:var(--foreground); }
+.op * { min-width:0; overflow-wrap:anywhere; }
+.op h1,.op h2,.op h3,.op p,.op ul { margin:0; }
+.op ul { padding:0; list-style:none; }
+.op .meta,.op-hint,.op-lead { color:var(--muted); }
+.op-back { min-height:48px; display:flex; align-items:center; }
+.op-head { display:grid; gap:10px; justify-items:start; }
+.op-title { font-size:clamp(30px,4.4vw,56px); }
+.op-title:focus { outline:none; }
+.op-title:focus-visible { outline:3px solid var(--focus); outline-offset:3px; }
+.op-lead { max-width:56ch; }
+.op-h2 { font-size:clamp(18px,2vw,24px); letter-spacing:-.02em; }
+.op-h3 { font-size:clamp(16px,1.6vw,19px); letter-spacing:-.01em; }
+.op-list { display:grid; gap:14px; }
+.op-card,.op-panel,.op-problem,.op-loading { display:grid; gap:10px; padding:clamp(16px,2.4vw,24px); border:1px solid var(--rule); background:var(--panel); }
+.op-problem { border-color:var(--foreground); border-left-width:6px; justify-items:start; }
+.op-pill { display:inline-block; padding:2px 10px; border:1px solid var(--control); }
+.op-proof { display:grid; gap:12px; padding-top:12px; border-top:1px solid var(--rule); }
+.op-image { display:block; max-width:100%; height:auto; border:1px solid var(--rule); background:var(--surface); }
+.op-points { display:grid; gap:8px; max-width:64ch; }
+.op-points li::before { content:"– "; }
+.op-ok { padding:10px 12px; border-left:6px solid var(--foreground); background:var(--surface); }
+.op button[aria-disabled="true"] { color:var(--muted); background:var(--panel); border-style:dashed; cursor:not-allowed; }
+.op-sr { position:absolute; width:1px; height:1px; margin:-1px; padding:0; border:0; overflow:hidden; clip:rect(0 0 0 0); clip-path:inset(50%); white-space:nowrap; }
+.op-proof:focus,.op-live:focus { outline:none; }
+.op-proof:focus-visible { outline:3px solid var(--focus); outline-offset:3px; }

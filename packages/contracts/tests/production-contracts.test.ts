@@ -214,12 +214,17 @@ test("source has no default value, no numeric business value and a payment port 
   assert.match(internal, /export type \{ StaffDirectoryPort \} from "\.\/support-internal"/, "M5 builds no second staff directory");
 });
 
-test("nothing under apps/ imports the production journal yet (S1 builds no route)", () => {
+// M5 S10 (coordinator grant 2026-12-20): exactly one apps/ file may import a production database module, the gated customer composition root, the same shape as the
+// support allowance. Any other importer still fails this test.
+const PRODUCTION_COMPOSITION_ROOTS = ["apps/web/src/server/production-runtime.ts"];
+test("nothing under apps/ imports the production journal except the gated production composition root", () => {
   const walk = (dir: URL): string[] => readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
     if (entry.name === "node_modules" || entry.name === ".next") return [];
     const child = new URL(entry.name + (entry.isDirectory() ? "/" : ""), dir);
     return entry.isDirectory() ? walk(child) : /\.(ts|tsx|mjs)$/.test(entry.name) ? [child.pathname] : [];
   });
-  const offenders = walk(new URL("../../../apps/", import.meta.url)).filter(file => /@vynvori\/db\/production|packages\/db\/src\/production-(?!migrations)/.test(readFileSync(file, "utf8")));
+  const root = new URL("../../../", import.meta.url).pathname;
+  const offenders = walk(new URL("../../../apps/", import.meta.url)).filter(file => /@vynvori\/db\/production|packages\/db\/src\/production-(?!migrations)/.test(readFileSync(file, "utf8")))
+    .map(file => file.slice(root.length)).filter(file => !PRODUCTION_COMPOSITION_ROOTS.includes(file));
   assert.deepEqual(offenders, []);
 });
