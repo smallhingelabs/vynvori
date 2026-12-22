@@ -60,7 +60,7 @@ CREATE TABLE vynvori_production.shipment_evidence (
     REFERENCES vynvori_production.fulfilment_sync_events(source, source_event_id) ON DELETE RESTRICT,
   CONSTRAINT shipment_evidence_shape CHECK (
        (source = 'medusa' AND medusa_fulfillment_id IS NOT NULL AND (
-             (status IN ('created', 'canceled', 'delivered') AND tracking_ref IS NULL) OR status = 'shipped'))
+             (status IN ('created', 'canceled', 'delivered') AND tracking_ref IS NULL) OR (status = 'shipped' AND tracking_ref IS NOT NULL)))
     OR (source = 'carrier' AND medusa_fulfillment_id IS NULL AND tracking_ref IS NOT NULL
         AND status IN ('handed_over', 'in_transit', 'delivery_problem', 'delivered')))
 );

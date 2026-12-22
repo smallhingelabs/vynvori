@@ -70,7 +70,8 @@ test("pure: malformed input is refused before the database is asked", async () =
   assert.equal(await code({ releaseId: "x" }), "NOT_FOUND");
   assert.equal(await code({ storefrontId: "UPPER" }), "NOT_FOUND");
   for (const over of [{ eventId: "a b" }, { occurredAt: "never" }, { status: "shipped" }, { trackingRef: null }, { trackingRef: "a/b" }, { source: "customer" }, { source: "medusa", status: "handed_over", medusaFulfillmentId: "ful_1", trackingRef: null },
-    { source: "medusa", status: "created", medusaFulfillmentId: "ful_1", trackingRef: "T1" }, { source: "medusa", status: "created", medusaFulfillmentId: "", trackingRef: null }]) assert.equal(await code(over), "INPUT_INVALID", JSON.stringify(over));
+    { source: "medusa", status: "created", medusaFulfillmentId: "ful_1", trackingRef: "T1" }, { source: "medusa", status: "created", medusaFulfillmentId: "", trackingRef: null },
+    { source: "medusa", status: "shipped", medusaFulfillmentId: "ful_1", trackingRef: null }]) assert.equal(await code(over), "INPUT_INVALID", JSON.stringify(over));
 });
 
 // ---- PostgreSQL -------------------------------------------------------------------------------------------------------------------------------
@@ -288,7 +289,12 @@ test("PostgreSQL: fulfilment sync, two-source shipping evidence, staff steps and
     });
 
     await t.test("owner probes: no writer invents a shipment, evidence is append-only, and a missing command fails closed", async () => {
-      const job = await upTo("awaiting_dispatch"), forge = () => q("UPDATE vynvori_production.production_jobs SET state='shipped' WHERE id=$1", [job.job]);
+      const job = await upTo("awaiting_dispatch"), force = (id: string, to: string) => q("UPDATE vynvori_production.production_jobs SET state=$2 WHERE id=$1", [id, to]), forge = () => force(job.job, "shipped");
+      for (const [at, to] of [[await released(), "printing"], [await upTo("printing"), "printed"], [await upTo("printed"), "packed"], [await upTo("packed"), "awaiting_dispatch"]] as const) await assert.rejects(force(at.job, to), /needs its recorded evidence/, to);
+      const parcel = await upTo("awaiting_dispatch");
+      await carrier(parcel, "delivered"); await medusa(parcel, "shipped");
+      await assert.rejects(force(parcel.job, "delivered"), /needs its recorded evidence/, "delivered without Medusa's delivery");
+      await assert.rejects(q("SELECT * FROM vynvori_production.record_shipment_evidence('medusa','no-tracking','vynvori',$1,'shipped',$2,NULL,now())", [job.releaseId, job.fulfilment]), /shipment_evidence_shape/);
       await assert.rejects(forge(), /needs its recorded evidence/);
       await q("BEGIN");
       try { await q("SET LOCAL session_replication_role = replica"); await assert.rejects(forge(), /needs its recorded evidence/); } finally { await q("ROLLBACK"); }

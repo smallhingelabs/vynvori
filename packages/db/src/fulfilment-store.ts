@@ -59,7 +59,7 @@ export async function recordShipmentEvidence(db: Query, input: ShipmentEvidence)
   let fulfillmentId: string | null = null;
   if (input.source === "medusa") {
     requireThat((MEDUSA_FULFILMENT_STATUSES as readonly unknown[]).includes(input.status) && typeof input.medusaFulfillmentId === "string" && MEDUSA_ID.test(input.medusaFulfillmentId)
-      && (input.trackingRef === null || (input.status === "shipped" && TRACKING_REF.test(input.trackingRef))));
+      && (input.status === "shipped" ? typeof input.trackingRef === "string" && TRACKING_REF.test(input.trackingRef) : input.trackingRef === null));
     fulfillmentId = input.medusaFulfillmentId;
   } else {
     requireThat(input.source === "carrier" && (CARRIER_STATUSES as readonly unknown[]).includes(input.status) && typeof input.trackingRef === "string" && TRACKING_REF.test(input.trackingRef));

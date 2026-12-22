@@ -2,7 +2,7 @@ import "server-only";
 import type { MedusaPaymentStateV1 } from "@vynvori/contracts/commerce-internal";
 import type { PaymentVerificationPort } from "@vynvori/contracts/production-internal";
 import {
-  FULFILMENT_COMMAND_PATH, FULFILMENT_COMMAND_REFUSALS, FULFILMENT_SIGNATURE_HEADER, FULFILMENT_TRACKING_REF, commandAudience, parseFulfilmentState, signFulfilment, updateAudience,
+  FULFILMENT_COMMAND_PATH, FULFILMENT_COMMAND_REFUSALS, FULFILMENT_SIGNATURE_HEADER, FULFILMENT_TRACKING_REF, commandAudience, isIsoInstant, parseFulfilmentState, signFulfilment, updateAudience,
   verifyFulfilment, type FulfilmentCommandRefusal, type FulfilmentCommandV1, type FulfilmentKeyRing, type FulfilmentStateV1,
 } from "./fulfilment-signature";
 
@@ -47,7 +47,7 @@ export type SyncDeps = Readonly<{
 }>;
 
 export type SyncOutcome = Readonly<{ outcome:
-  | "medusa_unavailable" | "outcome_unknown" | "order_missing" | "reversed" | "withheld_hold" | "withheld_flag" | "withheld_payment" | "tracking_ambiguous" | "synced"
+  | "medusa_unavailable" | "outcome_unknown" | "order_missing" | "reversed" | "withheld_hold" | "withheld_flag" | "withheld_payment" | "withheld_state" | "tracking_ambiguous" | "tracking_missing" | "synced"
   | `refused:${FulfilmentCommandRefusal}`; state: string }>;
 
 const base = (release: SyncRelease) => ({ schemaVersion: "fulfilment-command.v1" as const, storefrontId: release.storefrontId, releaseId: release.releaseId, medusaOrderId: release.medusaOrderId, medusaLineItemId: release.medusaLineItemId });
@@ -60,12 +60,26 @@ export function reversalOf(payment: MedusaPaymentStateV1): ReversalReason | null
   return payment.disputeStatus === "open" ? "PAYMENT_DISPUTED" : null;
 }
 
+/**
+ * D9 for one order, whatever its jobs' states: the refund and cancel hints call this, so a released job stops as soon as Medusa says so
+ * instead of at the next pass. Medusa is asked again; the hint itself is never believed. Null when there is nothing to reverse.
+ */
+export async function reverseOrder(deps: Pick<SyncDeps, "payments" | "store">, medusaOrderId: string, signal: AbortSignal): Promise<ReversalReason | null> {
+  const paid = await deps.payments.fetchPaymentState(medusaOrderId, signal);
+  if (paid.kind === "unavailable") throw new Error("Payment state unavailable");
+  const reason = paid.kind === "found" ? reversalOf(paid.value) : null;
+  if (reason) await deps.store.reverse({ medusaOrderId, reason, evidenceRef: `medusa-order:${medusaOrderId}` });
+  return reason;
+}
+
 /** Stores what a Medusa read proved. The event ids come from Medusa's own fulfilment id, so a repeated read adds nothing. */
 async function recordState(deps: SyncDeps, release: SyncRelease, seen: FulfilmentStateV1): Promise<string> {
   const facts: [Extract<SyncEvidence, { source: "medusa" }>["status"], string | null][] = [["created", seen.createdAt], ["canceled", seen.canceledAt], ["shipped", seen.shippedAt], ["delivered", seen.deliveredAt]];
   let state = release.state;
   for (const [status, occurredAt] of facts) {
-    if (occurredAt === null) continue;
+    // A shipment without exactly one tracking number proves nothing and is not stored: evidence is permanent, and once somebody corrects
+    // the label in Medusa, the next pass stores the corrected fact.
+    if (occurredAt === null || (status === "shipped" && seen.trackingRef === null)) continue;
     state = (await deps.store.recordEvidence({
       source: "medusa", eventId: `${status}:${seen.fulfillmentId}`, storefrontId: release.storefrontId, releaseId: release.releaseId, status, occurredAt,
       medusaFulfillmentId: seen.fulfillmentId, trackingRef: status === "shipped" ? seen.trackingRef : null,
@@ -84,6 +98,12 @@ export async function syncRelease(deps: SyncDeps, release: SyncRelease, signal: 
     return { outcome: "reversed", state: (await deps.store.release(release.releaseId))?.state ?? release.state };
   }
   const payable = payment.capturedMinor >= payment.orderTotalMinor && payment.captures.length > 0 && payment.disputeStatus === "none";
+  /** The pass may hold an old copy of the release. Before every command it is read again: a hold or a stopped job wins. */
+  const withheld = async (states: readonly string[]): Promise<SyncOutcome | null> => {
+    const now = await deps.store.release(release.releaseId);
+    if (!now || !states.includes(now.state)) return { outcome: "withheld_state", state: now?.state ?? release.state };
+    return now.onHold ? { outcome: "withheld_hold", state: now.state } : null;
+  };
   const send = (command: FulfilmentCommandV1) => deps.medusa.send(command, signal).catch(() => ({ kind: "unavailable" as const }));
 
   const read = await send({ ...base(release), command: "read" });
@@ -91,9 +111,10 @@ export async function syncRelease(deps: SyncDeps, release: SyncRelease, signal: 
   if (read.kind === "refused") return { outcome: `refused:${read.code}`, state: release.state };
   let seen = read.fulfilment;
   if (!seen) {
-    if (release.onHold) return { outcome: "withheld_hold", state: release.state };
     if (!payable) return { outcome: "withheld_payment", state: release.state };
     if (!open(deps.releaseEnabled)) return { outcome: "withheld_flag", state: release.state };
+    const stop = await withheld(["released_to_partner", "printing", "printed", "packed", "awaiting_dispatch"]);
+    if (stop) return stop;
     const created = await send({ ...base(release), command: "release", qaDecisionId: release.qaDecisionId, releasedAt: release.releasedAt });
     if (created.kind === "refused") return { outcome: `refused:${created.code}`, state: release.state };
     if (created.kind === "unavailable" || !created.fulfilment) return { outcome: "outcome_unknown", state: release.state };
@@ -101,12 +122,14 @@ export async function syncRelease(deps: SyncDeps, release: SyncRelease, signal: 
   }
   let state = await recordState(deps, release, seen);
   if (seen.canceledAt) return { outcome: "synced", state };
+  if (seen.shippedAt && seen.trackingRef === null) return { outcome: "tracking_missing", state };
 
   // Medusa is told that the parcel left only after staff recorded it as awaiting dispatch AND the carrier has it.
   if (!seen.shippedAt && state === "awaiting_dispatch" && release.shippedTrackingRefs.length > 0) {
     if (release.shippedTrackingRefs.length > 1) return { outcome: "tracking_ambiguous", state };
-    if (release.onHold) return { outcome: "withheld_hold", state };
     if (!payable) return { outcome: "withheld_payment", state };
+    const stop = await withheld(["awaiting_dispatch"]);
+    if (stop) return stop;
     const shipped = await send({ ...base(release), command: "ship", trackingRef: release.shippedTrackingRefs[0]! });
     if (shipped.kind === "refused") return { outcome: `refused:${shipped.code}`, state };
     if (shipped.kind === "unavailable" || !shipped.fulfilment) return { outcome: "outcome_unknown", state };
@@ -122,33 +145,30 @@ export async function syncRelease(deps: SyncDeps, release: SyncRelease, signal: 
   return { outcome: "synced", state };
 }
 
-export type SyncReport = { status: "completed" | "medusa_unavailable" | "store_failed" | "page_limit"; seen: number; outcomes: Record<string, number> };
+/** `next` is where the following call continues: a release id after a page limit or an outage, null after a completed pass. */
+export type SyncReport = { status: "completed" | "medusa_unavailable" | "store_failed" | "page_limit"; seen: number; outcomes: Record<string, number>; next: string | null };
 /**
- * One bounded pass over every open release of this storefront: the delivery guarantee behind the signed updates. It stops at the first
- * sign that Medusa or the store is down; one release's refusal never stops the others. The caller decides when the next pass runs.
+ * One bounded pass over the open releases of this storefront: the delivery guarantee behind the signed updates. One release that cannot
+ * be read or stored never stops the others; `maxConsecutiveFailures` in a row mean that Medusa or the store itself is down, and the pass
+ * stops. The caller decides when the next pass runs and passes `next` back as `after`, so no release is starved.
  */
-export async function syncOpenReleases(deps: SyncDeps, options: Readonly<{ pageSize: number; maxPages: number; signal: AbortSignal }>): Promise<SyncReport> {
-  const { pageSize, maxPages, signal } = options;
-  if (!Number.isSafeInteger(pageSize) || pageSize < 1 || !Number.isSafeInteger(maxPages) || maxPages < 1) throw new Error("Invalid sync options");
-  const report: SyncReport = { status: "completed", seen: 0, outcomes: {} };
-  const count = (key: string) => { report.outcomes[key] = (report.outcomes[key] ?? 0) + 1; };
-  let after: string | null = null;
+export async function syncOpenReleases(deps: SyncDeps, options: Readonly<{ pageSize: number; maxPages: number; maxConsecutiveFailures: number; after: string | null; signal: AbortSignal }>): Promise<SyncReport> {
+  const { pageSize, maxPages, maxConsecutiveFailures, signal } = options;
+  if (![pageSize, maxPages, maxConsecutiveFailures].every(value => Number.isSafeInteger(value) && value >= 1)) throw new Error("Invalid sync options");
+  const report: SyncReport = { status: "completed", seen: 0, outcomes: {}, next: options.after };
+  let failures = 0;
   for (let page = 0; page < maxPages; page++) {
     let releases: readonly SyncRelease[];
-    try { releases = await deps.store.openReleases(pageSize, after); } catch { return { ...report, status: "store_failed" }; }
+    try { releases = await deps.store.openReleases(pageSize, report.next); } catch { return { ...report, status: "store_failed" }; }
     for (const release of releases) {
       let outcome: string;
       try { outcome = (await syncRelease(deps, release, signal)).outcome; }
-      catch (error) {
-        const code = storeRefusal(error);
-        if (code === null) return { ...report, status: "store_failed" };
-        outcome = `store_refused:${code}`;
-      }
-      report.seen++; count(outcome);
-      if (outcome === "medusa_unavailable") return { ...report, status: "medusa_unavailable" };
+      catch (error) { const code = storeRefusal(error); outcome = code === null ? "store_failed" : `store_refused:${code}`; }
+      report.seen++; report.outcomes[outcome] = (report.outcomes[outcome] ?? 0) + 1; report.next = release.releaseId;
+      if (outcome !== "medusa_unavailable" && outcome !== "store_failed") failures = 0;
+      else if (++failures >= maxConsecutiveFailures) return { ...report, status: outcome };
     }
-    if (releases.length < pageSize) return report;
-    after = releases.at(-1)!.releaseId;
+    if (releases.length < pageSize) return { ...report, next: null };
   }
   return { ...report, status: "page_limit" };
 }
@@ -160,19 +180,18 @@ function storeRefusal(error: unknown): string | null {
 
 // ---- the signed inbound door -------------------------------------------------------------------------------------------------------
 
-export type FulfilmentUpdateV1 = Readonly<{ schemaVersion: "fulfilment-update.v1"; eventId: string; releaseId: string; occurredAt: string }> & (
+export type FulfilmentUpdateV1 = Readonly<{ schemaVersion: "commerce.fulfillment_updated.v1"; eventId: string; releaseId: string; occurredAt: string }> & (
   | Readonly<{ source: "medusa"; status: null; trackingRef: null }>
   | Readonly<{ source: "carrier"; status: "handed_over" | "in_transit" | "delivery_problem" | "delivered"; trackingRef: string }>
 );
 const UPDATE_KEYS = "eventId,occurredAt,releaseId,schemaVersion,source,status,trackingRef";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 export function parseFulfilmentUpdate(value: unknown): FulfilmentUpdateV1 | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const v = value as Record<string, unknown>;
-  if (Object.keys(v).sort().join(",") !== UPDATE_KEYS || v.schemaVersion !== "fulfilment-update.v1") return null;
+  if (Object.keys(v).sort().join(",") !== UPDATE_KEYS || v.schemaVersion !== "commerce.fulfillment_updated.v1") return null;
   if (typeof v.eventId !== "string" || !/^[A-Za-z0-9._:-]{8,160}$/.test(v.eventId) || typeof v.releaseId !== "string" || !UUID.test(v.releaseId)) return null;
-  if (typeof v.occurredAt !== "string" || !ISO.test(v.occurredAt) || Number.isNaN(Date.parse(v.occurredAt))) return null;
+  if (!isIsoInstant(v.occurredAt)) return null;
   if (v.source === "medusa") return v.status === null && v.trackingRef === null ? (v as unknown as FulfilmentUpdateV1) : null;
   if (v.source !== "carrier" || !["handed_over", "in_transit", "delivery_problem", "delivered"].includes(v.status as string)) return null;
   return typeof v.trackingRef === "string" && FULFILMENT_TRACKING_REF.test(v.trackingRef) ? (v as unknown as FulfilmentUpdateV1) : null;

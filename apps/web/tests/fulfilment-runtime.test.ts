@@ -1,23 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { fulfilmentReceiver, fulfilmentStore, fulfilmentSyncDeps, invokeFulfilmentUpdateRoute } from "../src/server/fulfilment-runtime";
+import { existsSync } from "node:fs";
+import { fulfilmentStore, fulfilmentSyncDeps, fulfilmentUpdateHandler, withReleasedJobReversal } from "../src/server/fulfilment-runtime";
 
 // M5 S12 (ADR-0031 S12 addendum): the fulfilment composition root. Keys are SYNTHETIC random bytes.
 const keys = () => JSON.stringify({ signingKeyId: "k1", keys: { k1: randomBytes(32).toString("base64url") } });
 
-test("the update route is a bare 404 while closed (no flag activation and no key in the repository)", async () => {
-  const response = await invokeFulfilmentUpdateRoute(new Request("https://web.example.test/api/internal/vynvori/fulfillment-update", { method: "POST", body: "{}" }));
-  assert.equal(response.status, 404); assert.equal(await response.text(), '{"code":"NOT_FOUND"}');
-  assert.equal(response.headers.get("cache-control"), "no-store");
+test("keys alone never open it: without M4's setup (the commerce gate) both halves stay closed", () => {
+  const env = { M5_FULFILMENT_COMMAND_KEYS_JSON: keys(), M5_FULFILMENT_UPDATE_KEYS_JSON: keys(), M5_FULFILMENT_SIGNATURE_SKEW_SECONDS: "60" };
+  for (const e of [{}, env, { ...env, VERCEL_ENV: "production" }]) { assert.equal(fulfilmentSyncDeps(e, null), null); assert.equal(fulfilmentUpdateHandler(e, null), null); }
 });
 
-test("keys alone never open it: the commerce gate stays closed without an activation row", () => {
-  const env = { M5_FULFILMENT_COMMAND_KEYS_JSON: keys(), M5_FULFILMENT_UPDATE_KEYS_JSON: keys(), M5_FULFILMENT_SIGNATURE_SKEW_SECONDS: "60" };
-  assert.equal(fulfilmentSyncDeps({}), null); assert.equal(fulfilmentReceiver({}), null);
-  assert.equal(fulfilmentSyncDeps(env), null); assert.equal(fulfilmentReceiver(env), null);
-  assert.equal(fulfilmentReceiver({ ...env, VERCEL_ENV: "production" }), null);
+test("there is no second receiver route (plan S12, C-10 b)", () => {
+  assert.equal(existsSync(new URL("../src/app/api/internal/vynvori", import.meta.url)), false);
 });
 
 test("the store returns its connection on success and on failure, and asks only for this storefront", async () => {
@@ -29,7 +25,30 @@ test("the store returns its connection on success and on failure, and asks only 
   assert.equal(open, 0); assert.deepEqual(asked, [[id, "vynvori"], [id, "vynvori"]]);
 });
 
-test("the route file is server only, uncached and holds no logic", () => {
-  const source = readFileSync(new URL("../src/app/api/internal/vynvori/fulfillment-update/route.ts", import.meta.url), "utf8");
-  assert.match(source, /runtime = "nodejs"/); assert.match(source, /dynamic = "force-dynamic"/); assert.doesNotMatch(source, /export (async )?function (GET|PUT|PATCH|DELETE)/);
+test("a refund or cancel hint stops the released jobs on what Medusa says; other hints do not; M4's answer never changes", async () => {
+  const calls: unknown[][] = [], lines: string[] = [];
+  let payment: "refunded" | "clean" | "down" = "refunded", storeDown = false, order: string[] = [];
+  const setup = {
+    medusa: { async fetchPaymentState(id: string) {
+      order.push("medusa");
+      if (payment === "down") return { kind: "unavailable", reason: "transport" };
+      const refunds = payment === "refunded" ? [{ amountMinor: 1, createdAt: "2026-01-02T00:00:00.000Z", medusaPaymentId: "pay_1", medusaRefundId: "ref_1" }] : [];
+      return { kind: "found", value: { medusaOrderId: id, capturedMinor: 4200, refundedMinor: refunds.length, refunds, orderCanceled: false, disputeStatus: "none" } };
+    } },
+    pool: { async connect() { return { async query(text: string, values: unknown[]) { if (storeDown) throw new Error("connection terminated"); assert.match(text, /reverse_released_jobs/); calls.push(values); return { rows: [{ moved: 1, already_stopped: 0, already_delivered: 0 }] }; }, release() {} }; } },
+  };
+  const m4 = { outcome: "partial_refund" }, handle = withReleasedJobReversal(setup as never, async () => { order.push("m4"); return m4; }, line => lines.push(line));
+  const send = (eventName: string) => handle({} as never, { eventName, orderId: "order_1", eventId: "evt-1" } as never, new AbortController().signal);
+  for (const name of ["payment.refund.created", "order.canceled"]) assert.equal(await send(name), m4);
+  assert.deepEqual(order, ["m4", "medusa", "m4", "medusa"], "M4 first, then a fresh read");
+  assert.deepEqual(calls, Array(2).fill(["order_1", "PAYMENT_PARTIALLY_REFUNDED", "medusa-order:order_1"]));
+  order = [];
+  for (const name of ["order.placed", "payment.captured", "payment.capture.created"]) assert.equal(await send(name), m4);
+  assert.deepEqual(order, ["m4", "m4", "m4"]);
+  payment = "clean"; assert.equal(await send("order.canceled"), m4); assert.equal(calls.length, 2, "the hint itself is never believed");
+  payment = "down"; assert.equal(await send("order.canceled"), m4);
+  payment = "refunded"; storeDown = true; assert.equal(await send("payment.refund.created"), m4);
+  assert.deepEqual(lines, Array(2).fill('{"event":"fulfilment_reversal_deferred","hintEventId":"evt-1"}'));
+  const failing = withReleasedJobReversal(setup as never, async () => { throw new Error("M4 could not record"); });
+  await assert.rejects(failing({} as never, { eventName: "order.canceled", orderId: "order_1" } as never, new AbortController().signal), /M4 could not record/);
 });

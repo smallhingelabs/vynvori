@@ -4,8 +4,8 @@
 // Two one-way messages, each with its own domain and its own key ring, so a key or a signature of one never works for the other:
 //   command  VYNVORI signs, Medusa verifies   (M5_FULFILMENT_COMMAND_KEYS_JSON)
 //   update   the fulfilment service signs, VYNVORI verifies (M5_FULFILMENT_UPDATE_KEYS_JSON)
-// The MAC also covers an audience (the receiving deployment), so a captured message cannot be replayed at another deployment or
-// brand. The time window is configuration (M5_FULFILMENT_SIGNATURE_SKEW_SECONDS). Nothing here has a default.
+// The MAC also covers an audience (a command: the Medusa origin and project; an update: the storefront), so a captured message cannot be
+// replayed there. The time window is configuration (M5_FULFILMENT_SIGNATURE_SKEW_SECONDS). Nothing here has a default.
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 export type FulfilmentDirection = "command" | "update";
@@ -94,7 +94,7 @@ export function verifyFulfilment(direction: FulfilmentDirection, audience: strin
 
 /** The audience of a command: one Medusa origin and one project. */
 export const commandAudience = (origin: string, projectId: string): string => `${origin}|${projectId}`;
-/** The audience of an update: one storefront's deployment. */
+/** The audience of an update: one storefront. Deployments of one brand are told apart by their keys, so they must never share a ring. */
 export const updateAudience = (storefrontId: string): string => `storefront|${storefrontId}`;
 
 // ---- the command and its answer (shared shape) -------------------------------------------------------------------------------------
@@ -113,7 +113,8 @@ export type FulfilmentCommandRefusal = (typeof FULFILMENT_COMMAND_REFUSALS)[numb
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const isIso = (value: unknown): value is string => typeof value === "string" && ISO.test(value) && !Number.isNaN(Date.parse(value));
+/** A real instant: Date.parse alone rolls 30 February over to March. */
+export const isIsoInstant = (value: unknown): value is string => typeof value === "string" && ISO.test(value) && !Number.isNaN(Date.parse(value)) && new Date(value).toISOString() === value;
 export const FULFILMENT_TRACKING_REF = /^[A-Za-z0-9-]{1,64}$/;
 const BASE_KEYS = ["command", "medusaLineItemId", "medusaOrderId", "releaseId", "schemaVersion", "storefrontId"];
 const EXTRA_KEYS: Readonly<Record<FulfilmentCommandV1["command"], readonly string[]>> = { read: [], release: ["qaDecisionId", "releasedAt"], ship: ["trackingRef"], deliver: [] };
@@ -127,7 +128,7 @@ export function parseFulfilmentCommand(value: unknown): FulfilmentCommandV1 | nu
   if (Object.keys(v).sort().join(",") !== expected || v.schemaVersion !== "fulfilment-command.v1") return null;
   if (typeof v.storefrontId !== "string" || !/^[a-z][a-z0-9-]{1,30}$/.test(v.storefrontId) || typeof v.releaseId !== "string" || !UUID.test(v.releaseId)) return null;
   if (typeof v.medusaOrderId !== "string" || !/^order_[A-Za-z0-9]{1,64}$/.test(v.medusaOrderId) || typeof v.medusaLineItemId !== "string" || !/^[A-Za-z0-9_]{1,128}$/.test(v.medusaLineItemId)) return null;
-  if (name === "release" && (typeof v.qaDecisionId !== "string" || !UUID.test(v.qaDecisionId) || !isIso(v.releasedAt))) return null;
+  if (name === "release" && (typeof v.qaDecisionId !== "string" || !UUID.test(v.qaDecisionId) || !isIsoInstant(v.releasedAt))) return null;
   if (name === "ship" && (typeof v.trackingRef !== "string" || !FULFILMENT_TRACKING_REF.test(v.trackingRef))) return null;
   return v as unknown as FulfilmentCommandV1;
 }
@@ -136,8 +137,8 @@ export function parseFulfilmentState(value: unknown): FulfilmentStateV1 | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const v = value as Record<string, unknown>;
   if (Object.keys(v).sort().join(",") !== "canceledAt,createdAt,deliveredAt,fulfillmentId,shippedAt,trackingRef") return null;
-  if (typeof v.fulfillmentId !== "string" || !/^[A-Za-z0-9_]{1,128}$/.test(v.fulfillmentId) || !isIso(v.createdAt)) return null;
-  for (const key of ["shippedAt", "deliveredAt", "canceledAt"]) if (v[key] !== null && !isIso(v[key])) return null;
+  if (typeof v.fulfillmentId !== "string" || !/^[A-Za-z0-9_]{1,128}$/.test(v.fulfillmentId) || !isIsoInstant(v.createdAt)) return null;
+  for (const key of ["shippedAt", "deliveredAt", "canceledAt"]) if (v[key] !== null && !isIsoInstant(v[key])) return null;
   if (v.trackingRef !== null && (typeof v.trackingRef !== "string" || !FULFILMENT_TRACKING_REF.test(v.trackingRef))) return null;
   return v as unknown as FulfilmentStateV1;
 }

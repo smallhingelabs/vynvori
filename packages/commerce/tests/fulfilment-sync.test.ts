@@ -8,7 +8,7 @@ import {
   type FulfilmentCommandV1, type FulfilmentKeyRing, type FulfilmentStateV1,
 } from "../src/fulfilment-signature";
 import {
-  fulfilmentMedusaClient, parseFulfilmentUpdate, receiveFulfilmentUpdate, reversalOf, syncOpenReleases, syncRelease,
+  fulfilmentMedusaClient, parseFulfilmentUpdate, receiveFulfilmentUpdate, reversalOf, reverseOrder, syncOpenReleases, syncRelease,
   type FulfilmentAnswer, type FulfilmentStorePort, type SyncDeps, type SyncEvidence, type SyncRelease, type UpdateReceiverDeps,
 } from "../src/fulfilment-sync";
 
@@ -199,38 +199,76 @@ test("Medusa outage after release: nothing moves, nothing is repeated blindly, a
 test("Neon outage after Medusa acted: the pass fails loudly and the next one records the same fact without a second command", async () => {
   const w = world(), once = w.deps.medusa.send.bind(w.deps.medusa);
   const cut: SyncDeps = { ...w.deps, medusa: { async send(command, signal) { const answer = await once(command, signal); if (command.command === "release") w.storeDown = true; return answer; } } };
-  assert.equal((await syncOpenReleases(cut, { pageSize: 10, maxPages: 1, signal: new AbortController().signal })).status, "store_failed");
+  assert.equal((await syncOpenReleases(cut, { pageSize: 10, maxPages: 1, maxConsecutiveFailures: 1, after: null, signal: new AbortController().signal })).status, "store_failed");
   assert.ok(w.fulfilment); assert.equal(w.events.size, 0);
   w.storeDown = false;
-  assert.deepEqual(await syncOpenReleases(w.deps, { pageSize: 10, maxPages: 1, signal: new AbortController().signal }), { status: "completed", seen: 1, outcomes: { synced: 1 } });
+  assert.deepEqual(await syncOpenReleases(w.deps, { pageSize: 10, maxPages: 1, maxConsecutiveFailures: 1, after: null, signal: new AbortController().signal }), { status: "completed", seen: 1, outcomes: { synced: 1 }, next: null });
   assert.equal(w.sent().filter(c => c === "release").length, 1); assert.equal(w.events.size, 1);
 });
 
-test("open releases: pages forward, one refusal does not stop the rest, an outage does, and options have no default", async () => {
-  const w = world(), ids = ["a", "b", "c"].map(() => randomUUID()).sort(), asked: (string | null)[] = [];
+test("open releases: pages forward, one bad release never stops the rest, a run of failures does, and `next` continues where it stopped", async () => {
+  const w = world(), ids = [1, 2, 3, 4].map(() => randomUUID()).sort(), asked: (string | null)[] = [], bad = new Map<string, "typed" | "medusa" | "store">();
   const release = (releaseId: string): SyncRelease => ({ ...w.release, releaseId, shippedTrackingRefs: [], deliveredTrackingRefs: [] });
-  const deps: SyncDeps = { ...w.deps, store: { ...w.deps.store,
-    async openReleases(limit, after) { asked.push(after); return ids.filter(id => after === null || id > after).slice(0, limit).map(release); },
-    async recordEvidence(e) { if (e.releaseId === ids[0]) throw Object.assign(new Error("x"), { name: "FulfilmentError", code: "FULFILMENT_CONFLICT" }); return { created: true, state: "released_to_partner" }; } } };
-  const signal = new AbortController().signal;
-  assert.deepEqual(await syncOpenReleases(deps, { pageSize: 2, maxPages: 5, signal }), { status: "completed", seen: 3, outcomes: { "store_refused:FULFILMENT_CONFLICT": 1, synced: 2 } });
-  assert.deepEqual(asked, [null, ids[1]]);
-  assert.equal((await syncOpenReleases(deps, { pageSize: 1, maxPages: 2, signal })).status, "page_limit");
-  w.medusa = "down";
-  assert.deepEqual(await syncOpenReleases(deps, { pageSize: 2, maxPages: 5, signal }), { status: "medusa_unavailable", seen: 1, outcomes: { medusa_unavailable: 1 } });
-  await assert.rejects(syncOpenReleases(deps, { pageSize: 0, maxPages: 1, signal }), /Invalid sync options/);
+  const deps: SyncDeps = { ...w.deps,
+    medusa: { async send(command, signal) { return bad.get(command.releaseId) === "medusa" ? { kind: "unavailable" } : w.deps.medusa.send(command, signal); } },
+    store: { ...w.deps.store, async release(id) { return release(id); },
+      async openReleases(limit, after) { asked.push(after); return ids.filter(id => after === null || id > after).slice(0, limit).map(release); },
+      async recordEvidence(e) {
+        if (bad.get(e.releaseId) === "typed") throw Object.assign(new Error("x"), { name: "FulfilmentError", code: "FULFILMENT_CONFLICT" });
+        if (bad.get(e.releaseId) === "store") throw new Error("connection terminated");
+        return { created: true, state: "released_to_partner" }; } } };
+  const run = (over: object = {}) => syncOpenReleases(deps, { pageSize: 2, maxPages: 5, maxConsecutiveFailures: 2, after: null, signal: new AbortController().signal, ...over });
+  bad.set(ids[0]!, "typed"); bad.set(ids[1]!, "medusa"); bad.set(ids[3]!, "store");
+  assert.deepEqual(await run(), { status: "completed", seen: 4, outcomes: { "store_refused:FULFILMENT_CONFLICT": 1, medusa_unavailable: 1, synced: 1, store_failed: 1 }, next: null });
+  assert.deepEqual(asked, [null, ids[1], ids[3]]);
+  assert.deepEqual(await run({ maxPages: 1 }), { status: "page_limit", seen: 2, outcomes: { "store_refused:FULFILMENT_CONFLICT": 1, medusa_unavailable: 1 }, next: ids[1] });
+  assert.equal((await run({ after: ids[1] })).seen, 2, "the next call starts after the page limit");
+  bad.set(ids[2]!, "medusa");
+  assert.deepEqual(await run(), { status: "medusa_unavailable", seen: 3, outcomes: { "store_refused:FULFILMENT_CONFLICT": 1, medusa_unavailable: 2 }, next: ids[2] });
+  for (const over of [{ pageSize: 0 }, { maxPages: 0 }, { maxConsecutiveFailures: 0 }]) await assert.rejects(run(over), /Invalid sync options/);
+});
+
+test("a pass that holds an old copy reads the release again before each command: a new hold or a stopped job wins", async () => {
+  for (const [outcome, change] of [["withheld_hold", (w: ReturnType<typeof world>) => { w.release.onHold = true; }], ["withheld_state", (w: ReturnType<typeof world>) => { w.release.state = "production_exception"; }]] as const) {
+    for (const state of ["released_to_partner", "awaiting_dispatch"]) {
+      const w = world({ state });
+      if (state === "awaiting_dispatch") { w.fulfilment = { fulfillmentId: "ful_1", createdAt: "2026-01-03T00:00:00.000Z", shippedAt: null, deliveredAt: null, canceledAt: null, trackingRef: null }; await w.carrier("handed_over"); w.release.state = state; }
+      const old = (await w.deps.store.release(w.release.releaseId))!;
+      change(w);
+      if (outcome === "withheld_state" && state === "awaiting_dispatch") w.deps.store.recordEvidence = async () => ({ created: false, state: "awaiting_dispatch" }); // the job stops between the store's answer and the command
+      assert.equal((await syncRelease(w.deps, old, new AbortController().signal)).outcome, outcome, `${outcome} ${state}`);
+      assert.deepEqual(w.sent(), ["read"]);
+    }
+  }
+});
+
+test("a shipment in Medusa without one tracking number is reported and not stored, so a corrected label still counts", async () => {
+  const w = world({ state: "awaiting_dispatch" });
+  await w.carrier("handed_over");
+  w.fulfilment = { fulfillmentId: "ful_1", createdAt: "2026-01-03T00:00:00.000Z", shippedAt: "2026-01-03T00:00:00.000Z", deliveredAt: null, canceledAt: null, trackingRef: null };
+  assert.deepEqual(await w.pass(), { outcome: "tracking_missing", state: "awaiting_dispatch" });
+  assert.ok(!w.events.has("medusa:shipped:ful_1")); assert.ok(!w.sent().includes("ship"));
+  w.fulfilment = { ...w.fulfilment, trackingRef: TRACKING };
+  assert.equal((await w.pass()).state, "shipped");
+});
+
+test("reverseOrder: asks Medusa again, reverses on what it says, and an unreadable Medusa is an error, never `nothing to do`", async () => {
+  const w = world({ state: "printing" }), signal = new AbortController().signal;
+  assert.equal(await reverseOrder(w.deps, ORDER, signal), null); assert.deepEqual(w.reversals, []);
+  w.payment = "down"; await assert.rejects(reverseOrder(w.deps, ORDER, signal), /unavailable/);
+  w.payment = paid(refund(1)); assert.equal(await reverseOrder(w.deps, ORDER, signal), "PAYMENT_PARTIALLY_REFUNDED"); assert.deepEqual(w.reversals, ["PAYMENT_PARTIALLY_REFUNDED"]);
 });
 
 // ---- the signed inbound door ---------------------------------------------------------------------------------------------------------------
 function door(w = world()) {
   const keyRing = ring();
   const deps: UpdateReceiverDeps = { keyRing, skewSeconds: SKEW, storefrontId: "vynvori", now: () => NOW, sync: w.deps };
-  const update = (over: object = {}) => ({ schemaVersion: "fulfilment-update.v1", eventId: "carrier-event-1", releaseId: w.release.releaseId, source: "carrier", status: "handed_over", trackingRef: TRACKING, occurredAt: "2026-01-04T00:00:00.000Z", ...over });
+  const update = (over: object = {}) => ({ schemaVersion: "commerce.fulfillment_updated.v1", eventId: "carrier-event-1", releaseId: w.release.releaseId, source: "carrier", status: "handed_over", trackingRef: TRACKING, occurredAt: "2026-01-04T00:00:00.000Z", ...over });
   const post = (value: unknown, o: { headers?: Record<string, string | null>; keys?: FulfilmentKeyRing; signedAt?: number; audience?: string; direction?: "command" | "update"; method?: string } = {}) => {
     const body = bytes(value), headers = new Headers({ "content-type": "application/json", [FULFILMENT_SIGNATURE_HEADER]: signFulfilment(o.direction ?? "update", o.audience ?? updateAudience("vynvori"), body, o.keys ?? keyRing, o.signedAt ?? NOW) });
     for (const [name, v] of Object.entries(o.headers ?? {})) if (v === null) headers.delete(name); else headers.set(name, v);
     const method = o.method ?? "POST";
-    return receiveFulfilmentUpdate(deps, new Request("https://web.example.test/api/internal/vynvori/fulfillment-update", { method, headers, ...(method === "POST" ? { body } : {}) })).then(r => r.status);
+    return receiveFulfilmentUpdate(deps, new Request("https://web.example.test/api/internal/commerce/events", { method, headers, ...(method === "POST" ? { body } : {}) })).then(r => r.status);
   };
   return { w, update, post };
 }
@@ -248,7 +286,7 @@ test("receiver: a wrong signature, a replay outside the window, another brand, a
   assert.equal(await post(update(), { headers: { "content-type": "text/plain" } }), 415);
   assert.equal(await post(update({ pad: "x".repeat(5000) })), 413);
   assert.equal(await post(update(), { method: "GET" }), 405);
-  for (const bad of ["{", "[]", update({ extra: 1 }), update({ status: "shipped" }), update({ trackingRef: null }), update({ source: "medusa" }), update({ occurredAt: "yesterday" }), update({ eventId: "short" })]) assert.equal(await post(bad), 400, JSON.stringify(bad));
+  for (const bad of ["{", "[]", update({ extra: 1 }), update({ status: "shipped" }), update({ trackingRef: null }), update({ source: "medusa" }), update({ occurredAt: "yesterday" }), update({ occurredAt: "2026-02-30T00:00:00.000Z" }), update({ eventId: "short" })]) assert.equal(await post(bad), 400, JSON.stringify(bad));
   assert.equal(w.events.size, 0); assert.deepEqual(w.commands, []);
   assert.ok(parseFulfilmentUpdate(update()));
 });
