@@ -354,5 +354,5 @@ if (failure) throw failure;
   await fs.writeFile(path.join(evidence, "facts.json"), JSON.stringify(facts, null, 1));
   console.log(`M5 S12 facts recorded: ${facts.filter(f => f.name.startsWith("m5s12.")).length}`);
   if (m5s12Failure) throw m5s12Failure;
-  assert.equal(facts.filter(f => f.name.startsWith("m5s12.")).length, 10, "every M5 S12 fact ran");
+  assert.equal(facts.filter(f => f.name.startsWith("m5s12.")).length, 11, "every M5 S12 fact ran");
 }

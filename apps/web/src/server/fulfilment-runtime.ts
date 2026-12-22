@@ -57,17 +57,18 @@ export function fulfilmentUpdateHandler(env: Env, setup: CommerceEventsSetup | n
 const REVERSAL_HINTS: ReadonlySet<string> = new Set(["payment.refund.created", "order.canceled"]);
 /**
  * D9 after release: M4's handler cancels the jobs that were not released yet; this then stops the released ones of the same order. It needs
- * no fulfilment key, because it reads Medusa through M4's client. It never changes M4's answer: Medusa's publisher does not retry, so a
- * failure here is logged and the pull pass, which reads every open release again, is the guarantee.
+ * no fulfilment key, because it reads Medusa through M4's client, so it runs wherever M4's receiver is open. It runs even when M4 could
+ * not record the hint, and it never changes M4's answer or error: Medusa's publisher does not retry, so a failure here is logged and the pull pass, which reads every open release again, is the guarantee.
  */
 export function withReleasedJobReversal(setup: Pick<CommerceEventsSetup, "medusa" | "pool">, handle: HintHandler, log: (line: string) => void = line => console.error(line)): HintHandler {
   const store = fulfilmentStore(setup.pool, activeBrand().id);
   return async (event, hint, signal) => {
-    const result = await handle(event, hint, signal);
-    if (REVERSAL_HINTS.has(hint.eventName)) {
-      try { await reverseOrder({ payments: setup.medusa, store }, hint.orderId, signal); }
-      catch { log(JSON.stringify({ event: "fulfilment_reversal_deferred", hintEventId: hint.eventId })); }
+    try { return await handle(event, hint, signal); }
+    finally {
+      if (REVERSAL_HINTS.has(hint.eventName)) {
+        try { await reverseOrder({ payments: setup.medusa, store }, hint.orderId, signal); }
+        catch { log(JSON.stringify({ event: "fulfilment_reversal_deferred", hintEventId: hint.eventId })); }
+      }
     }
-    return result;
   };
 }

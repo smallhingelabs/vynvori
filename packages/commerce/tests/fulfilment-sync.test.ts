@@ -50,7 +50,7 @@ test("key rings: exact shape, no default, and never a key shared with any other 
     { M5_FULFILMENT_UPDATE_KEYS_JSON: undefined }, { M5_FULFILMENT_UPDATE_KEYS_JSON: "{" }, { M5_FULFILMENT_UPDATE_KEYS_JSON: json(randomBytes(31).toString("base64url")) },
     { M5_FULFILMENT_UPDATE_KEYS_JSON: JSON.stringify({ signingKeyId: "k2", keys: { k1: encoded } }) }, { M5_FULFILMENT_UPDATE_KEYS_JSON: JSON.stringify({ signingKeyId: "k1", keys: { k1: encoded }, extra: 1 }) },
     { M5_FULFILMENT_COMMAND_KEYS_JSON: json(encoded) }, { M5_FULFILMENT_COMMAND_KEYS_JSON: "{" }, { M1B_BRIDGE_PROOF_KEYS_JSON: JSON.stringify({ br: key.toString("base64") }) },
-    { M4_EVENT_SIGNING_KEYS_JSON: json(encoded) }, { M4_MEDUSA_SERVICE_PROOF_KEYS_JSON: JSON.stringify({ svc: key.toString("base64") }) },
+    { M4_EVENT_SIGNING_KEYS_JSON: json(encoded) }, { M4_QUOTE_SIGNING_KEYS_JSON: json(encoded) }, { M4_QUOTE_VERIFY_KEYS_JSON: json(encoded) }, { M1B_CREDENTIAL_KEYS_JSON: JSON.stringify({ cr: key.toString("base64") }) }, { M4_MEDUSA_SERVICE_PROOF_KEYS_JSON: JSON.stringify({ svc: key.toString("base64") }) },
   ]) assert.equal(fulfilmentKeyRing(env(over), "update"), undefined, Object.keys(over).join());
   assert.ok(fulfilmentKeyRing(env({ M5_FULFILMENT_COMMAND_KEYS_JSON: json(randomBytes(32).toString("base64url")) }), "update"));
   assert.equal(fulfilmentSkewSeconds({ M5_FULFILMENT_SIGNATURE_SKEW_SECONDS: "60" }), 60);
@@ -250,6 +250,16 @@ test("a shipment in Medusa without one tracking number is reported and not store
   assert.ok(!w.events.has("medusa:shipped:ful_1")); assert.ok(!w.sent().includes("ship"));
   w.fulfilment = { ...w.fulfilment, trackingRef: TRACKING };
   assert.equal((await w.pass()).state, "shipped");
+});
+
+test("a mistyped tracking number in Medusa is reported and never stored, so correcting it finishes the job", async () => {
+  const w = world({ state: "awaiting_dispatch" });
+  await w.carrier("handed_over");
+  w.fulfilment = { fulfillmentId: "ful_1", createdAt: "2026-01-03T00:00:00.000Z", shippedAt: "2026-01-03T00:00:00.000Z", deliveredAt: null, canceledAt: null, trackingRef: "TRK-TYPO" };
+  assert.deepEqual(await w.pass(), { outcome: "tracking_mismatch", state: "awaiting_dispatch" });
+  assert.ok(!w.events.has("medusa:shipped:ful_1"));
+  w.fulfilment = { ...w.fulfilment, trackingRef: TRACKING };
+  assert.deepEqual(await w.pass(), { outcome: "synced", state: "shipped" });
 });
 
 test("reverseOrder: asks Medusa again, reverses on what it says, and an unreadable Medusa is an error, never `nothing to do`", async () => {

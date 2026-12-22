@@ -4,6 +4,9 @@
 // Test-only keys and settings exist in this process only. Every fact it prints is asserted first.
 const assert = require("node:assert/strict");
 const { randomBytes, randomUUID } = require("node:crypto");
+const path = require("node:path");
+const express = require("express");
+const { ApiLoader } = require("@medusajs/framework/http");
 const { asValue } = require("@medusajs/framework/awilix");
 const { ContainerRegistrationKeys, Modules } = require("@medusajs/framework/utils");
 const { seedSyntheticChannel, flows } = require("./fixture.cjs");
@@ -61,6 +64,22 @@ exports.default = async function ({ container }) {
   assert.equal((await send(first, "read", {}, Date.now() - 120000)).status, 404);
   assert.deepEqual(await send(first, "read"), { status: 200, body: { kind: "ok", fulfilment: null } });
   fact("m5s12.route_closed_then_signed_only", { closed: 404, stale: 404, signedRead: 200 });
+
+  // 1b. The same through Medusa's own HTTP stack: the real router, boundary, body parser and middleware file must hand the signed bytes over.
+  const app = express();
+  app.use((req, _res, next) => { req.scope = container.createScope(); next(); });
+  await new ApiLoader({ app, sourceDir: path.join(process.cwd(), "src/api"), container }).load();
+  const server = await new Promise(resolve => { const listening = app.listen(0, "127.0.0.1", () => resolve(listening)); });
+  try {
+    const url = `http://127.0.0.1:${server.address().port}${FULFILMENT_COMMAND_PATH}`;
+    const body = JSON.stringify({ schemaVersion: "fulfilment-command.v1", command: "read", storefrontId: "synthetic-s12", releaseId: first.release, medusaOrderId: first.id, medusaLineItemId: first.line });
+    const sign = text => signFulfilment("command", commandAudience(origin, projectId), Buffer.from(text), ring, Date.now());
+    const post = async (text, signature) => { const r = await fetch(url, { method: "POST", body: text, headers: { connection: "close", "content-type": "application/json", ...(signature ? { [FULFILMENT_SIGNATURE_HEADER]: signature } : {}) }, signal: AbortSignal.timeout(8000) }); return { status: r.status, text: await r.text() }; };
+    const good = await post(body, sign(body)), unsigned = await post(body), reformatted = await post(body.replace(":", ": "), sign(body));
+    assert.deepEqual([good.status, JSON.parse(good.text)], [200, { kind: "ok", fulfilment: null }]);
+    assert.equal(unsigned.status, 404); assert.equal(reformatted.status, 404, "the same JSON in other bytes is not what was signed");
+    fact("m5s12.http_stack_verifies_exact_bytes", { signed: 200, unsigned: 404, otherBytes: 404 });
+  } finally { await new Promise(resolve => server.close(resolve)); }
 
   // 2. Not payable: a captured order without a clear dispute check is refused and nothing is written.
   assert.deepEqual(await release(first), refusal("NOT_PAYABLE"));

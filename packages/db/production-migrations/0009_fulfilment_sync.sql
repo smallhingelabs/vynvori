@@ -17,7 +17,8 @@
 --  - One release has one Medusa fulfilment, for ever. A second fulfilment id is FULFILMENT_CONFLICT.
 --  - A refund (full or partial), a cancel or an open dispute after release moves the job to production_exception (D9). A delivered job is
 --    terminal: it is counted for the caller, never moved. Nothing here refunds, cancels or notifies anyone.
---  - An active hold refuses the staff steps. It does not hide a fact: a parcel that left is still recorded as shipped.
+--  - An active hold refuses the staff steps. It does not hide a fact: evidence is still stored, and once
+--    Medusa and the carrier both report the parcel as gone, the job is recorded as shipped.
 --
 -- WHO WRITES IT (D3). Only the commands below; each insert guard compares current_user with the owner of the named command by exact
 -- signature and fails CLOSED when the command is missing. Update, delete and truncate are refused. Every guard is ENABLE ALWAYS.
@@ -118,8 +119,9 @@ BEGIN
   ELSIF NEW.state = 'shipped' THEN ok := vynvori_production.shipment_reconciled(NEW.id, false);
   ELSE ok := vynvori_production.shipment_reconciled(NEW.id, true);
   END IF;
+  IF NEW.state IN ('printing', 'printed', 'packed', 'awaiting_dispatch') AND vynvori_production.production_job_on_hold(NEW.id) IS NOT FALSE THEN ok := false; END IF;
   IF ok IS NOT TRUE THEN
-    RAISE EXCEPTION 'production_jobs: % needs its recorded evidence', NEW.state USING ERRCODE = 'check_violation';
+    RAISE EXCEPTION 'production_jobs: % needs its recorded evidence and, for a staff step, no active hold', NEW.state USING ERRCODE = 'check_violation';
   END IF;
   RETURN NEW;
 END
@@ -184,7 +186,8 @@ END
 $fn$;
 
 -- The four staff steps. Each needs its evidence (the guard above checks it again), no active hold, and a fulfilment operator or
--- administrator who is not the job's owner. A replay of the state the job is already in returns it unchanged.
+-- administrator who is not the job's owner. A replay of the state the job is already in returns it unchanged, and so does a replay of the
+-- last step after the evidence carried the job further.
 CREATE FUNCTION vynvori_production.advance_production_fulfilment(p_job_id uuid, p_to text, p_actor_user_id uuid, p_actor_role text, p_evidence_ref text) RETURNS text
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE job vynvori_production.production_jobs%ROWTYPE; rel uuid; ok boolean;
@@ -196,7 +199,7 @@ BEGIN
   END IF;
   IF p_to IS NULL OR p_to NOT IN ('printing', 'printed', 'packed', 'awaiting_dispatch') THEN PERFORM vynvori_production.check_code('INPUT_INVALID'); END IF;
   IF p_evidence_ref IS NULL OR p_evidence_ref !~ '^[A-Za-z0-9._:-]{1,160}$' THEN PERFORM vynvori_production.check_code('EVIDENCE_REQUIRED'); END IF;
-  IF job.state = p_to THEN RETURN job.state; END IF;
+  IF job.state = p_to OR (p_to = 'awaiting_dispatch' AND job.state IN ('shipped', 'delivered')) THEN RETURN job.state; END IF;
   IF NOT vynvori_production.plane_e_edge(job.state, p_to) THEN PERFORM vynvori_production.check_code('STATE_CONFLICT'); END IF;
   IF vynvori_production.production_job_on_hold(p_job_id) THEN PERFORM vynvori_production.check_code('ON_HOLD'); END IF;
   SELECT r.id INTO rel FROM vynvori_production.partner_releases r WHERE r.production_job_id = p_job_id;

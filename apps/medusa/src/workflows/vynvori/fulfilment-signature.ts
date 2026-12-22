@@ -13,7 +13,9 @@ export const FULFILMENT_SIGNATURE_HEADER = "x-vynvori-fulfilment-signature";
 const DOMAIN: Readonly<Record<FulfilmentDirection, string>> = { command: "vynvori.fulfilment-command.v1\n", update: "vynvori.fulfilment-update.v1\n" };
 const KEYS_ENV: Readonly<Record<FulfilmentDirection, string>> = { command: "M5_FULFILMENT_COMMAND_KEYS_JSON", update: "M5_FULFILMENT_UPDATE_KEYS_JSON" };
 /** Every other key ring a deployment may hold. A fulfilment key equal to any of their keys is refused. */
-const OTHER_RINGS = ["M1B_BRIDGE_PROOF_KEYS_JSON", "M4_EVENT_SIGNING_KEYS_JSON", "M4_MEDUSA_SERVICE_PROOF_KEYS_JSON"] as const;
+const OTHER_RINGS = [
+  "M1B_BRIDGE_PROOF_KEYS_JSON", "M1B_CREDENTIAL_KEYS_JSON", "M4_EVENT_SIGNING_KEYS_JSON", "M4_MEDUSA_SERVICE_PROOF_KEYS_JSON", "M4_QUOTE_SIGNING_KEYS_JSON", "M4_QUOTE_VERIFY_KEYS_JSON",
+] as const;
 const KEY_ID = /^[A-Za-z0-9_-]{1,64}$/;
 /** Structural ceiling, not a chosen value: one hour. */
 const SKEW_CEILING = 3600;

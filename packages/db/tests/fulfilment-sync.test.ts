@@ -134,6 +134,25 @@ test("PostgreSQL: fulfilment sync, two-source shipping evidence, staff steps and
       return job;
     };
 
+    await t.test("rollback refuses a store without evidence once a command moved a job", async () => {
+      const job = await released();
+      assert.equal((await reverseReleasedJobs(client, { medusaOrderId: (await q("SELECT medusa_order_id FROM vynvori_production.production_jobs WHERE id=$1", [job.job])).rows[0].medusa_order_id, reason: "ORDER_CANCELED", evidenceRef: "evidence-1" })).moved, 1);
+      assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production.shipment_evidence")).rows[0].n, 0);
+      await assert.rejects(q(DOWN()), /refusing rollback: jobs were moved by 0009 commands/);
+    });
+
+    await t.test("a hold stops a staff step for every writer, the owner of the tables included; a replayed last step returns where the job is", async () => {
+      const job = await released(), dispatch = await beginPartnerDispatch(client, { dispatchId: randomUUID(), jobId: job.job });
+      await recordPartnerDispatchOutcome(client, dispatch.dispatchId, { outcome: "accepted", partnerAckRef: "ack-1" });
+      const holdId = randomUUID(), hold = { holdId, target: { scope: "job", jobId: job.job }, reasonCode: "IP_COMPLAINT", evidenceRef: "case-1", ...operator } as const;
+      await placeHold(client, hold);
+      await assert.rejects(q("UPDATE vynvori_production.production_jobs SET state='printing' WHERE id=$1", [job.job]), /no active hold/);
+      await liftHold(client, { holdId, ...operator, reasonCode: "RESOLVED", evidenceRef: "case-1-closed" });
+      assert.equal(await step(job, "printing"), "printing", "the same step goes through once the hold is lifted");
+      const far = await upTo("awaiting_dispatch"); await carrier(far, "handed_over"); await medusa(far, "shipped");
+      assert.equal(await state(far), "shipped"); assert.equal(await step(far, "awaiting_dispatch"), "shipped"); assert.equal(await state(far), "shipped");
+    });
+
     await t.test("staff steps: each needs its own evidence, in order; replay returns the state; owner and other roles are refused", async () => {
       const job = await released();
       await refused(step(job, "printing"), "EVIDENCE_REQUIRED");
@@ -326,7 +345,7 @@ test("PostgreSQL: fulfilment sync, two-source shipping evidence, staff steps and
       try { await refused(carrier(job, "handed_over"), "READ_COMMITTED_REQUIRED"); } finally { await q("ROLLBACK"); }
     });
 
-    await t.test("rollback refuses once evidence rows or moved jobs exist and drops nothing", async () => {
+    await t.test("rollback refuses once evidence rows exist and drops nothing", async () => {
       await assert.rejects(q(DOWN()), /refusing rollback: fulfilment evidence rows exist/);
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production_migrations.applied WHERE file=$1", [FILE])).rows[0].n, 1);
     });

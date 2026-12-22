@@ -47,7 +47,7 @@ export type SyncDeps = Readonly<{
 }>;
 
 export type SyncOutcome = Readonly<{ outcome:
-  | "medusa_unavailable" | "outcome_unknown" | "order_missing" | "reversed" | "withheld_hold" | "withheld_flag" | "withheld_payment" | "withheld_state" | "tracking_ambiguous" | "tracking_missing" | "synced"
+  | "medusa_unavailable" | "outcome_unknown" | "order_missing" | "reversed" | "withheld_hold" | "withheld_flag" | "withheld_payment" | "withheld_state" | "tracking_ambiguous" | "tracking_missing" | "tracking_mismatch" | "synced"
   | `refused:${FulfilmentCommandRefusal}`; state: string }>;
 
 const base = (release: SyncRelease) => ({ schemaVersion: "fulfilment-command.v1" as const, storefrontId: release.storefrontId, releaseId: release.releaseId, medusaOrderId: release.medusaOrderId, medusaLineItemId: release.medusaLineItemId });
@@ -77,9 +77,9 @@ async function recordState(deps: SyncDeps, release: SyncRelease, seen: Fulfilmen
   const facts: [Extract<SyncEvidence, { source: "medusa" }>["status"], string | null][] = [["created", seen.createdAt], ["canceled", seen.canceledAt], ["shipped", seen.shippedAt], ["delivered", seen.deliveredAt]];
   let state = release.state;
   for (const [status, occurredAt] of facts) {
-    // A shipment without exactly one tracking number proves nothing and is not stored: evidence is permanent, and once somebody corrects
-    // the label in Medusa, the next pass stores the corrected fact.
-    if (occurredAt === null || (status === "shipped" && seen.trackingRef === null)) continue;
+    // Evidence is permanent, so a shipment is stored only once its one tracking number is also the carrier's. A missing or mistyped number
+    // is reported by the caller instead, and once somebody corrects the label in Medusa, the next pass stores the corrected fact.
+    if (occurredAt === null || (status === "shipped" && (seen.trackingRef === null || !release.shippedTrackingRefs.includes(seen.trackingRef)))) continue;
     state = (await deps.store.recordEvidence({
       source: "medusa", eventId: `${status}:${seen.fulfillmentId}`, storefrontId: release.storefrontId, releaseId: release.releaseId, status, occurredAt,
       medusaFulfillmentId: seen.fulfillmentId, trackingRef: status === "shipped" ? seen.trackingRef : null,
@@ -123,6 +123,7 @@ export async function syncRelease(deps: SyncDeps, release: SyncRelease, signal: 
   let state = await recordState(deps, release, seen);
   if (seen.canceledAt) return { outcome: "synced", state };
   if (seen.shippedAt && seen.trackingRef === null) return { outcome: "tracking_missing", state };
+  if (seen.shippedAt && release.shippedTrackingRefs.length > 0 && !release.shippedTrackingRefs.includes(seen.trackingRef!)) return { outcome: "tracking_mismatch", state };
 
   // Medusa is told that the parcel left only after staff recorded it as awaiting dispatch AND the carrier has it.
   if (!seen.shippedAt && state === "awaiting_dispatch" && release.shippedTrackingRefs.length > 0) {
