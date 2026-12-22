@@ -7,6 +7,7 @@
     { "file": "0001_production_jobs_intake.sql", "sha256": "088b94a6981d5b9ae0ffa9fba44b88417b3a1a7f38b54460b3c6c97177abcc73" },
     { "file": "0002_print_profile_approvals.sql", "sha256": "7b13232bd4c01c71490b220b2ccd1a78100f4e89ae916bb6e37a983ebd406182" },
     { "file": "0003_render_artifact_manifests.sql", "sha256": "ff38a88cea7967d313a8369a01991d90d4680364a5945f7aa3c57b086496ea5b" },
-    { "file": "0004_production_job_guards.sql", "sha256": "08c0ba3476edc05a4d1dcb7870681f484129fedb0b9a2f3b2462ae91888bd419" }
+    { "file": "0004_production_job_guards.sql", "sha256": "08c0ba3476edc05a4d1dcb7870681f484129fedb0b9a2f3b2462ae91888bd419" },
+    { "file": "0005_partner_access.sql", "sha256": "eeeab432f9e4576661a36dc9bb2abaed1159aebd774aa3a2bf97cc759922cc0a" }
   ]
 }
