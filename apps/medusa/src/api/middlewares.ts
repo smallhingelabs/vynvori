@@ -57,6 +57,8 @@ export function releaseMarkerWriteGuard(req: MedusaRequest, res: MedusaResponse,
 export default defineMiddlewares({ routes: [{ matcher: "/*", middlewares: [foundationBoundary] },
   { matcher: "/admin/*", middlewares: [releaseMarkerWriteGuard] },
   { matcher: "/store/vynvori/*", method: "POST", bodyParser: { sizeLimit: "160kb" }, middlewares: [] },
+  // M5 S12: the fulfilment command is signed over its exact bytes, so the route needs the raw body.
+  { matcher: "/vynvori/internal/fulfilment/command", method: "POST", bodyParser: { sizeLimit: "4kb", preserveRawBody: true }, middlewares: [] },
   { matcher: "/auth/customer/tcm/provision", method: "POST", bodyParser: { sizeLimit: "2kb" }, middlewares: [validateAndTransformBody(ProvisionSchema)] },
   { matcher: "/auth/customer/tcm/exchange", method: "POST", bodyParser: { sizeLimit: "2kb" }, middlewares: [validateAndTransformBody(ExchangeSchema)] },
   { matcher: "/auth/customer/tcm/owned", method: "POST", bodyParser: { sizeLimit: "2kb" }, middlewares: [validateAndTransformBody(OwnedSchema)] }] });

@@ -22,6 +22,8 @@ const noLiterals = (sql: string) => sql.replace(/'(?:[^']|'')*'/g, "''");
 const FILE = "0005_partner_access.sql";
 const UP = () => read(`../production-migrations/${FILE}`);
 const DOWN = () => read("../production-migrations/rollback/0005_partner_access.down.sql");
+const DOWN_0009 = () => read("../production-migrations/rollback/0009_fulfilment_sync.down.sql"); // M5 S12: above 0005, goes down first
+
 const NEW_TABLES = ["partner_dispatches", "partner_dispatch_outcomes", "partner_dispatch_resolutions", "partner_access_grants", "partner_access_redemptions", "partner_evidence"];
 const COMMANDS = ["partner_grant_usable", "begin_partner_dispatch", "record_partner_dispatch_outcome", "resolve_partner_dispatch", "issue_partner_access_grant",
   "validate_partner_access_grant", "consume_partner_artifact_grant", "record_partner_evidence", "partner_release_acknowledged", "partner_dispatch_sendable"];
@@ -91,6 +93,7 @@ test("PostgreSQL: partner dispatch, reconciliation, scoped grants and evidence (
     await t.test("rollback: up, down, up on an empty store; journal row removed", async () => {
       const tables = async () => Number((await q(`SELECT count(*) AS n FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='vynvori_production' AND c.relname = ANY($1)`, [NEW_TABLES])).rows[0].n);
       assert.equal(await tables(), NEW_TABLES.length);
+      await q(DOWN_0009());
       await q(DOWN());
       assert.equal(await tables(), 0);
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production_migrations.applied WHERE file=$1", [FILE])).rows[0].n, 0);
