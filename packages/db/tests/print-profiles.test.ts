@@ -17,8 +17,8 @@ const COMPOSITION_UP = () => read("../composition-migrations/0006_print_profile_
 const COMPOSITION_DOWN = () => read("../composition-migrations/rollback/0006_print_profile_approval_refs.down.sql");
 const PRODUCTION_UP = () => read("../production-migrations/0002_print_profile_approvals.sql");
 const PRODUCTION_DOWN = () => read("../production-migrations/rollback/0002_print_profile_approvals.down.sql");
-// 0003 (M5 S5), 0004 (M5 S6), 0005 (M5 S11) and 0006 (M5 S13) sit above 0002 and refuse its rollback until they are down, so they go down first (newest first).
-const PRODUCTION_DOWN_ABOVE = () => [read("../production-migrations/rollback/0006_shipping_rate_tables_batches.down.sql"), read("../production-migrations/rollback/0005_partner_access.down.sql"), read("../production-migrations/rollback/0004_production_job_guards.down.sql"), read("../production-migrations/rollback/0003_render_artifact_manifests.down.sql")];
+// 0003 (M5 S5), 0004 (M5 S6), 0005 (M5 S11) 0006 (M5 S13) and 0008 (M5 S8) sit above 0002 and refuse its rollback until they are down, so they go down first (newest first).
+const PRODUCTION_DOWN_ABOVE = () => [read("../production-migrations/rollback/0008_staff_assertion_nonces.down.sql"), read("../production-migrations/rollback/0006_shipping_rate_tables_batches.down.sql"), read("../production-migrations/rollback/0005_partner_access.down.sql"), read("../production-migrations/rollback/0004_production_job_guards.down.sql"), read("../production-migrations/rollback/0003_render_artifact_manifests.down.sql")];
 const RECORD_FN = "vynvori_production.record_print_profile_approval";
 const RECORD_SIG = RECORD_FN + "(text,text,text,text,text,text,text,uuid,text)";
 
@@ -339,7 +339,7 @@ test("on a database with no approved profile, rollbacks restore the 0001 CHECKs 
     await q(COMPOSITION_UP());
     await q("INSERT INTO vynvori_composition_migrations.applied(file, sha256) VALUES($1,$2)", [last.file, last.sha256]);
     const database = productionDatabaseFor("profiles");
-    assert.equal((await applyProductionMigrations(client, { database, role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 5, "production 0002, 0003, 0004, 0005 and 0006 re-apply");
+    assert.equal((await applyProductionMigrations(client, { database, role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 6, "production 0002, 0003, 0004, 0005, 0006 and 0008 re-apply");
     assert.deepEqual(await listing(), before, "up, down, up leaves the same checks as the first up");
   } finally {
     await client.end();

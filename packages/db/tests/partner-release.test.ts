@@ -22,6 +22,8 @@ const noLiterals = (sql: string) => sql.replace(/'(?:[^']|'')*'/g, "''");
 const FILE = "0005_partner_access.sql";
 const UP = () => read(`../production-migrations/${FILE}`);
 const DOWN = () => read("../production-migrations/rollback/0005_partner_access.down.sql");
+// 0008 (M5 S8) sits above 0005 and goes down before it; it re-applies with it.
+const DOWN_0008 = () => read("../production-migrations/rollback/0008_staff_assertion_nonces.down.sql");
 const NEW_TABLES = ["partner_dispatches", "partner_dispatch_outcomes", "partner_dispatch_resolutions", "partner_access_grants", "partner_access_redemptions", "partner_evidence"];
 const COMMANDS = ["partner_grant_usable", "begin_partner_dispatch", "record_partner_dispatch_outcome", "resolve_partner_dispatch", "issue_partner_access_grant",
   "validate_partner_access_grant", "consume_partner_artifact_grant", "record_partner_evidence", "partner_release_acknowledged", "partner_dispatch_sendable"];
@@ -91,11 +93,12 @@ test("PostgreSQL: partner dispatch, reconciliation, scoped grants and evidence (
     await t.test("rollback: up, down, up on an empty store; journal row removed", async () => {
       const tables = async () => Number((await q(`SELECT count(*) AS n FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='vynvori_production' AND c.relname = ANY($1)`, [NEW_TABLES])).rows[0].n);
       assert.equal(await tables(), NEW_TABLES.length);
+      await q(DOWN_0008()); // M5 S8 (0008) sits above 0006 and goes down first
       await q(read("../production-migrations/rollback/0006_shipping_rate_tables_batches.down.sql")); // M5 S13 (0006) sits above 0005 and goes down first
       await q(DOWN());
       assert.equal(await tables(), 0);
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production_migrations.applied WHERE file=$1", [FILE])).rows[0].n, 0);
-      assert.equal((await applyProductionMigrations(client, { database: productionDatabaseFor("partner"), role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 2, "0005 and 0006 re-apply");
+      assert.equal((await applyProductionMigrations(client, { database: productionDatabaseFor("partner"), role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 3, "0005, 0006 and 0008 re-apply");
       assert.equal(await tables(), NEW_TABLES.length);
     });
 
@@ -346,6 +349,7 @@ test("PostgreSQL: partner dispatch, reconciliation, scoped grants and evidence (
     });
 
     await t.test("rollback refuses once dispatch, grant or evidence rows exist", async () => {
+      await q(DOWN_0008()); // M5 S8: no nonce here, so 0008 goes down and 0005's own refusal is reachable
       await q(read("../production-migrations/rollback/0006_shipping_rate_tables_batches.down.sql")); // M5 S13: 0006 holds no row here and goes down first
       await assert.rejects(q(DOWN()), /refusing rollback: partner dispatch, grant or evidence rows exist/);
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production_migrations.applied WHERE file=$1", [FILE])).rows[0].n, 1);

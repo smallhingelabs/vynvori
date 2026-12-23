@@ -128,7 +128,11 @@ test("pure: nothing under apps/ or packages/commerce imports the quarantine modu
       if (!/\.(ts|tsx|mjs|js)$/.test(name) || /\.test\.|[\\/]tests[\\/]/.test(path)) continue;
       const text = readFileSync(path, "utf8");
       // Only the one reviewed runtime (SA10, support-runtime.ts) may import the support modules, quarantine included; no other app or commerce file may.
-      if (!/[\\/]apps[\\/]web[\\/]src[\\/]server[\\/]support-runtime\.ts$/.test(path) && /support-quarantine|@vynvori\/db\/support/.test(text)) offenders.push(path);
+      if (!/[\\/]apps[\\/]web[\\/]src[\\/]server[\\/]support-runtime\.ts$/.test(path) && /support-quarantine|@vynvori\/db\/support/.test(text)) {
+        // M5 S8: the staff QA composition root may import the staff and rate modules, never quarantine.
+        if (/[\\/]apps[\\/]web[\\/]src[\\/]server[\\/]production-staff-runtime\.ts$/.test(path) && !/support-quarantine/.test(text)) continue;
+        offenders.push(path);
+      }
     }
   };
   for (const root of [here("../../../apps"), here("../../commerce/src")]) walk(root);

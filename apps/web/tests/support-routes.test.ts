@@ -349,9 +349,9 @@ test("route files: exactly the five customer and fifteen staff route files, each
   }
 });
 
-test("import boundary: only support-runtime.ts imports @vynvori/db/support*, the handler module imports no database or provider module and has no retry or outbound call; the key names are documented", () => {
+test("import boundary: only support-runtime.ts and production-staff-runtime.ts import @vynvori/db/support*, the handler module imports no database or provider module and has no retry or outbound call; the key names are documented", () => {
   const offenders = walk(webSrc).filter(file => /\.(ts|tsx)$/.test(file) && /@vynvori\/db\/support/.test(readFileSync(file, "utf8"))).map(file => relative(webSrc, file));
-  assert.deepEqual(offenders, ["server/support-runtime.ts"]);
+  assert.deepEqual(offenders.sort(), ["server/production-staff-runtime.ts", "server/support-runtime.ts"]); // M5 S8: the staff QA composition root uses the SA2 staff directory and SA10 rate store
   const handler = readFileSync(new URL("../src/support/support-http.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   assert.doesNotMatch(handler, /@vynvori\/db|from "pg"|process\.env|\bfetch\(|setInterval|setImmediate|\bretry\b|new Date\(|Date\.now/);
   assert.equal((handler.match(/setTimeout\(/g) ?? []).length, 1, "the one body-read deadline");

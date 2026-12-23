@@ -38,6 +38,8 @@ export const FLAG_KEYS = [
   "payments.ctokens_purchase",
   // M8a SA10 (ADR-0027 D11): the closed support routes (customer cases now, staff routes next). Appended; closed, with no approved scope.
   "support.routes",
+  // M5 S8 (ADR-0031 D11, S8 addendum; Root grant 2026-12-20): the closed staff QA API. Appended; closed, with no approved scope.
+  "production.qa_routes",
 ] as const;
 export type FlagKey = (typeof FLAG_KEYS)[number];
 export type RegisteredFlag = FlagDefinition<FlagKey>;
@@ -178,6 +180,15 @@ const definitions: Record<FlagKey, RegisteredFlag> = {
     description: "Support case routes (customer, later staff) under /api/v1/support. Needs the staging identity canary and the M8A_LIMIT_* values; never open in production.",
     brands: [], deployments: [], requires: { flags: ["identity.central_sso"], config: [] },
     evidence: ["ACC-22"], reviewBy: REVIEW_BY,
+  },
+  // M5 S8 (Root grant 2026-12-20 11:42Z). The staff QA API under /api/v1/production (queue, review, proof, QA decisions, holds, release command).
+  // No brand or deployment is approved, so it cannot open anywhere. The routes also need every M5_QA_* value, the staff assertion keys and the
+  // production database; a release still passes every check of production.print_release in the database.
+  "production.qa_routes": {
+    kind: "launch-gate", risk: "rights", owner: "M5",
+    description: "Staff QA API routes (service-to-service from the Medusa Admin extension) under /api/v1/production. Needs the staging identity canary, the M5_QA_* values and the staff assertion keys; never open in production.",
+    brands: [], deployments: [], requires: { flags: ["identity.central_sso"], config: [] },
+    evidence: ["ACC-17"], reviewBy: REVIEW_BY,
   },
 };
 
