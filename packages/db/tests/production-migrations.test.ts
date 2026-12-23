@@ -17,27 +17,29 @@ const DOWN_0002 = () => readFileSync(join(planDir, "rollback/0002_print_profile_
 const DOWN_0003 = () => readFileSync(join(planDir, "rollback/0003_render_artifact_manifests.down.sql"), "utf8"); // M5 S5: above 0002
 const DOWN_0004 = () => readFileSync(join(planDir, "rollback/0004_production_job_guards.down.sql"), "utf8"); // M5 S6: above 0003
 const DOWN_0005 = () => readFileSync(join(planDir, "rollback/0005_partner_access.down.sql"), "utf8"); // M5 S11: above 0004
+const DOWN_0006 = () => readFileSync(join(planDir, "rollback/0006_shipping_rate_tables_batches.down.sql"), "utf8"); // M5 S13: above 0005
 const DOWN_0008 = () => readFileSync(join(planDir, "rollback/0008_staff_assertion_nonces.down.sql"), "utf8"); // M5 S8: the newest, goes down first
 /** Rolls back every migration above 0001, newest first (each refuses while a later one is applied). */
-const downAbove0001 = async (q: (sql: string) => Promise<unknown>) => { await q(DOWN_0008()); await q(DOWN_0005()); await q(DOWN_0004()); await q(DOWN_0003()); await q(DOWN_0002()); };
+const downAbove0001 = async (q: (sql: string) => Promise<unknown>) => { await q(DOWN_0008()); await q(DOWN_0006()); await q(DOWN_0005()); await q(DOWN_0004()); await q(DOWN_0003()); await q(DOWN_0002()); };
 const strip = (sql: string) => sql.replace(/--.*$/gm, "");
 
 // Golden digests: ANY change to plan.json or the pinned SQL forces a visible edit here.
-const GOLDEN_PLAN_JSON_SHA256 = "36ac3e9170bf1b0821845d556586edef8288574ee9c780fa9a819dc1bd76235c";
+const GOLDEN_PLAN_JSON_SHA256 = "c82c0f87dffb917350859d4ca6ca0cafa922fc58223f8612a65846d8dc845553";
 const GOLDEN_0001_SQL_SHA256 = "088b94a6981d5b9ae0ffa9fba44b88417b3a1a7f38b54460b3c6c97177abcc73";
 const GOLDEN_0002_SQL_SHA256 = "7b13232bd4c01c71490b220b2ccd1a78100f4e89ae916bb6e37a983ebd406182"; // M5 S2
 const GOLDEN_0003_SQL_SHA256 = "ff38a88cea7967d313a8369a01991d90d4680364a5945f7aa3c57b086496ea5b"; // M5 S5
 const GOLDEN_0004_SQL_SHA256 = "08c0ba3476edc05a4d1dcb7870681f484129fedb0b9a2f3b2462ae91888bd419"; // M5 S6
 const GOLDEN_0005_SQL_SHA256 = "eeeab432f9e4576661a36dc9bb2abaed1159aebd774aa3a2bf97cc759922cc0a"; // M5 S11
+const GOLDEN_0006_SQL_SHA256 = "4cab8abf6c4baa513c3c5ebc66bda83743c87e8bc8732d082b9f685ba6eb6a54"; // M5 S13
 const GOLDEN_0008_SQL_SHA256 = "696eb373b2ee7115e656b2d64e9a5c8c9b27c3650bb8ffd823c8e34c9bc5e81b"; // M5 S8
 const INTAKE_FN = "vynvori_production.intake_production_job";
 const STATES = ["pending_asset_verification", "cancelled_before_release", "production_exception"]; // 0001 as written
 // M5 S6 (0004) widened the state CHECK to the fifteen Plane E states, additively.
 const STATES_AFTER_0004 = ["pending_asset_verification", "preflight_pending", "preflight_blocked", "awaiting_human_qa", "needs_customer_reapproval", "approved_for_print", "released_to_partner", "printing", "printed", "packed", "awaiting_dispatch", "shipped", "delivered", "cancelled_before_release", "production_exception"];
 
-test("production plan loads, pins the reviewed SQL, requires identity + composition and lists 0001 to 0005", () => {
+test("production plan loads, pins the reviewed SQL, requires identity + composition and lists 0001 to 0006", () => {
   const plan = productionMigrationPlan();
-  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_production_jobs_intake.sql", "0002_print_profile_approvals.sql", "0003_render_artifact_manifests.sql", "0004_production_job_guards.sql", "0005_partner_access.sql", "0008_staff_assertion_nonces.sql"]);
+  assert.deepEqual(plan.migrations.map(m => m.file), ["0001_production_jobs_intake.sql", "0002_print_profile_approvals.sql", "0003_render_artifact_manifests.sql", "0004_production_job_guards.sql", "0005_partner_access.sql", "0006_shipping_rate_tables_batches.sql", "0008_staff_assertion_nonces.sql"]);
   assert.equal(sha(join(planDir, "plan.json")), GOLDEN_PLAN_JSON_SHA256);
   assert.equal(plan.digest, GOLDEN_PLAN_JSON_SHA256);
   assert.equal(sha(join(planDir, "0001_production_jobs_intake.sql")), GOLDEN_0001_SQL_SHA256);
@@ -50,8 +52,10 @@ test("production plan loads, pins the reviewed SQL, requires identity + composit
   assert.equal(plan.migrations[3]!.sha256, GOLDEN_0004_SQL_SHA256);
   assert.equal(sha(join(planDir, "0005_partner_access.sql")), GOLDEN_0005_SQL_SHA256);
   assert.equal(plan.migrations[4]!.sha256, GOLDEN_0005_SQL_SHA256);
+  assert.equal(sha(join(planDir, "0006_shipping_rate_tables_batches.sql")), GOLDEN_0006_SQL_SHA256);
+  assert.equal(plan.migrations[5]!.sha256, GOLDEN_0006_SQL_SHA256);
   assert.equal(sha(join(planDir, "0008_staff_assertion_nonces.sql")), GOLDEN_0008_SQL_SHA256);
-  assert.equal(plan.migrations[5]!.sha256, GOLDEN_0008_SQL_SHA256);
+  assert.equal(plan.migrations[6]!.sha256, GOLDEN_0008_SQL_SHA256);
   const raw = JSON.parse(readFileSync(join(planDir, "plan.json"), "utf8")) as { requires: string[]; journalSchema: string };
   assert.deepEqual(raw.requires, ["vynvori_identity", "vynvori_composition"]);
   assert.equal(raw.journalSchema, "vynvori_production_migrations");
@@ -118,7 +122,7 @@ test("production journal and the job guards in disposable PostgreSQL", { skip: c
       assert.equal(await exists("vynvori_production"), false); assert.equal(await exists("vynvori_production_migrations"), false);
     });
     await t.test("apply once, replay nothing, tampering is drift; up-down-up", async () => {
-      assert.deepEqual(await apply(), { applied: 6, total: 6, planSha256: productionMigrationPlan().digest });
+      assert.deepEqual(await apply(), { applied: 7, total: 7, planSha256: productionMigrationPlan().digest });
       assert.equal((await apply()).applied, 0);
       await q("UPDATE vynvori_production_migrations.applied SET sha256=$1", ["0".repeat(64)]);
       await assert.rejects(apply(), code("HISTORY_OR_SCHEMA_DRIFT"));
@@ -127,12 +131,13 @@ test("production journal and the job guards in disposable PostgreSQL", { skip: c
       await q("UPDATE vynvori_production_migrations.applied SET sha256=$1 WHERE file='0003_render_artifact_manifests.sql'", [GOLDEN_0003_SQL_SHA256]);
       await q("UPDATE vynvori_production_migrations.applied SET sha256=$1 WHERE file='0004_production_job_guards.sql'", [GOLDEN_0004_SQL_SHA256]);
       await q("UPDATE vynvori_production_migrations.applied SET sha256=$1 WHERE file='0005_partner_access.sql'", [GOLDEN_0005_SQL_SHA256]);
+      await q("UPDATE vynvori_production_migrations.applied SET sha256=$1 WHERE file='0006_shipping_rate_tables_batches.sql'", [GOLDEN_0006_SQL_SHA256]);
       await q("UPDATE vynvori_production_migrations.applied SET sha256=$1 WHERE file='0008_staff_assertion_nonces.sql'", [GOLDEN_0008_SQL_SHA256]);
       await downAbove0001(q);
       await q(DOWN());
       assert.equal(await exists("vynvori_production"), false); assert.equal(await exists("vynvori_production_migrations"), false);
       assert.ok(await exists("vynvori_composition") && await exists("vynvori_identity"), "prerequisites untouched");
-      assert.equal((await apply()).applied, 6);
+      assert.equal((await apply()).applied, 7);
     });
 
     const seed = await seedFrozenVersion(client);
@@ -205,12 +210,13 @@ test("production journal and the job guards in disposable PostgreSQL", { skip: c
     });
 
     await t.test("rollback refuses while a later migration or any job exists and drops nothing", async () => {
-      await q("INSERT INTO vynvori_production_migrations.applied(file,sha256) VALUES('0006_later.sql',$1)", ["1".repeat(64)]);
+      await q("INSERT INTO vynvori_production_migrations.applied(file,sha256) VALUES('0007_later.sql',$1)", ["1".repeat(64)]);
       await assert.rejects(q(DOWN()), /later production migration/);
-      await q("DELETE FROM vynvori_production_migrations.applied WHERE file='0006_later.sql'");
+      await q("DELETE FROM vynvori_production_migrations.applied WHERE file='0007_later.sql'");
       // M5 S6 (0004): the cancellation history above now carries 0004 columns, so 0004 itself refuses to go down while any job exists, and 0001
       // cannot be reached from here. The "production jobs exist" refusal of 0001 itself is pinned by the static rollback-text test above.
       await q(DOWN_0008()); // M5 S8: 0008 holds no nonce here and goes down first so 0004's own refusal is reachable
+      await q(DOWN_0006()); // M5 S13: 0006 holds no row here and sits above 0004, so it goes down first
       await q(DOWN_0005()); // M5 S11: 0005 holds no partner rows here, so it goes down first and 0004's own refusal is what is tested
       await assert.rejects(q(DOWN_0004()), /uses a 0004 state or column/);
       await assert.rejects(q(DOWN()), /later production migration/);

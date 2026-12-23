@@ -104,6 +104,7 @@ test("PostgreSQL: job store, Plane E guards, QA decisions, holds and the release
       const tables = async () => Number((await q(`SELECT count(*) AS n FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='vynvori_production' AND c.relname = ANY($1)`, [NEW_TABLES])).rows[0].n);
       assert.equal(await tables(), NEW_TABLES.length);
       await q(DOWN_0008());
+      await q(read("../production-migrations/rollback/0006_shipping_rate_tables_batches.down.sql")); // M5 S13 (0006) sits above 0004 and goes down first
       await q(DOWN_0005());
       await q(DOWN());
       assert.equal(await tables(), 0);
@@ -111,7 +112,7 @@ test("PostgreSQL: job store, Plane E guards, QA decisions, holds and the release
       const def = String((await q("SELECT pg_get_functiondef('vynvori_production.cancel_production_jobs_before_release(text,text)'::regprocedure) AS d")).rows[0].d);
       assert.doesNotMatch(def, /apply_production_transition/);
       assert.deepEqual((await q("SELECT DISTINCT tgenabled FROM pg_trigger WHERE tgrelid='vynvori_production.production_jobs'::regclass AND NOT tgisinternal")).rows.map(r => r.tgenabled), ["O"]);
-      assert.equal((await applyProductionMigrations(client, { database: productionDatabaseFor("jobs"), role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 3, "0004, 0005 and 0008 re-apply");
+      assert.equal((await applyProductionMigrations(client, { database: productionDatabaseFor("jobs"), role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 4, "0004, 0005, 0006 and 0008 re-apply");
       assert.equal(await tables(), NEW_TABLES.length);
     });
 
@@ -374,6 +375,7 @@ test("PostgreSQL: job store, Plane E guards, QA decisions, holds and the release
 
     await t.test("rollback refuses once QA, hold or release evidence exists", async () => {
       await q(DOWN_0008()); // M5 S8: no nonce in this store, so 0008 goes down and 0004's own refusal is reachable
+      await q(read("../production-migrations/rollback/0006_shipping_rate_tables_batches.down.sql")); // M5 S13: 0006 holds no row here and goes down first
       await q(DOWN_0005()); // M5 S11: 0005 holds no partner rows here; it goes down first so 0004's own refusal is what is tested
       await assert.rejects(q(DOWN()), /refusing rollback: production QA, hold or release evidence exists/);
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production_migrations.applied WHERE file=$1", [FILE])).rows[0].n, 1);

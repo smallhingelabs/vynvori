@@ -11,7 +11,7 @@ export { seedFrozenVersion } from "./commerce-fixture";
  * (`PRODUCTION_TEST_DATABASE`, M4 S8's file), so M5 databases are `vynvori_m4_m5_<name>_test`: the `m5_` infix keeps them apart from
  * M4's `vynvori_m4_<name>_test` databases. Each M5 DB test file owns exactly one name below and appends its name to the list.
  */
-export const PRODUCTION_TEST_NAMES = ["fixture", "profiles", "manifests", "jobs", "jobs_race", "partner", "staff"] as const; // "staff": M5 S8
+export const PRODUCTION_TEST_NAMES = ["fixture", "profiles", "manifests", "jobs", "jobs_race", "partner", "shipping_tables", "shipping_batches", "staff"] as const; // "staff": M5 S8
 export type ProductionTestName = (typeof PRODUCTION_TEST_NAMES)[number];
 export const productionDatabaseFor = (name: ProductionTestName) => `vynvori_m4_m5_${name}_test`;
 
