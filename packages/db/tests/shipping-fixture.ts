@@ -36,10 +36,10 @@ export async function approvedTable(db: Query, people: People, storefront: strin
 
 /** The test seam (see `shippableJob`): one guarded-off UPDATE of a job's state on the disposable synthetic database. */
 export async function setJobState(db: Query, job: string, state: string) {
-  await db.query("ALTER TABLE vynvori_production.production_jobs DISABLE TRIGGER production_jobs_update");
+  await db.query("ALTER TABLE vynvori_production.production_jobs DISABLE TRIGGER production_jobs_update, DISABLE TRIGGER production_jobs_update_fulfilment");
   try {
     await db.query("UPDATE vynvori_production.production_jobs SET state = $2, state_reason = $3 WHERE id = $1", [job, state, state === "production_exception" ? "SYNTHETIC_EXCEPTION" : null]);
-  } finally { await db.query("ALTER TABLE vynvori_production.production_jobs ENABLE ALWAYS TRIGGER production_jobs_update"); }
+  } finally { await db.query("ALTER TABLE vynvori_production.production_jobs ENABLE ALWAYS TRIGGER production_jobs_update, ENABLE ALWAYS TRIGGER production_jobs_update_fulfilment"); }
 }
 
 let orderCounter = 0;

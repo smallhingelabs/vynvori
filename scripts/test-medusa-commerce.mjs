@@ -343,3 +343,16 @@ if (failure) throw failure;
   if (acceptanceFailure) throw acceptanceFailure;
   assert.ok(facts.filter(f => f.name.startsWith("pay8.")).length >= 9, "every payments acceptance fact ran");
 }
+
+// 14. M5 S12 (ADR-0031 S12 addendum). Append-only section granted by Root on 2026-12-22. The fulfilment sync's Medusa side in-process on
+//     the same disposable database: signed release, ship and deliver commands through Medusa's own workflows, the order lock, the undo of
+//     a failed fulfilment and the refund case. Its own synthetic channel and region (country cr); every fact is asserted.
+{
+  let m5s12Failure;
+  try { await exec("p14-m5-s12-fulfilment.cjs"); } catch (error) { m5s12Failure = error; }
+  await fs.writeFile(path.join(evidence, "runtime.log"), log);
+  await fs.writeFile(path.join(evidence, "facts.json"), JSON.stringify(facts, null, 1));
+  console.log(`M5 S12 facts recorded: ${facts.filter(f => f.name.startsWith("m5s12.")).length}`);
+  if (m5s12Failure) throw m5s12Failure;
+  assert.equal(facts.filter(f => f.name.startsWith("m5s12.")).length, 11, "every M5 S12 fact ran");
+}

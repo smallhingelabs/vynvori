@@ -17,6 +17,7 @@ const noLiterals = (sql: string) => sql.replace(/'(?:[^']|'')*'/g, "''");
 const FILE = "0006_shipping_rate_tables_batches.sql";
 const UP = () => read(`../production-migrations/${FILE}`);
 const DOWN = () => read("../production-migrations/rollback/0006_shipping_rate_tables_batches.down.sql");
+const DOWN_0009 = () => read("../production-migrations/rollback/0009_fulfilment_sync.down.sql"); // M5 S12: above 0006, goes down first
 const NEW_TABLES = ["shipping_rate_tables", "shipping_rate_table_events", "shipping_batches", "shipping_batch_lines", "shipping_batch_line_events"];
 const COMMANDS = ["create_shipping_rate_table", "approve_shipping_rate_table", "revoke_shipping_rate_table", "open_shipping_batch", "attach_shipping_batch_line",
   "detach_shipping_batch_line", "settle_shipping_batch", "record_shipping_tracking", "record_shipping_customer_decision"];
@@ -61,11 +62,12 @@ test("PostgreSQL: shipping rate tables (production 0006)", { skip }, async t => 
     await t.test("rollback: up, down, up on an empty store; journal row removed; refuses once a table exists", async () => {
       const tables = async () => Number((await q("SELECT count(*) AS n FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='vynvori_production' AND c.relname = ANY($1)", [NEW_TABLES])).rows[0].n);
       assert.equal(await tables(), NEW_TABLES.length);
+      await q(DOWN_0009());
       await q(DOWN());
       assert.equal(await tables(), 0);
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production_migrations.applied WHERE file=$1", [FILE])).rows[0].n, 0);
       assert.equal((await q("SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='vynvori_production' AND p.proname LIKE '%shipping%'")).rows[0].n, 0);
-      assert.equal((await applyProductionMigrations(client, { database: productionDatabaseFor("shipping_tables"), role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 1);
+      assert.equal((await applyProductionMigrations(client, { database: productionDatabaseFor("shipping_tables"), role: "synthetic", planSha256: productionMigrationPlan().digest })).applied, 2, "0006 and 0009 re-apply");
       assert.equal(await tables(), NEW_TABLES.length);
     });
 
@@ -217,7 +219,8 @@ test("PostgreSQL: shipping rate tables (production 0006)", { skip }, async t => 
     });
 
     await t.test("rollback refuses while any rate table exists", async () => {
-      await assert.rejects(q(DOWN()), /refus/i);
+      await q(DOWN_0009()); // M5 S12: 0009 holds no row here; it goes down first so 0006's own refusal is what is tested
+      await assert.rejects(q(DOWN()), /refusing rollback: shipping rate tables or batches exist/);
       assert.equal((await q("SELECT count(*)::int AS n FROM vynvori_production_migrations.applied WHERE file=$1", [FILE])).rows[0].n, 1);
     });
   } finally {

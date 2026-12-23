@@ -3,6 +3,7 @@ import { assertEventKeyRing, type EventKeyRing } from "@vynvori/commerce/commerc
 import { receiveCommerceEvent, type ReceiverConfig } from "@vynvori/commerce/commerce-events-http";
 import type { IngestConfig, IntakeStorePort, ReversalDeps, ReversalStorePort } from "@vynvori/commerce/commerce-ingest";
 import { hintDispatcher, type ReconcileDeps, type ReconcileStorePort } from "@vynvori/commerce/commerce-reconcile";
+import { FULFILMENT_SIGNATURE_HEADER } from "@vynvori/commerce/fulfilment-signature";
 import { serviceMedusaClient, type PrivateServiceIdentity, type ServiceMedusaClient } from "@vynvori/commerce/identity";
 import {
   advanceReconcileCursor, claimReconcileCursor, eventsToRecheck, getQuoteForOwner, ownerForMedusaCustomer, recordParked, recordQuarantine,
@@ -12,6 +13,7 @@ import { defaultFlagDeps, type FlagDeps } from "@vynvori/shared/flags";
 import { activeBrand } from "../brands";
 import { getIdentityRuntime } from "./auth-runtime";
 import { commerceGateOpen, parseQuoteKeyRing } from "./commerce-runtime";
+import { fulfilmentUpdateHandler, withReleasedJobReversal } from "./fulfilment-runtime";
 import { identitySettings } from "./identity-settings";
 import { privateMedusaSettings } from "./medusa-settings";
 
@@ -153,19 +155,30 @@ export function reconcileDeps(setup: CommerceEventsSetup): ReconcileDeps {
 }
 
 const absent = () => new Response('{"code":"NOT_FOUND"}', { status: 404, headers: { "content-type": "application/json", "cache-control": "no-store" } });
-let current: { handle: (request: Request) => Promise<Response> } | undefined;
+type Handle = (request: Request) => Promise<Response>;
+/**
+ * The one signed receiver (C-10 b): two producers, two key rings, no fallback. The header a request carries chooses the ring; a request
+ * that carries both is refused, and a half whose configuration is missing is absent whatever the other half is.
+ */
+export function commerceEventsHandler(env: Env, inject?: Parameters<typeof commerceEventsSetup>[1], flags: FlagDeps = defaultFlagDeps): Handle {
+  const setup = commerceEventsSetup(env, inject, flags), receiver = setup?.receiver;
+  let hints: Handle | null = null, fulfilment: Handle | null = null;
+  if (setup && receiver) {
+    const handle = withReleasedJobReversal(setup, hintDispatcher(setup.ingest));
+    hints = request => receiveCommerceEvent({ config: receiver, now: Date.now, handle }, request);
+  }
+  try { fulfilment = fulfilmentUpdateHandler(env, setup, flags, inject); } catch { /* invalid fulfilment configuration closes only this half */ }
+  return async request => {
+    if (!request.headers.has(FULFILMENT_SIGNATURE_HEADER)) return hints ? hints(request) : absent();
+    return fulfilment && !request.headers.has("x-vynvori-event-signature") ? fulfilment(request) : absent();
+  };
+}
+let current: { handle: Handle } | undefined;
 /** The route's entry. Closed (gate, configuration or a startup error) answers a bare 404, like an absent route. */
 export async function invokeCommerceEventsRoute(request: Request): Promise<Response> {
   if (!current) {
-    let handle: (request: Request) => Promise<Response> = async () => absent();
-    try {
-      const setup = commerceEventsSetup(process.env);
-      const receiver = setup?.receiver;
-      if (setup && receiver) {
-        const dispatch = hintDispatcher(setup.ingest);
-        handle = request => receiveCommerceEvent({ config: receiver, now: Date.now, handle: dispatch }, request);
-      }
-    } catch { /* invalid configuration stays closed */ }
+    let handle: Handle = async () => absent();
+    try { handle = commerceEventsHandler(process.env); } catch { /* invalid configuration stays closed */ }
     current = { handle };
   }
   try { return await current.handle(request); }
